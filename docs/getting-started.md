@@ -49,6 +49,17 @@ cargo build --release
 
 Download pre-built binaries from the [Releases page](https://github.com/postrust/postrust/releases).
 
+### Option 4: Using Nix
+
+```bash
+# Run directly with flakes enabled
+nix run github:postrust/postrust -- --help
+
+# Or from a local checkout
+nix build
+./result/bin/postrust --help
+```
+
 ## Your First API
 
 ### 1. Create a Database Table
