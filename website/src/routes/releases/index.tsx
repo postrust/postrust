@@ -178,13 +178,33 @@ export default component$(() => {
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
               MINOR
             </span>
-            <span class="text-sm text-neutral-500">Closer to PostgREST</span>
+            <span class="text-sm text-neutral-500">Security fixes for GraphQL</span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            PostgREST conformance goes from 1414 to {pg.fullContract.passed} of{" "}
+            A security release, closing the findings of a runtime assessment of
+            3.4.0. Under a Hasura permission document, a caller with no Hasura
+            role &mdash; a PostgREST-shaped token, or no token at all &mdash; is
+            granted nothing, where it was read as an administrator. A server
+            with no anonymous role refuses a GraphQL request that carries no
+            token, as REST does. A WebSocket ends when its token expires, with
+            close code 4401. The startup log shows no database password. Anyone
+            serving GraphQL with a permission document should upgrade; the{" "}
+            <a
+              href="https://github.com/postrust/postrust/blob/main/CHANGELOG.md"
+              class="text-primary-600 hover:underline"
+            >
+              changelog
+            </a>{" "}
+            lists what changes for clients. Released beside it:{" "}
+            <code class="text-base">postrust-proxy</code> 2.0.3, which refuses
+            a WebSocket upgrade to an <code class="text-base">https</code>{" "}
+            backend rather than sending it in the clear.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            3.4.0: PostgREST conformance went from 1414 to {pg.fullContract.passed} of{" "}
             {pg.cases} cases on the full contract, and every status code agrees.
             Most of the difference was bugs, fixed in both modes: embeds through
             junctions and views, headers such as the count after a write and a
