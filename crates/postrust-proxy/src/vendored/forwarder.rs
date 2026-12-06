@@ -98,6 +98,28 @@ impl ForwarderClient {
         Ok(response)
     }
 
+    /// Open the raw connection an upgrade tunnels over.
+    ///
+    /// Plain TCP only. A backend declared `scheme = "https"` is refused here,
+    /// before a byte is written: dialling it in the clear would send the
+    /// client's `Authorization` header and cookies, and then every frame of
+    /// the tunnel, unencrypted across a link the operator said needed TLS.
+    pub(crate) async fn dial_for_upgrade(
+        &self,
+        backend: &Backend,
+    ) -> Result<TcpStream, ProxyError> {
+        if !backend.scheme.eq_ignore_ascii_case("http") {
+            return Err(ProxyError::Connection(format!(
+                "refusing to upgrade to backend {} over cleartext: scheme \"{}\" needs TLS, which the upgrade path does not speak",
+                backend.address, backend.scheme
+            )));
+        }
+        tokio::time::timeout(self.timeout, TcpStream::connect(&backend.address))
+            .await
+            .map_err(|_| ProxyError::Timeout)?
+            .map_err(|e| ProxyError::Connection(e.to_string()))
+    }
+
     /// Forward a protocol-upgrade request (WebSocket) and tunnel the result.
     ///
     /// This cannot use the pooled client: once the upstream answers 101 the
@@ -137,10 +159,7 @@ impl ForwarderClient {
             .map_err(|e| ProxyError::Request(format!("Invalid upstream URI: {}", e)))?;
         *request.version_mut() = Version::HTTP_11;
 
-        let stream = tokio::time::timeout(self.timeout, TcpStream::connect(&backend.address))
-            .await
-            .map_err(|_| ProxyError::Timeout)?
-            .map_err(|e| ProxyError::Connection(e.to_string()))?;
+        let stream = self.dial_for_upgrade(backend).await?;
 
         // A tunnel relays whatever chunking the client used. With Nagle on, small
         // writes coalesce and the upstream sees frames batched together that the
@@ -271,10 +290,7 @@ impl ForwarderClient {
             .body(empty_body())
             .map_err(|e| ProxyError::Request(format!("could not build upgrade request: {}", e)))?;
 
-        let stream = tokio::time::timeout(self.timeout, TcpStream::connect(&backend.address))
-            .await
-            .map_err(|_| ProxyError::Timeout)?
-            .map_err(|e| ProxyError::Connection(e.to_string()))?;
+        let stream = self.dial_for_upgrade(backend).await?;
         if let Err(e) = stream.set_nodelay(true) {
             debug!("Could not set TCP_NODELAY on the upstream socket: {}", e);
         }
@@ -442,6 +458,52 @@ impl Default for ForwarderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `https` backend is never dialled in the clear for an upgrade, so
+    /// the client's credentials cannot reach it unencrypted (assessment
+    /// finding P1). The backend here is a raw socket that records whatever
+    /// arrives.
+    #[tokio::test]
+    async fn an_upgrade_to_an_https_backend_does_not_send_cleartext() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let accepted = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_ok()
+        });
+
+        let backend = Backend {
+            id: None,
+            address,
+            scheme: "https".into(),
+            weight: 1,
+            enabled: true,
+            http_version: UpstreamHttpVersion::Http11,
+        };
+        let forwarder = ForwarderClient::new(Duration::from_secs(1));
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(UPGRADE, "websocket")
+            .header(CONNECTION, "upgrade")
+            .header("authorization", "Bearer SYNTHETIC-MARKER")
+            .body(empty_body())
+            .unwrap();
+
+        let refused = forwarder
+            .forward_upgrade(&backend, request, Duration::from_secs(1))
+            .await;
+        assert!(
+            matches!(refused, Err(ProxyError::Connection(_))),
+            "{:?}",
+            refused.as_ref().err()
+        );
+        assert!(
+            !accepted.await.unwrap(),
+            "the https backend was dialled in the clear"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_that_goes_quiet_is_closed() {

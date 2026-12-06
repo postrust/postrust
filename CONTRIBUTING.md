@@ -62,11 +62,13 @@ See [Testing](#testing).
 ### Running the Server Locally
 
 ```bash
-# Start PostgreSQL
+# Start PostgreSQL (docker-compose.yml needs an untracked .env first:
+# cp .env.example .env, then fill in every value)
 docker-compose up -d postgres
 
 # Set environment variables
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/postrust_test"
+set -a; . ./.env; set +a
+export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postrust_test"
 export PGRST_DB_ANON_ROLE="web_anon"
 export PGRST_JWT_SECRET="your-secret-key"
 
@@ -270,16 +272,17 @@ enough.
 ```bash
 # Or just: ./scripts/test.sh
 
+set -a; . ./.env; set +a   # see .env.example
 docker-compose up -d postgres
 
 # Schema and fixtures -- without these the ignored tests fail on missing data
-export PGPASSWORD=postgres
+export PGPASSWORD="$POSTGRES_PASSWORD"
 for f in scripts/init-db.sql scripts/test-fixtures.sql; do
   docker-compose exec -T postgres psql -q -v ON_ERROR_STOP=1 \
     -U postgres -d postrust_test < "$f"
 done
 
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/postrust_test"
+export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postrust_test"
 
 cargo test --workspace                                  # ordinary tests
 cargo test --workspace --lib --bins --tests -- --ignored  # database-backed

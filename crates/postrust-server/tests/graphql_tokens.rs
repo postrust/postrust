@@ -175,7 +175,7 @@ async fn the_admin_secret_wins_over_a_bad_token() {
 
 /// A token that verifies and names no role, on a server with no anonymous
 /// role, is refused -- REST answers it 401 -- rather than served as a role
-/// nobody chose. A request with no token at all is unchanged.
+/// nobody chose. So is a request with no token at all.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn a_verified_token_naming_no_role_is_refused_without_an_anonymous_role() {
@@ -200,8 +200,18 @@ async fn a_verified_token_naming_no_role_is_refused_without_an_anonymous_role() 
         "{answered}"
     );
 
+    // No token and no anonymous role: refused, as REST refuses it, rather than
+    // run as a role literally named `anon` (assessment finding G3).
     let answered = ask(&app, None).await;
-    assert_eq!(answered["data"]["__typename"], "query_root", "{answered}");
+    assert_eq!(
+        answered.pointer("/errors/0/message"),
+        Some(&json!("Anonymous access is disabled")),
+        "{answered}"
+    );
+    assert!(
+        answered.get("data").is_none_or(Value::is_null),
+        "{answered}"
+    );
 
     // With an anonymous role, a token naming none is that role, as in REST.
     let app = router(Some(SECRET)).await;

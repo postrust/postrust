@@ -700,7 +700,33 @@ async fn assemble(
                 session: std::collections::HashMap<String, String>,
                 elevated: bool,
                 headers: HeaderMap,
+                /// The verified token's `exp`, in seconds since the epoch.
+                ///
+                /// Over HTTP the token is checked on every request, so this is
+                /// already in the future. A WebSocket settles its identity
+                /// once, at `connection_init`, and without this it kept the
+                /// identity of a token long after it expired: new operations
+                /// and open subscriptions alike.
+                expires_at: Option<i64>,
             }
+
+            /// Seconds since the epoch, as a token's `exp` counts them.
+            fn unix_now() -> i64 {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs() as i64)
+                    .unwrap_or_default()
+            }
+
+            /// Whether an identity's token has expired. Checked to the second,
+            /// as `postrust_auth` checks `exp`: valid up to and including it.
+            fn expired(identity: &GraphQLIdentity) -> bool {
+                identity.expires_at.is_some_and(|exp| unix_now() > exp)
+            }
+
+            /// What a client is told once its token has expired, worded as
+            /// the refusal of a new connection is.
+            const JWT_EXPIRED: &str = "JWT expired";
 
             /// An operation ready to run against the schema its role answers
             /// from, and the transaction its writes will share.
@@ -759,24 +785,35 @@ async fn assemble(
                     }
                 };
 
+                // The database role the transaction runs as. With no token
+                // that verified, that is the configured anonymous role and
+                // nothing else: there used to be a fallback to a role
+                // literally named `anon`, which served a server that never
+                // configured anonymous access as whatever role happened to
+                // carry that name. REST refuses such a request; so does this,
+                // once the admin secret has had its say below.
                 let auth_result = match token {
-                    Ok(auth) => auth,
+                    Ok(auth) => Some(auth),
                     Err(e) => {
-                        tracing::debug!("GraphQL auth failed: {}, using anon role", e);
-                        postrust_auth::AuthResult {
-                            role: jwt_config
-                                .anon_role
-                                .clone()
-                                .unwrap_or_else(|| "anon".to_string()),
-                            claims: std::collections::HashMap::new(),
-                        }
+                        tracing::debug!("GraphQL auth failed: {}, using the anonymous role", e);
+                        jwt_config
+                            .anon_role
+                            .as_deref()
+                            .map(postrust_auth::AuthResult::anonymous)
                     }
                 };
+                let no_claims = std::collections::HashMap::new();
+                let claims = auth_result.as_ref().map_or(&no_claims, |auth| &auth.claims);
+                let expires_at = token_verified
+                    .then(|| claims.get("exp").and_then(serde_json::Value::as_f64))
+                    .flatten()
+                    .map(|seconds| seconds as i64);
 
-                tracing::debug!(
-                    "GraphQL request authenticated as role: {}",
-                    auth_result.role
-                );
+                // Whether a Hasura permission document is in force. While it
+                // is, a caller with no Hasura role is granted nothing.
+                let permissions_in_force = app_state
+                    .gql()
+                    .is_some_and(|gql| gql.config.names.has_permissions());
 
                 // Who the caller is in Hasura's sense, which is a different
                 // question from which database user the transaction runs as.
@@ -817,11 +854,21 @@ async fn assemble(
                     // on a server with no secret to gate them they would let
                     // any caller name its own identity.
                     _ if token_verified => {
-                        match postrust_auth::hasura::role_for_token(&auth_result.claims, &pairs[..])
-                        {
+                        match postrust_auth::hasura::role_for_token(claims, &pairs[..]) {
+                            // A verified token naming no Hasura role, while
+                            // a permission document is in force. The normal
+                            // shape of a PostgREST token, and it used to be
+                            // read as an administrator's -- every row of
+                            // every tenant, writes included. Hasura refuses a
+                            // token without its role claims, and so does this.
+                            postrust_auth::hasura::TokenRole::Is(None) if permissions_in_force => {
+                                return Err(postrust_graphql::hasura::missing_role_claim(
+                                    "x-hasura-default-role",
+                                ));
+                            }
                             postrust_auth::hasura::TokenRole::Is(role) => (
                                 role,
-                                postrust_auth::hasura::session_from_claims(&auth_result.claims),
+                                postrust_auth::hasura::session_from_claims(claims),
                                 false,
                             ),
                             postrust_auth::hasura::TokenRole::NotAllowed => {
@@ -847,11 +894,22 @@ async fn assemble(
                     // No Hasura auth configured at all: unchanged from before
                     // any of this existed.
                     _ => (
-                        postrust_auth::hasura::role_from_claims(&auth_result.claims),
-                        postrust_auth::hasura::session_from_claims(&auth_result.claims),
+                        postrust_auth::hasura::role_from_claims(claims),
+                        postrust_auth::hasura::session_from_claims(claims),
                         false,
                     ),
                 };
+
+                // Nothing verified and no anonymous role configured: there is
+                // no database role to run as, and REST answers 401 here.
+                let Some(auth_result) = auth_result else {
+                    return Err(postrust_graphql::hasura::anonymous_disabled());
+                };
+
+                tracing::debug!(
+                    "GraphQL request authenticated as role: {}",
+                    auth_result.role
+                );
 
                 Ok(GraphQLIdentity {
                     auth_result,
@@ -859,6 +917,7 @@ async fn assemble(
                     session,
                     elevated,
                     headers,
+                    expires_at,
                 })
             }
 
@@ -871,12 +930,19 @@ async fn assemble(
                 identity: &GraphQLIdentity,
                 req: async_graphql::Request,
             ) -> Result<PreparedOperation, serde_json::Value> {
+                // Rechecked here rather than trusted from when the identity
+                // was settled: a WebSocket reuses one identity for every
+                // operation on the connection.
+                if expired(identity) {
+                    return Err(postrust_graphql::hasura::invalid_jwt(JWT_EXPIRED));
+                }
                 let GraphQLIdentity {
                     auth_result,
                     hasura_role,
                     session,
                     elevated,
                     headers,
+                    expires_at: _,
                 } = identity.clone();
                 let Some(gql) = app_state.gql() else {
                     return Err(postrust_graphql::hasura::unavailable(
@@ -1154,6 +1220,7 @@ async fn assemble(
                             postrust_graphql::hasura::denied("the connection was not initialised");
                         return stream::once(async move { hasura_response(refusal) }).boxed();
                     };
+                    let expires_at = identity.expires_at;
                     match prepare_operation(&self.0, &identity, request) {
                         Err(refusal) => {
                             stream::once(async move { hasura_response(refusal) }).boxed()
@@ -1163,17 +1230,49 @@ async fn assemble(
                             request,
                             write,
                         }) => {
-                            async_graphql::Executor::execute_stream(&schema, request, session_data)
-                                .then(move |mut response| {
-                                    let write = Arc::clone(&write);
-                                    async move {
-                                        settle_write(&write, &mut response).await;
-                                        hasura_response(postrust_graphql::hasura::envelope(
-                                            response,
-                                        ))
+                            let responses = async_graphql::Executor::execute_stream(
+                                &schema,
+                                request,
+                                session_data,
+                            )
+                            .then(move |mut response| {
+                                let write = Arc::clone(&write);
+                                async move {
+                                    settle_write(&write, &mut response).await;
+                                    hasura_response(postrust_graphql::hasura::envelope(response))
+                                }
+                            });
+                            let Some(exp) = expires_at else {
+                                return responses.boxed();
+                            };
+                            // A subscription outlives the token it started
+                            // under. It stops when the token expires, with one
+                            // last message saying why, rather than pushing rows
+                            // to an identity that is no longer valid.
+                            let remaining = u64::try_from(exp + 1 - unix_now()).unwrap_or(0);
+                            let deadline = Box::pin(tokio::time::sleep(
+                                std::time::Duration::from_secs(remaining),
+                            ));
+                            stream::unfold(
+                                (responses.boxed(), deadline, false),
+                                |(mut responses, mut deadline, over)| async move {
+                                    if over {
+                                        return None;
                                     }
-                                })
-                                .boxed()
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut deadline => Some((
+                                            hasura_response(postrust_graphql::hasura::invalid_jwt(
+                                                JWT_EXPIRED,
+                                            )),
+                                            (responses, deadline, true),
+                                        )),
+                                        next = responses.next() => next
+                                            .map(|response| (response, (responses, deadline, false))),
+                                    }
+                                },
+                            )
+                            .boxed()
                         }
                     }
                 }
@@ -1192,9 +1291,26 @@ async fn assemble(
             ) -> axum::response::Response {
                 ws.protocols(async_graphql::http::ALL_WEBSOCKET_PROTOCOLS)
                     .on_upgrade(move |socket| async move {
+                        use async_graphql::futures_util::{SinkExt, StreamExt};
+                        use axum::extract::ws::{CloseFrame, Message};
+
                         let init_state = app_state.clone();
-                        async_graphql_axum::GraphQLWebSocket::new(
-                            socket,
+                        let (mut socket_sink, socket_stream) = socket.split();
+                        // The protocol writes through a channel rather than
+                        // to the socket, so that this task keeps the socket's
+                        // sink and can close it when the token expires.
+                        let (outgoing, mut to_send) = tokio::sync::mpsc::channel::<Message>(16);
+                        let sink = async_graphql::futures_util::sink::unfold(
+                            outgoing,
+                            |outgoing, message: Message| async move {
+                                outgoing.send(message).await.map(|()| outgoing)
+                            },
+                        );
+                        let (expiry_known, expiry) = tokio::sync::oneshot::channel::<i64>();
+
+                        let protocol_served = async_graphql_axum::GraphQLWebSocket::new_with_pair(
+                            sink,
+                            socket_stream,
                             WebSocketExecutor(app_state),
                             protocol,
                         )
@@ -1203,6 +1319,9 @@ async fn assemble(
                             ensure_keys(&init_state, &headers).await;
                             match graphql_identity(&init_state, headers) {
                                 Ok(identity) => {
+                                    if let Some(exp) = identity.expires_at {
+                                        let _ = expiry_known.send(exp);
+                                    }
                                     let mut data = async_graphql::Data::default();
                                     data.insert(identity);
                                     Ok(data)
@@ -1215,8 +1334,46 @@ async fn assemble(
                                 )),
                             }
                         })
-                        .serve()
-                        .await
+                        .serve();
+
+                        // The connection lives no longer than the token it was
+                        // opened with. Hasura closes it at expiry; so does this.
+                        let expired = {
+                            let forwarded = async {
+                                while let Some(message) = to_send.recv().await {
+                                    if socket_sink.send(message).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            };
+                            let token_expires = async {
+                                match expiry.await {
+                                    Ok(exp) => {
+                                        let remaining =
+                                            u64::try_from(exp + 1 - unix_now()).unwrap_or(0);
+                                        tokio::time::sleep(std::time::Duration::from_secs(
+                                            remaining,
+                                        ))
+                                        .await
+                                    }
+                                    // No `exp`, or never initialised: nothing to
+                                    // wait for.
+                                    Err(_) => std::future::pending().await,
+                                }
+                            };
+                            tokio::select! {
+                                _ = async { tokio::join!(protocol_served, forwarded) } => false,
+                                _ = token_expires => true,
+                            }
+                        };
+                        if expired {
+                            let _ = socket_sink
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 4401,
+                                    reason: format!("Could not verify JWT: {JWT_EXPIRED}").into(),
+                                })))
+                                .await;
+                        }
                     })
             }
 
@@ -1525,19 +1682,50 @@ async fn read_enum_values(
     values_of
 }
 
-/// Mask database URI for logging.
+/// Describe the database connection for the log, without its password.
+///
+/// Parsed rather than masked: a password can sit in the userinfo, in a
+/// `?password=` parameter, or in a URI with no `@` at all
+/// (`postgres:///db?host=h&user=u&password=p`), and masking the text between
+/// `://` and `@` caught only the first. Only the fields that say *where* are
+/// logged -- host, port, database and user -- so nothing secret can reach the
+/// log whatever shape the URI takes.
 fn mask_db_uri(uri: &str) -> String {
-    if let Some(at_pos) = uri.find('@') {
-        if let Some(proto_end) = uri.find("://") {
-            return format!("{}://***@{}", &uri[..proto_end], &uri[at_pos + 1..]);
-        }
+    match uri.parse::<sqlx::postgres::PgConnectOptions>() {
+        Ok(options) => format!(
+            "postgres://{}@{}:{}/{}",
+            options.get_username(),
+            options.get_host(),
+            options.get_port(),
+            options.get_database().unwrap_or_default()
+        ),
+        Err(_) => "(connection string not shown: it could not be parsed)".to_string(),
     }
-    uri.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Assessment finding S1: every spelling sqlx accepts for a password is
+    /// kept out of the startup log.
+    #[test]
+    fn no_password_reaches_the_startup_log() {
+        for uri in [
+            "postgres://app:SECRET@db:5432/x",
+            "postgres://app@db:5432/x?password=SECRET",
+            "postgres:///x?host=db&user=app&password=SECRET",
+            "postgresql://app:SECRET@db/x?sslmode=disable",
+            "not a uri, but SECRET anyway",
+        ] {
+            let logged = mask_db_uri(uri);
+            assert!(!logged.contains("SECRET"), "{uri} was logged as {logged}");
+        }
+        assert_eq!(
+            mask_db_uri("postgres://app:SECRET@db:5432/x"),
+            "postgres://app@db:5432/x"
+        );
+    }
 
     fn routes(prefixes: &[&str]) -> Vec<(String, Router<Arc<AppState>>)> {
         prefixes

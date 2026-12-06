@@ -240,10 +240,16 @@ unhealthy_threshold = 3
 
 [[upstreams.backends]]
 address = "10.0.0.1:8080"
-scheme = "http"               # http | https
+scheme = "http"               # http only for now; see below
 weight = 1                    # share under `weighted`; 0 drains it
 enabled = true
 ```
+
+TLS to a backend is not implemented yet. A backend declared `scheme = "https"`
+is refused rather than dialled in the clear: ordinary requests to it fail with
+502, and WebSocket upgrades are refused before any bytes are sent, so the
+client's `Authorization` header never crosses the link unencrypted. Until
+upstream TLS lands, keep the proxy-to-backend link on a trusted network.
 
 Under `weighted`, shares are computed over the backends that are eligible at
 that moment. A backend with weight 0 next to others gets nothing; if every

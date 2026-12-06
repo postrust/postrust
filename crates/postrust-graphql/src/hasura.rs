@@ -254,6 +254,19 @@ pub fn missing_role_claim(claim: &str) -> Value {
     )
 }
 
+/// A request that presented no credential, on a server with no anonymous
+/// role configured.
+///
+/// REST answers it `401 PGRST302 Anonymous access is disabled`. GraphQL used
+/// to run it as a database role literally named `anon` instead, which is a
+/// role nobody configured.
+//
+// Hidden for the reason [`invalid_jwt`] is.
+#[doc(hidden)]
+pub fn anonymous_disabled() -> Value {
+    refused("Anonymous access is disabled", "access-denied")
+}
+
 fn refused(message: &str, code: &str) -> Value {
     let mut error = ServerError::new(message, None);
     let mut extensions = async_graphql::ErrorExtensionValues::default();

@@ -4,6 +4,15 @@
 
 set -e
 
+# docker-compose.yml reads its credentials from .env (see .env.example).
+if [ ! -f .env ]; then
+    echo "No .env: copy .env.example to .env and fill it in first." >&2
+    exit 1
+fi
+set -a
+. ./.env
+set +a
+
 echo "==> Starting PostgreSQL..."
 docker-compose up -d postgres
 
@@ -19,12 +28,12 @@ done
 echo "==> PostgreSQL is ready!"
 
 echo "==> Loading schema and fixtures..."
-export PGPASSWORD=postgres
+export PGPASSWORD="$POSTGRES_PASSWORD"
 for f in scripts/init-db.sql scripts/test-fixtures.sql; do
     docker-compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d postrust_test < "$f"
 done
 
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/postrust_test"
+export DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@localhost:5432/postrust_test"
 
 echo "==> Running tests..."
 cargo test --all

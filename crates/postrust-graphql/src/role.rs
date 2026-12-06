@@ -256,9 +256,14 @@ pub struct Caller<'a> {
 
 impl Caller<'_> {
     /// Whether any permission applies to this caller at all.
-    pub fn unrestricted(&self) -> bool {
+    ///
+    /// An administrator is unrestricted, and so is a caller with no Hasura
+    /// role on a server with no permission document. A caller with no Hasura
+    /// role while a document *is* in force is not: "no role" there means a
+    /// role that was granted nothing, never one the rules do not apply to.
+    pub fn unrestricted(&self, names: &NameOverrides) -> bool {
         match self.role {
-            None => true,
+            None => !names.has_permissions(),
             Some(role) => role == postrust_auth::hasura::ADMIN_ROLE,
         }
     }
@@ -392,7 +397,7 @@ fn grant_for<'a>(
     table: &str,
     verb: Verb,
 ) -> Result<Option<Grant<'a>>, Fault> {
-    if caller.unrestricted() {
+    if caller.unrestricted(names) {
         return Ok(None);
     }
     let role = caller.role.unwrap_or_default();
@@ -510,7 +515,7 @@ pub fn read_limit(
     schema: &str,
     table: &str,
 ) -> Option<i64> {
-    if caller.unrestricted() {
+    if caller.unrestricted(names) {
         return None;
     }
     names
@@ -1524,5 +1529,30 @@ mod tests {
         assert!(!allows_aggregations(
             &names, "public", "article", "stranger"
         ));
+    }
+
+    /// A caller with no Hasura role is unrestricted only where there is no
+    /// permission document. With one in force it is granted nothing
+    /// (assessment finding G1).
+    #[test]
+    fn no_hasura_role_is_not_unrestricted_while_a_document_is_in_force() {
+        let (names, sess) = writer();
+        let caller = Caller {
+            role: None,
+            session: &sess,
+        };
+        assert!(!caller.unrestricted(&names));
+        for verb in [Verb::Select, Verb::Insert, Verb::Update, Verb::Delete] {
+            assert!(
+                matches!(
+                    row_filter(&caller, &names, "public", "article", verb),
+                    Err(Fault::NoPermission { .. })
+                ),
+                "{verb:?} must be refused"
+            );
+        }
+
+        let off = NameOverrides::default();
+        assert!(caller.unrestricted(&off));
     }
 }

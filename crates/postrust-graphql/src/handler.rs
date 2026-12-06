@@ -296,11 +296,13 @@ impl GraphQLState {
     ///
     /// A role the document does not name is answered from the schema with
     /// nothing in it, which is Hasura's reading: an unrecognised role is a
-    /// role that was granted nothing, not an error. Three things are
+    /// role that was granted nothing, not an error. Two things are
     /// deliberately not that: a server with no permission document answers
-    /// everyone from the unrestricted schema, an administrator is answered
-    /// from it too -- permissions are rules for everyone else -- and so is a
-    /// request on a server where the layer is off.
+    /// everyone from the unrestricted schema, and an administrator is answered
+    /// from it too -- permissions are rules for everyone else.
+    ///
+    /// A caller with no Hasura role (`None`) is not an administrator: while a
+    /// document is in force it is answered from the empty schema.
     ///
     /// `None` only where the empty schema itself could not be built, which the
     /// caller still turns into a refusal.
@@ -309,7 +311,12 @@ impl GraphQLState {
             return Some(&self.schema);
         }
         match role {
-            None | Some(postrust_auth::hasura::ADMIN_ROLE) => Some(&self.schema),
+            Some(postrust_auth::hasura::ADMIN_ROLE) => Some(&self.schema),
+            // No Hasura role while a document is in force: a caller the
+            // document granted nothing, never an administrator. Treating it
+            // as unrestricted let a PostgREST-shaped token, or no token at
+            // all, read and write past every permission.
+            None => self.ungranted_schema.as_ref(),
             Some(role) => self
                 .role_schemas
                 .get(&(role.to_string(), backend))
