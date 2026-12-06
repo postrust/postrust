@@ -3,6 +3,18 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+- **A GraphQL metadata document that only names function `roles` turns the
+  permission layer on.** So does a table's empty `"permissions": {}`. Either
+  used to leave every table open to every role; now, as with any other
+  permission, a role the document grants no table is granted none, and every
+  role but the administrator is answered from a schema without those tables.
+  Add `permissions` for the tables each role should reach. See
+  [What each role may do](docs/configuration.md#what-each-role-may-do).
+
 ## 3.4.0
 
 PostgREST conformance goes from 1414 to 1486 of 1499 cases on the full

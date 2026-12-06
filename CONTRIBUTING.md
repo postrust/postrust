@@ -63,7 +63,9 @@ See [Testing](#testing).
 
 ```bash
 # Start PostgreSQL (docker-compose.yml needs an untracked .env first:
-# cp .env.example .env, then fill in every value)
+# cp .env.example .env, then fill in every value). A postgres_data volume
+# from before .env keeps its old superuser password and has no authenticator
+# role: recreate it with `docker-compose down -v` (deletes local dev data).
 docker-compose up -d postgres
 
 # Set environment variables

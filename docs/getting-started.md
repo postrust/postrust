@@ -22,6 +22,10 @@ cd postrust
 # .env: copy the example and fill in every value first.
 cp .env.example .env
 
+# Upgrading? A postgres_data volume from before .env keeps its old superuser
+# password and has no authenticator role; recreate it (deletes local dev data):
+# docker-compose down -v
+
 # Start PostgreSQL and Postrust (both published on 127.0.0.1 only)
 docker-compose up -d
 

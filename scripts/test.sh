@@ -33,6 +33,12 @@ for f in scripts/init-db.sql scripts/test-fixtures.sql; do
     docker-compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d postrust_test < "$f"
 done
 
+# The image runs /docker-entrypoint-initdb.d only on a fresh volume, so apply
+# the (idempotent) authenticator setup here too. It reads POSTGRES_USER,
+# POSTGRES_DB and AUTHENTICATOR_PASSWORD from the container's environment.
+echo "==> Setting up the authenticator role..."
+docker-compose exec -T postgres sh /docker-entrypoint-initdb.d/03-authenticator.sh
+
 export DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@localhost:5432/postrust_test"
 
 echo "==> Running tests..."

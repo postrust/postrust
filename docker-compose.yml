@@ -5,6 +5,10 @@
 # to start without them. Anyone who knows the JWT secret can mint a token for
 # any role, so a secret copied from an example is no secret at all.
 #
+# Upgrading: a `postgres_data` volume created before .env existed keeps its
+# old superuser password and has no `authenticator` role. Recreate it with
+# `docker-compose down -v` (this deletes the local dev data).
+#
 # Both services are published on 127.0.0.1 only: the database superuser and
 # the API are not reachable from other hosts.
 services:
@@ -41,6 +45,7 @@ services:
     environment:
       # A NOINHERIT login that can only become web_anon, web_user and
       # web_admin -- not the superuser -- as PostgREST recommends.
+      # The password goes into the URL unescaped: keep it URL-safe (.env.example).
       DATABASE_URL: postgres://authenticator:${AUTHENTICATOR_PASSWORD:?set AUTHENTICATOR_PASSWORD in .env}@postgres:5432/postrust_test
       PGRST_DB_SCHEMAS: public,api
       PGRST_DB_ANON_ROLE: web_anon
@@ -64,6 +69,7 @@ services:
         condition: service_healthy
     environment:
       # The test suite needs a superuser (it creates and drops schemas).
+      # The password goes into the URL unescaped: keep it URL-safe (.env.example).
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/postrust_test
       RUST_LOG: debug
       RUST_BACKTRACE: 1
