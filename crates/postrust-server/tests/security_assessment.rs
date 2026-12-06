@@ -6,11 +6,12 @@
 //!
 //! The database must have `scripts/init-db.sql` and `scripts/test-fixtures.sql`
 //! loaded, and `DATABASE_URL` must name a role that can become `web_anon` and
-//! `web_user`. The permission document is read from the environment, so the
-//! tests run one at a time:
+//! `web_user`. The permission document is read from the environment while the
+//! server is built, so [`app`] builds one server at a time; the tests
+//! themselves run in parallel like any others:
 //!
 //! ```text
-//! cargo test -p postrust-server --features graphql --test security_assessment -- --ignored --test-threads=1
+//! cargo test -p postrust-server --features graphql --test security_assessment -- --ignored
 //! ```
 
 #![cfg(feature = "graphql")]
@@ -50,7 +51,14 @@ fn config() -> AppConfig {
     config
 }
 
+/// Held while a server is built. The permission document reaches `build`
+/// through the process environment, which every test in this file shares:
+/// without this, a test building with no document could pick up another's, and
+/// each would then assert against the wrong server.
+static BUILDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn app(permissions: Option<&str>, host: Host) -> Router {
+    let _building = BUILDING.lock().await;
     match permissions {
         Some(document) => std::env::set_var("PGRST_GRAPHQL_METADATA", document),
         None => std::env::remove_var("PGRST_GRAPHQL_METADATA"),

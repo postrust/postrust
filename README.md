@@ -530,7 +530,7 @@ cargo test
 
 # Integration tests (requires PostgreSQL; needs .env, see .env.example)
 docker-compose up -d postgres
-DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postrust_test" cargo test
+DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postrust_test" cargo test
 
 # With coverage
 cargo tarpaulin --out Html

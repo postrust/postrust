@@ -70,7 +70,7 @@ docker-compose up -d postgres
 
 # Set environment variables
 set -a; . ./.env; set +a
-export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postrust_test"
+export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postrust_test"
 export PGRST_DB_ANON_ROLE="web_anon"
 export PGRST_JWT_SECRET="your-secret-key"
 
@@ -284,7 +284,7 @@ for f in scripts/init-db.sql scripts/test-fixtures.sql; do
     -U postgres -d postrust_test < "$f"
 done
 
-export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postrust_test"
+export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postrust_test"
 
 cargo test --workspace                                  # ordinary tests
 cargo test --workspace --lib --bins --tests -- --ignored  # database-backed

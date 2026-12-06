@@ -39,7 +39,7 @@ done
 echo "==> Setting up the authenticator role..."
 docker-compose exec -T postgres sh /docker-entrypoint-initdb.d/03-authenticator.sh
 
-export DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@localhost:5432/postrust_test"
+export DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@127.0.0.1:5432/postrust_test"
 
 echo "==> Running tests..."
 cargo test --all

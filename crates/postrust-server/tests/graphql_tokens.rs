@@ -176,8 +176,8 @@ async fn the_admin_secret_wins_over_a_bad_token() {
 /// The admin secret with no token, on a server with no anonymous role. The
 /// caller authenticated, so it is not told anonymous access is disabled: it is
 /// told the database role it would run as is not configured, and where to
-/// configure it. The same for the unauthorized role. A request nothing
-/// authenticated is still refused as anonymous.
+/// configure it. The same for the unauthorized role. A request that offers
+/// nothing is still asked for the secret.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn the_admin_secret_without_an_anonymous_role_names_the_missing_setting() {
@@ -208,11 +208,13 @@ async fn the_admin_secret_without_an_anonymous_role_names_the_missing_setting() 
     .await;
     assert!(no_database_role(&answered), "{answered}");
 
-    // Nothing authenticated: the refusal is the anonymous one, as before.
+    // No secret offered on a server that has one: asked for the secret, as
+    // before, since nothing has settled who is asking. (A server with no
+    // secret answers "Anonymous access is disabled"; the test below has it.)
     let answered = ask(&app, None).await;
     assert_eq!(
         answered.pointer("/errors/0/message"),
-        Some(&json!("Anonymous access is disabled")),
+        Some(&json!("\"x-hasura-admin-secret\" required, but not found")),
         "{answered}"
     );
 
