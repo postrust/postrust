@@ -28,6 +28,44 @@ use base64::Engine;
 
 use jsonwebtoken::{Algorithm, DecodingKey};
 
+/// The key `from_secret` built, whichever jsonwebtoken built it.
+///
+/// jsonwebtoken 9, the native backend, returns the key. jsonwebtoken 12, the
+/// wasm32 one, refuses an empty secret and so returns a `Result`. This reads
+/// both, so that the code below is the same on either.
+pub(crate) trait SecretKey<K> {
+    /// The key, or why there is none.
+    fn secret_key(self) -> Result<K, String>;
+}
+
+impl SecretKey<DecodingKey> for DecodingKey {
+    fn secret_key(self) -> Result<DecodingKey, String> {
+        Ok(self)
+    }
+}
+
+impl<E: std::fmt::Display> SecretKey<DecodingKey> for Result<DecodingKey, E> {
+    fn secret_key(self) -> Result<DecodingKey, String> {
+        self.map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+impl SecretKey<jsonwebtoken::EncodingKey> for jsonwebtoken::EncodingKey {
+    fn secret_key(self) -> Result<jsonwebtoken::EncodingKey, String> {
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+impl<E: std::fmt::Display> SecretKey<jsonwebtoken::EncodingKey>
+    for Result<jsonwebtoken::EncodingKey, E>
+{
+    fn secret_key(self) -> Result<jsonwebtoken::EncodingKey, String> {
+        self.map_err(|e| e.to_string())
+    }
+}
+
 /// The algorithms a plain-string HMAC secret admits.
 ///
 /// Only HS256, as in PostgREST, which builds its key for a string secret as
@@ -191,7 +229,12 @@ impl KeySet {
                 any_kid: true,
                 algorithms: PLAIN_SECRET_ALGORITHMS,
                 kty: "secret",
-                key: DecodingKey::from_secret(&bytes),
+                key: DecodingKey::from_secret(&bytes)
+                    .secret_key()
+                    .map_err(|reason| JwtKeyError::BadKey {
+                        at: "the JWT secret".into(),
+                        reason,
+                    })?,
             }],
         })
     }
@@ -466,7 +509,7 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Parsed, String> {
             if k.is_empty() {
                 return Err("\"k\" is empty".into());
             }
-            ("oct", HMAC, DecodingKey::from_secret(&k))
+            ("oct", HMAC, DecodingKey::from_secret(&k).secret_key()?)
         }
         "RSA" => {
             let (n, e) = (required("n")?, required("e")?);
@@ -771,7 +814,11 @@ mod tests {
             .decode(public["n"].as_str().unwrap())
             .unwrap();
         for secret in [public.to_string().into_bytes(), n] {
-            let forged = token(Algorithm::HS256, None, &EncodingKey::from_secret(&secret));
+            let forged = token(
+                Algorithm::HS256,
+                None,
+                &EncodingKey::from_secret(&secret).secret_key().unwrap(),
+            );
             assert!(matches!(refusal(&forged, &config), JwtError::NoSuitableKey));
         }
     }
@@ -873,21 +920,31 @@ mod tests {
         let oct = json!({"kty": "oct", "k": URL_SAFE_NO_PAD.encode(secret)});
         let config = config_for(&oct.to_string());
         for alg in HMAC {
-            let signed = token(*alg, None, &EncodingKey::from_secret(secret));
+            let signed = token(
+                *alg,
+                None,
+                &EncodingKey::from_secret(secret).secret_key().unwrap(),
+            );
             assert!(accepted(&signed, &config), "{alg:?}");
         }
 
         let mut only_512 = oct.clone();
         only_512["alg"] = json!("HS512");
         let config = config_for(&only_512.to_string());
-        let hs256 = token(Algorithm::HS256, None, &EncodingKey::from_secret(secret));
+        let hs256 = token(
+            Algorithm::HS256,
+            None,
+            &EncodingKey::from_secret(secret).secret_key().unwrap(),
+        );
         assert!(matches!(refusal(&hs256, &config), JwtError::NoSuitableKey));
     }
 
     #[test]
     fn a_plain_secret_is_hs256_and_ignores_kid() {
         let secret = "reallyreallyreallyreallyverysafe";
-        let key = EncodingKey::from_secret(secret.as_bytes());
+        let key = EncodingKey::from_secret(secret.as_bytes())
+            .secret_key()
+            .unwrap();
         let config = config_for(secret);
         assert!(accepted(&token(Algorithm::HS256, None, &key), &config));
         assert!(accepted(
@@ -899,7 +956,7 @@ mod tests {
             refusal(&token(Algorithm::HS512, None, &key), &config),
             JwtError::NoSuitableKey
         ));
-        let other = EncodingKey::from_secret(b"other");
+        let other = EncodingKey::from_secret(b"other").secret_key().unwrap();
         assert!(matches!(
             refusal(&token(Algorithm::HS256, None, &other), &config),
             JwtError::InvalidSignature
@@ -923,7 +980,9 @@ mod tests {
             keys: JwtKeys::from_config(Some(&secret), true).unwrap(),
             ..JwtConfig::default()
         };
-        let key = EncodingKey::from_secret(b"reallyreallyreallyreallyverysafe");
+        let key = EncodingKey::from_secret(b"reallyreallyreallyreallyverysafe")
+            .secret_key()
+            .unwrap();
         assert!(accepted(&token(Algorithm::HS256, None, &key), &config));
 
         assert_eq!(

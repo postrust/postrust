@@ -48,6 +48,16 @@ These change answers. Each closes a hole, but a client can depend on one:
 - **The startup log shows no database password.** Only the user, host, port and
   database are logged, parsed from the connection string; a password given as
   `?password=` or in a URI with no `@` used to be logged as written.
+- **The Cloudflare Worker verifies tokens with jsonwebtoken 12**, up from 10,
+  which brings its RustCrypto dependencies past three advisories:
+  curve25519-dalek 5.1 (RUSTSEC-2026-0620), rsa 0.10 (RUSTSEC-2023-0071) and
+  crypto-bigint 0.7 (RUSTSEC-2026-0387). The last two were ignored in
+  `.cargo/audit.toml` with a reachability argument; all three are now gone
+  from the lockfile and from the ignore list. The server is unaffected: it
+  verifies with jsonwebtoken 9 and ring, and never built these crates.
+- **url 2.5.9** (RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on
+  nested `blob:` URLs) and pin-project-lite 0.2.19, replacing a yanked
+  release.
 
 ### Development
 
