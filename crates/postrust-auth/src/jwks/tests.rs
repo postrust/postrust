@@ -4,6 +4,7 @@
 //! server's `jwks` module).
 
 use super::*;
+use crate::keys::SecretKey;
 use crate::{validate_token, JwtCache, JwtConfig, JwtError};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -372,7 +373,9 @@ async fn with_a_secret_both_kinds_of_token_are_accepted() {
     let service = encode(
         &Header::default(),
         &json!({"role": "service_role"}),
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes())
+            .secret_key()
+            .unwrap(),
     )
     .unwrap();
 

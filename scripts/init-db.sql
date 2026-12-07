@@ -320,9 +320,31 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO web_user, web_admin;
 -- =============================================================================
 
 -- Create API view of users (for testing schema switching)
+--
+-- A view runs with its owner's rights by default, and the owner here is the
+-- superuser running this script -- so without `security_invoker` the view
+-- reads past the row policies on public.users, and web_anon would see
+-- inactive users (and their email) through `Accept-Profile: api`. With it, the
+-- caller's own grants and policies apply, as they do on the table.
 CREATE OR REPLACE VIEW api.users AS
 SELECT id, name, email, role, status, created_at
 FROM public.users;
+
+DO $$
+BEGIN
+    IF current_setting('server_version_num')::int >= 150000 THEN
+        EXECUTE 'ALTER VIEW api.users SET (security_invoker = true)';
+    ELSE
+        -- No security_invoker before PostgreSQL 15: narrow the view to what
+        -- the anonymous policy allows instead.
+        EXECUTE $v$CREATE OR REPLACE VIEW api.users AS
+            SELECT id, name, email, role, status, created_at
+            FROM public.users
+            WHERE status = 'active'$v$;
+        RAISE WARNING 'PostgreSQL < 15: api.users is limited to active users';
+    END IF;
+END
+$$;
 
 GRANT SELECT ON api.users TO web_anon, web_user;
 GRANT ALL ON api.users TO web_admin;

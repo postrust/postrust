@@ -254,6 +254,39 @@ pub fn missing_role_claim(claim: &str) -> Value {
     )
 }
 
+/// A request that presented no credential, on a server with no anonymous
+/// role configured.
+///
+/// REST answers it `401 PGRST302 Anonymous access is disabled`. GraphQL used
+/// to run it as a database role literally named `anon` instead, which is a
+/// role nobody configured.
+//
+// Hidden for the reason [`invalid_jwt`] is.
+#[doc(hidden)]
+pub fn anonymous_disabled() -> Value {
+    refused("Anonymous access is disabled", "access-denied")
+}
+
+/// A request Hasura's own auth settled -- the admin secret, or the
+/// unauthorized role -- that carried no token, on a server with no anonymous
+/// role configured.
+///
+/// Not [`anonymous_disabled`]: the caller did authenticate, and being told
+/// anonymous access is off would send it looking for a credential it already
+/// gave. What is missing is the database role its transaction runs as, which
+/// without a token is the anonymous role and nothing else, and that is the
+/// deployment's to configure.
+//
+// Hidden for the reason [`invalid_jwt`] is.
+#[doc(hidden)]
+pub fn no_database_role() -> Value {
+    refused(
+        "No database role is configured for a request without a JWT; \
+         set PGRST_DB_ANON_ROLE (db_anon_role)",
+        "access-denied",
+    )
+}
+
 fn refused(message: &str, code: &str) -> Value {
     let mut error = ServerError::new(message, None);
     let mut extensions = async_graphql::ErrorExtensionValues::default();

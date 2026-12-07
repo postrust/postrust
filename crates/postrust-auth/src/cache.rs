@@ -326,6 +326,7 @@ fn remaining_lifetime(result: &AuthResult) -> Expiry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::SecretKey;
     use serde_json::json;
 
     fn result_with(claims: serde_json::Value) -> AuthResult {
@@ -447,7 +448,9 @@ mod tests {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &json!({"role": "web_user", "exp": now_secs() + 600}),
-            &jsonwebtoken::EncodingKey::from_secret(b"reallyreallyreallyreallyverysafe"),
+            &jsonwebtoken::EncodingKey::from_secret(b"reallyreallyreallyreallyverysafe")
+                .secret_key()
+                .unwrap(),
         )
         .unwrap();
         let header = format!("Bearer {token}");

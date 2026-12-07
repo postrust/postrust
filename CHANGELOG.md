@@ -3,6 +3,72 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## 3.5.0
+
+A security release. It closes the findings of a runtime assessment of 3.4.0,
+most of them in GraphQL under a Hasura permission document: a caller with no
+Hasura role is no longer read as an administrator, a server with no anonymous
+role no longer falls back to a database role named `anon`, and a WebSocket no
+longer outlives the token it was opened with. Anyone serving GraphQL with a
+permission document should upgrade. REST is unchanged. Released beside it:
+`postrust-proxy` 2.0.3.
+
+### Upgrading
+
+These change answers. Each closes a hole, but a client can depend on one:
+
+- **A caller with no Hasura role is granted nothing while a permission document
+  is in force.** A verified token without Hasura claims -- the normal shape of
+  a PostgREST token -- is refused with `jwt-missing-role-claims`, and a request
+  with no token is answered from a schema with no tables. Both used to be
+  answered as an administrator. Without a permission document nothing changes.
+- **GraphQL refuses a request with no token when no anonymous role is
+  configured**, with `Anonymous access is disabled`, as REST does. It used to
+  run as a database role literally named `anon`. A request the admin secret or
+  the unauthorized role settled is refused too, with an error naming
+  `PGRST_DB_ANON_ROLE`: without a token, that is the role its transaction runs
+  as.
+- **A GraphQL WebSocket ends when its token expires.** Operations on it are
+  refused with `JWT expired`, open subscriptions end with that message, and the
+  socket closes with code 4401. A connection the admin secret authorised does
+  not expire.
+- **`postrust-proxy` refuses a WebSocket upgrade to a backend declared
+  `scheme = "https"`.** TLS to a backend is not implemented, and the upgrade
+  used to be sent in the clear, `Authorization` header included.
+- **A GraphQL metadata document that only names function `roles` turns the
+  permission layer on.** So does a table's empty `"permissions": {}`. Either
+  used to leave every table open to every role; now, as with any other
+  permission, a role the document grants no table is granted none, and every
+  role but the administrator is answered from a schema without those tables.
+  Add `permissions` for the tables each role should reach. See
+  [What each role may do](docs/configuration.md#what-each-role-may-do).
+
+### Security
+
+- **The startup log shows no database password.** Only the user, host, port and
+  database are logged, parsed from the connection string; a password given as
+  `?password=` or in a URI with no `@` used to be logged as written.
+- **The Cloudflare Worker verifies tokens with jsonwebtoken 12**, up from 10,
+  which brings its RustCrypto dependencies past three advisories:
+  curve25519-dalek 5.1 (RUSTSEC-2026-0620), rsa 0.10 (RUSTSEC-2023-0071) and
+  crypto-bigint 0.7 (RUSTSEC-2026-0387). The last two were ignored in
+  `.cargo/audit.toml` with a reachability argument; all three are now gone
+  from the lockfile and from the ignore list. The server is unaffected: it
+  verifies with jsonwebtoken 9 and ring, and never built these crates.
+- **url 2.5.9** (RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on
+  nested `blob:` URLs) and pin-project-lite 0.2.19, replacing a yanked
+  release.
+
+### Development
+
+- **`docker-compose.yml` reads its credentials from an untracked `.env`** (see
+  `.env.example`), publishes on `127.0.0.1` only, and runs the API as a
+  `NOINHERIT` `authenticator` login instead of the superuser. A volume created
+  before this keeps its old password and has no such role: recreate it with
+  `docker-compose down -v`.
+- **`api.users` in the fixture schema is `security_invoker`**, so the row
+  policies on `public.users` apply through it.
+
 ## 3.4.0
 
 PostgREST conformance goes from 1414 to 1486 of 1499 cases on the full

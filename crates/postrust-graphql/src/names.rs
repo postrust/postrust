@@ -429,6 +429,13 @@ pub struct NameOverrides {
     tables: HashMap<String, TableNames>,
     functions: HashMap<String, FunctionNames>,
     introspection_disabled_for: Vec<String>,
+    /// Whether the document wrote a `permissions` key on any table, or named
+    /// a role on any function, even one that grants nothing.
+    ///
+    /// Kept apart from "some table grants something": `{"permissions": {}}`
+    /// is a document saying every role is granted nothing, which is not the
+    /// same as a document that never mentioned permissions.
+    permissions_declared: bool,
 }
 
 /// The document in its sectioned shape.
@@ -555,6 +562,20 @@ impl NameOverrides {
                 || map.contains_key("introspection_disabled_for")
         });
 
+        // Read off the JSON rather than the parsed tables, where an empty
+        // `permissions` map and an absent one look the same.
+        let table_section = match sectioned {
+            true => parsed.get("tables"),
+            false => Some(&parsed),
+        };
+        let table_permissions_declared = table_section
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|tables| {
+                tables
+                    .values()
+                    .any(|table| table.get("permissions").is_some())
+            });
+
         let (tables, functions, introspection_disabled_for) = match sectioned {
             true => {
                 let document: Sections = serde_json::from_value(parsed)
@@ -596,10 +617,16 @@ impl NameOverrides {
             }
         }
 
+        let permissions_declared = table_permissions_declared
+            || functions
+                .values()
+                .any(|function| !function.roles.is_empty());
+
         Ok(Self {
             tables,
             functions,
             introspection_disabled_for,
+            permissions_declared,
         })
     }
 
@@ -693,10 +720,17 @@ impl NameOverrides {
     /// every table, because a document that grants `user` a filtered view of
     /// `article` and says nothing about `author` is saying `user` cannot read
     /// `author` -- not that `author` is open to everyone.
+    ///
+    /// A document that declares permissions and grants nothing (`{}` on every
+    /// table, or only function permissions) is in force too: it says every
+    /// role not named is granted nothing, and is answered from the empty
+    /// schema rather than the unrestricted one.
     pub fn has_permissions(&self) -> bool {
-        self.tables
-            .values()
-            .any(|table| !table.permissions.is_empty())
+        self.permissions_declared
+            || self
+                .tables
+                .values()
+                .any(|table| !table.permissions.is_empty())
     }
 
     /// Every role the document names, sorted.
@@ -710,6 +744,7 @@ impl NameOverrides {
             .tables
             .values()
             .flat_map(|table| table.permissions.keys())
+            .chain(self.functions.values().flat_map(|function| &function.roles))
             .map(String::as_str)
             .collect();
         roles.sort_unstable();
@@ -1207,6 +1242,32 @@ mod tests {
         assert!(!NameOverrides::parse(SAMPLE).unwrap().has_permissions());
         assert!(NameOverrides::parse(GRANTED).unwrap().has_permissions());
         assert!(NameOverrides::parse("").unwrap().roles().is_empty());
+    }
+
+    /// A document that declares permissions and grants nothing is in force:
+    /// it says every role is granted nothing (assessment finding G2).
+    #[test]
+    fn a_document_that_grants_nothing_still_turns_the_layer_on() {
+        let empty =
+            NameOverrides::parse(r#"{"tables": {"public.orders": {"permissions": {}}}}"#).unwrap();
+        assert!(empty.has_permissions());
+        assert!(empty.roles().is_empty());
+
+        let flat = NameOverrides::parse(r#"{"public.orders": {"permissions": {}}}"#).unwrap();
+        assert!(flat.has_permissions());
+
+        let functions_only = NameOverrides::parse(
+            r#"{"functions": {"public.add_to_score": {"exposed_as": "mutation", "roles": ["user"]}}}"#,
+        )
+        .unwrap();
+        assert!(functions_only.has_permissions());
+        assert_eq!(functions_only.roles(), vec!["user"]);
+
+        let placed_only = NameOverrides::parse(
+            r#"{"functions": {"public.add_to_score": {"exposed_as": "query"}}}"#,
+        )
+        .unwrap();
+        assert!(!placed_only.has_permissions());
     }
 
     #[test]

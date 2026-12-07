@@ -30,13 +30,13 @@ web-time.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 jsonwebtoken.workspace = true
 # Only for the `jwt-rust-crypto` feature below.
-jsonwebtoken10 = { package = "jsonwebtoken", version = "10.4", default-features = false, features = [
+jsonwebtoken12 = { package = "jsonwebtoken", version = "12.0", default-features = false, features = [
     "rust_crypto",
 ], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # On wasm32 (a Cloudflare Worker) ring needs a C cross toolchain, so the
-# verifying is done by jsonwebtoken 10's pure-Rust RustCrypto backend instead.
+# verifying is done by jsonwebtoken 12's pure-Rust RustCrypto backend instead.
 # Renamed, and aliased back to `jsonwebtoken` in lib.rs: the API this crate
 # uses is the same in both. Not used natively, where the RustCrypto backend
 # would cost the server binary 0.7 MB and aws-lc-rs 2.6 MB. No `use_pem`:
@@ -47,20 +47,24 @@ jsonwebtoken10 = { package = "jsonwebtoken", version = "10.4", default-features 
 # even when only HMAC was accepted. Accepting them cost no new crate: the
 # release wasm (before wasm-opt) went from 4,532,688 to 4,569,272 bytes,
 # +36 KB, +11 KB gzipped -- the JWK parsing, not the cryptography.
-jsonwebtoken10 = { package = "jsonwebtoken", version = "10.4", default-features = false, features = [
+#
+# 12 rather than 10 or 11 because it is the first on ed25519-dalek 3 and so
+# on curve25519-dalek 5 (RUSTSEC-2026-0620), and on p256 0.14 and so on a
+# crypto-bigint past RUSTSEC-2026-0387. Its `from_secret` returns a `Result`
+# where 9's returns the key; `keys::SecretKey` reads both.
+jsonwebtoken12 = { package = "jsonwebtoken", version = "12.0", default-features = false, features = [
     "rust_crypto",
 ] }
-# Not used directly: this turns on the browser/Workers randomness backend that
-# the RustCrypto keys need, and that otherwise refuses wasm32. chrono's clock
-# comes from its default `wasmbind` feature.
-getrandom = { version = "0.2", features = ["js"] }
+# No getrandom here: jsonwebtoken 12 turns on the browser/Workers randomness
+# backend (getrandom 0.4's `wasm_js`) itself. chrono's clock comes from its
+# default `wasmbind` feature.
 
 [features]
 # For testing only, and not part of the crate's public promise: verify tokens
-# natively with jsonwebtoken 10 and RustCrypto, the code path a wasm32 build
+# natively with jsonwebtoken 12 and RustCrypto, the code path a wasm32 build
 # (a Cloudflare Worker) takes, so CI can run this crate's tests against it
 # without a JavaScript host.
-jwt-rust-crypto = ["dep:jsonwebtoken10"]
+jwt-rust-crypto = ["dep:jsonwebtoken12"]
 
 [dev-dependencies]
 pretty_assertions.workspace = true

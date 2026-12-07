@@ -726,7 +726,8 @@ matters:
 
 | | meaning |
 |---|---|
-| no `permissions` key anywhere in the document | no permission layer at all — database roles and RLS, as before |
+| no `permissions` key on any table and no `roles` on any function | no permission layer at all — database roles and RLS, as before |
+| a `permissions` key, even an empty one, or a function's `roles` | the layer is on, for every table |
 | a role absent from a table's `permissions` | that role cannot touch that table |
 | `select` absent for a role that has `insert` | it may write rows it cannot read |
 | `columns` absent from a write permission | every column, which is Hasura's own default |
@@ -734,7 +735,11 @@ matters:
 The third column of that table is why one permission anywhere turns the layer
 on for every table: a document granting `user` a filtered view of `article` and
 saying nothing about `author` is saying `user` cannot read `author` — not that
-`author` is open to everyone.
+`author` is open to everyone. The same goes for a document whose only
+permission is a function's `roles`, or a table's empty `permissions: {}`: it is
+a permission layer that grants no table to anyone, so every role but the
+administrator is answered from a schema with no tables in it. Grant the tables
+those roles should read alongside it.
 
 `scripts/hasura-names.py` converts these from Hasura's own metadata alongside
 the names, from a running engine, a metadata directory, an export, or a list of

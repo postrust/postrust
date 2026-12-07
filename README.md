@@ -85,7 +85,15 @@ cargo build --release
 ### Running with Docker
 
 ```bash
-# Start PostgreSQL and Postrust
+# Development only. Credentials and the JWT secret come from an untracked
+# .env: copy the example and fill in every value first.
+cp .env.example .env
+
+# Upgrading? A postgres_data volume from before .env keeps its old superuser
+# password and has no authenticator role; recreate it (deletes local dev data):
+# docker-compose down -v
+
+# Start PostgreSQL and Postrust (both published on 127.0.0.1 only)
 docker-compose up -d
 
 # API is available at http://localhost:3000, mounted under /api by default
@@ -520,9 +528,9 @@ docker-compose up
 # Unit tests
 cargo test
 
-# Integration tests (requires PostgreSQL)
+# Integration tests (requires PostgreSQL; needs .env, see .env.example)
 docker-compose up -d postgres
-DATABASE_URL="postgres://postgres:postgres@localhost:5432/postrust_test" cargo test
+DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:5432/postrust_test" cargo test
 
 # With coverage
 cargo tarpaulin --out Html

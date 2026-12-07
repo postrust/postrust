@@ -173,9 +173,62 @@ async fn the_admin_secret_wins_over_a_bad_token() {
     assert!(refused_as_invalid_jwt(&answered), "{answered}");
 }
 
+/// The admin secret with no token, on a server with no anonymous role. The
+/// caller authenticated, so it is not told anonymous access is disabled: it is
+/// told the database role it would run as is not configured, and where to
+/// configure it. The same for the unauthorized role. A request that offers
+/// nothing is still asked for the secret.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_admin_secret_without_an_anonymous_role_names_the_missing_setting() {
+    let mut config = config(Some(SECRET));
+    config.db_anon_role = None;
+    config.hasura_admin_secret = Some("s3cret".to_string());
+    let app = build(config.clone(), Host::LAMBDA)
+        .await
+        .expect("build")
+        .router;
+
+    let no_database_role = |answered: &Value| {
+        answered.pointer("/errors/0/extensions/code") == Some(&json!("access-denied"))
+            && answered
+                .pointer("/errors/0/message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| {
+                    message.contains("PGRST_DB_ANON_ROLE") && message.contains("db_anon_role")
+                })
+            && answered.get("data").is_none_or(Value::is_null)
+    };
+
+    let answered = post(
+        &app,
+        &[("x-hasura-admin-secret", "s3cret".to_string())],
+        json!({"query": "{ __typename }"}),
+    )
+    .await;
+    assert!(no_database_role(&answered), "{answered}");
+
+    // No secret offered on a server that has one: asked for the secret, as
+    // before, since nothing has settled who is asking. (A server with no
+    // secret answers "Anonymous access is disabled"; the test below has it.)
+    let answered = ask(&app, None).await;
+    assert_eq!(
+        answered.pointer("/errors/0/message"),
+        Some(&json!("\"x-hasura-admin-secret\" required, but not found")),
+        "{answered}"
+    );
+
+    // The unauthorized role settles who is asking in Hasura's sense, and
+    // still leaves no database role to run as.
+    config.hasura_unauthorized_role = Some("guest".to_string());
+    let app = build(config, Host::LAMBDA).await.expect("build").router;
+    let answered = ask(&app, None).await;
+    assert!(no_database_role(&answered), "{answered}");
+}
+
 /// A token that verifies and names no role, on a server with no anonymous
 /// role, is refused -- REST answers it 401 -- rather than served as a role
-/// nobody chose. A request with no token at all is unchanged.
+/// nobody chose. So is a request with no token at all.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn a_verified_token_naming_no_role_is_refused_without_an_anonymous_role() {
@@ -200,8 +253,18 @@ async fn a_verified_token_naming_no_role_is_refused_without_an_anonymous_role() 
         "{answered}"
     );
 
+    // No token and no anonymous role: refused, as REST refuses it, rather than
+    // run as a role literally named `anon` (assessment finding G3).
     let answered = ask(&app, None).await;
-    assert_eq!(answered["data"]["__typename"], "query_root", "{answered}");
+    assert_eq!(
+        answered.pointer("/errors/0/message"),
+        Some(&json!("Anonymous access is disabled")),
+        "{answered}"
+    );
+    assert!(
+        answered.get("data").is_none_or(Value::is_null),
+        "{answered}"
+    );
 
     // With an anonymous role, a token naming none is that role, as in REST.
     let app = router(Some(SECRET)).await;
