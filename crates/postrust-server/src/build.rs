@@ -810,9 +810,9 @@ async fn assemble(
                 // expires with the token and how a missing database role is
                 // refused.
                 enum Settled {
-                    ByToken,
-                    ByHasuraAuth,
-                    ByNothing,
+                    Token,
+                    HasuraAuth,
+                    Nothing,
                 }
 
                 // Whether a Hasura permission document is in force. While it
@@ -841,7 +841,7 @@ async fn assemble(
                         Some(identity.role),
                         identity.session,
                         identity.elevated,
-                        Settled::ByHasuraAuth,
+                        Settled::HasuraAuth,
                     ),
                     (postrust_auth::SecretOutcome::Rejected, _) => {
                         return Err(postrust_graphql::hasura::denied(
@@ -879,7 +879,7 @@ async fn assemble(
                                 role,
                                 postrust_auth::hasura::session_from_claims(claims),
                                 false,
-                                Settled::ByToken,
+                                Settled::Token,
                             ),
                             postrust_auth::hasura::TokenRole::NotAllowed => {
                                 return Err(postrust_graphql::hasura::denied(
@@ -897,7 +897,7 @@ async fn assemble(
                                 Some(identity.role),
                                 identity.session,
                                 false,
-                                Settled::ByHasuraAuth,
+                                Settled::HasuraAuth,
                             ),
                             None => {
                                 return Err(postrust_graphql::hasura::denied(
@@ -913,14 +913,14 @@ async fn assemble(
                         postrust_auth::hasura::session_from_claims(claims),
                         false,
                         match token_verified {
-                            true => Settled::ByToken,
-                            false => Settled::ByNothing,
+                            true => Settled::Token,
+                            false => Settled::Nothing,
                         },
                     ),
                 };
                 let expires_at = match settled {
-                    Settled::ByToken => token_expires_at,
-                    Settled::ByHasuraAuth | Settled::ByNothing => None,
+                    Settled::Token => token_expires_at,
+                    Settled::HasuraAuth | Settled::Nothing => None,
                 };
 
                 // No token verified and no anonymous role configured: there
@@ -935,8 +935,8 @@ async fn assemble(
                 // rather than being told it is anonymous.
                 let Some(auth_result) = auth_result else {
                     return Err(match settled {
-                        Settled::ByHasuraAuth => postrust_graphql::hasura::no_database_role(),
-                        Settled::ByToken | Settled::ByNothing => {
+                        Settled::HasuraAuth => postrust_graphql::hasura::no_database_role(),
+                        Settled::Token | Settled::Nothing => {
                             postrust_graphql::hasura::anonymous_disabled()
                         }
                     });

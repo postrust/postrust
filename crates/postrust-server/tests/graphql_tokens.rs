@@ -220,7 +220,6 @@ async fn the_admin_secret_without_an_anonymous_role_names_the_missing_setting() 
 
     // The unauthorized role settles who is asking in Hasura's sense, and
     // still leaves no database role to run as.
-    let mut config = config;
     config.hasura_unauthorized_role = Some("guest".to_string());
     let app = build(config, Host::LAMBDA).await.expect("build").router;
     let answered = ask(&app, None).await;
