@@ -3,6 +3,16 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A schema-qualified PostgreSQL type name is sanitized into a valid GraphQL
+  scalar name** instead of being emitted with a dot. `public.fa_cases` becomes
+  `pg_type__public_fa_cases`. The `pg_type__` prefix is reserved: a table whose
+  generated type name would start with it gets a `t_` prefix instead, so the
+  scalar cannot replace that table's object type.
+
 ## 3.5.0
 
 A security release. It closes the findings of a runtime assessment of 3.4.0,

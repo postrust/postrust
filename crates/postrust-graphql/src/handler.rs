@@ -9916,7 +9916,10 @@ fn json_to_value(json: serde_json::Value) -> Value {
 mod tests {
     use super::*;
     use indexmap::IndexMap;
-    use postrust_core::schema_cache::{Cardinality, Column, Relationship, Table};
+    use postrust_core::schema_cache::{
+        Cardinality, Column, ComputedColumn, FuncVolatility, Relationship, RetType, Routine,
+        RoutineParam, Table,
+    };
     use postrust_core::QualifiedIdentifier;
     use std::collections::{HashMap, HashSet};
 
@@ -10251,6 +10254,90 @@ mod tests {
             eprintln!("Schema build error: {:?}", e);
         }
         assert!(result.is_ok(), "Schema build failed: {:?}", result.err());
+    }
+
+    #[test]
+    fn a_sanitized_row_type_scalar_does_not_replace_its_table_object() {
+        let mut cache = create_test_schema_cache();
+        let mut fa_cases = create_test_table("fa_cases");
+        fa_cases.schema = "app".into();
+        cache
+            .tables
+            .insert(fa_cases.qualified_identifier(), fa_cases);
+        let routine = Routine {
+            schema: "app".into(),
+            name: "fa_cases_identity".into(),
+            description: None,
+            params: vec![
+                RoutineParam {
+                    name: "users".into(),
+                    param_type: "public.users".into(),
+                    type_max_length: "public.users".into(),
+                    required: true,
+                    variadic: false,
+                },
+                RoutineParam {
+                    name: "other".into(),
+                    param_type: "app.fa_cases".into(),
+                    type_max_length: "app.fa_cases".into(),
+                    required: true,
+                    variadic: false,
+                },
+            ],
+            return_type: RetType::Single("boolean".into()),
+            returns_composite: false,
+            volatility: FuncVolatility::Immutable,
+            has_variadic: false,
+            isolation_level: None,
+            settings: vec![],
+            is_procedure: false,
+            media_type: None,
+            media_base_type: None,
+            output_columns: vec![],
+        };
+        cache
+            .routines
+            .insert(routine.qualified_identifier(), vec![routine]);
+        cache
+            .tables
+            .get_mut(&QualifiedIdentifier::new("public", "users"))
+            .unwrap()
+            .computed_columns
+            .insert(
+                "fa_case".into(),
+                ComputedColumn {
+                    function: QualifiedIdentifier::new("app", "fa_cases_identity"),
+                    data_type: "boolean".into(),
+                    description: None,
+                    row_argument: Some("users".into()),
+                    session_argument: None,
+                    takes_arguments: true,
+                },
+            );
+
+        let config = SchemaConfig::default().with_schemas(vec!["public".into(), "app".into()]);
+        let generated = build_schema(&cache, &config);
+        let schema = build_dynamic_schema(
+            &generated,
+            &cache,
+            None,
+            None,
+            Arc::new(Default::default()),
+            std::time::Duration::from_secs(30),
+            None,
+        )
+        .expect("a schema with a row-typed function argument should build");
+        let sdl = schema.sdl();
+
+        assert!(sdl.contains("type app_fa_cases "), "table object:\n{sdl}");
+        assert!(
+            sdl.contains("scalar pg_type__app_fa_cases"),
+            "row-type scalar:\n{sdl}"
+        );
+        assert!(
+            !sdl.contains("scalar app_fa_cases\n"),
+            "the scalar did not replace the table object:\n{sdl}"
+        );
     }
 
     #[test]

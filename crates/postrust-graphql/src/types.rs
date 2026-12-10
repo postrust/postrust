@@ -129,6 +129,15 @@ pub fn pg_type_to_graphql(pg_type: &str) -> GraphQLType {
     }
 }
 
+/// Names this server gives a PostgreSQL type when PostgreSQL's name is not a
+/// GraphQL name.
+///
+/// The prefix is reserved: `base_name_for` moves a table whose generated name
+/// starts with it out of the way. Without that, `app.fa_cases` would sanitize
+/// to `app_fa_cases`, the same name `app.fa_cases`'s table object already has,
+/// and the scalar would replace that object in the schema.
+pub(crate) const GRAPHQL_TYPE_PREFIX: &str = "pg_type__";
+
 /// Turn a PostgreSQL type name into one GraphQL can name.
 fn graphql_type_name(name: &str) -> String {
     let mut sanitized: String = name
@@ -141,8 +150,12 @@ fn graphql_type_name(name: &str) -> String {
             }
         })
         .collect();
+    let needs_prefix = sanitized != name;
     if sanitized.is_empty() || sanitized.starts_with(|c: char| c.is_ascii_digit()) {
         sanitized.insert(0, '_');
+    }
+    if needs_prefix {
+        sanitized.insert_str(0, GRAPHQL_TYPE_PREFIX);
     }
     sanitized
 }
@@ -165,11 +178,16 @@ mod tests {
     fn test_pg_to_graphql_sanitizes_schema_qualified_type_names() {
         assert_eq!(
             pg_type_to_graphql("public.fa_cases"),
-            GraphQLType::Custom("public_fa_cases".to_string())
+            GraphQLType::Custom("pg_type__public_fa_cases".to_string())
         );
         assert_eq!(
             pg_type_to_graphql("\"odd type\""),
-            GraphQLType::Custom("_odd_type_".to_string())
+            GraphQLType::Custom("pg_type___odd_type_".to_string())
+        );
+        // A name that is already a GraphQL name keeps its spelling.
+        assert_eq!(
+            pg_type_to_graphql("geometry"),
+            GraphQLType::Custom("geometry".to_string())
         );
     }
 
