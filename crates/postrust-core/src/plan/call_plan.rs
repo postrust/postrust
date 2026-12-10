@@ -447,11 +447,13 @@ mod tests {
     #[test]
     fn test_json_null_rpc_argument_stays_null() {
         let body = bytes::Bytes::from_static(br#"{"p_uuid":null,"p_ts":null}"#);
-        let mut request = ApiRequest::default();
-        request.payload = Some(Payload::ProcessedJson {
-            raw: body,
-            keys: ["p_uuid", "p_ts"].into_iter().map(str::to_string).collect(),
-        });
+        let request = ApiRequest {
+            payload: Some(Payload::ProcessedJson {
+                raw: body,
+                keys: ["p_uuid", "p_ts"].into_iter().map(str::to_string).collect(),
+            }),
+            ..Default::default()
+        };
         let routine = Routine {
             params: vec![
                 crate::schema_cache::RoutineParam {
@@ -473,16 +475,21 @@ mod tests {
         };
 
         let plan = CallPlan::from_request(&request, &routine).unwrap();
-        match plan.params {
+        match &plan.params {
             CallParams::Named(params) => assert_eq!(
                 params,
-                vec![
-                    ("p_ts".to_string(), None),
-                    ("p_uuid".to_string(), None),
-                ]
+                &vec![("p_ts".to_string(), None), ("p_uuid".to_string(), None),]
             ),
             other => panic!("expected named null parameters, got {other:?}"),
         }
+
+        let sql = crate::query::QueryBuilder::build_call(&plan, None)
+            .unwrap()
+            .sql()
+            .to_string();
+        assert!(sql.contains("NULL::timestamp with time zone"), "got {sql}");
+        assert!(sql.contains("NULL::uuid"), "got {sql}");
+        assert!(!sql.contains("''"), "got {sql}");
     }
 
     #[test]
