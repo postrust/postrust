@@ -91,7 +91,7 @@ hyper = { version = "1.5", features = ["full"] }
 # Without a TLS feature sqlx does not merely lack the option: `sslmode=require`
 # fails outright with "SQLx was built without TLS support enabled", and the
 # default `sslmode=prefer` silently connects in cleartext.
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "json", "chrono", "uuid", "bigdecimal"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "json", "chrono", "uuid", "bigdecimal"] }
 deadpool-postgres = "0.14"
 tokio-postgres = "0.7"
 
