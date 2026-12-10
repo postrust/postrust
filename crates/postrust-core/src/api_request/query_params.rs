@@ -59,7 +59,11 @@ pub fn parse_query_params_with(
         .join("&");
 
     for (key, value) in pairs {
-        let decoded_value = percent_decode_str(value)
+        // PostgREST reads the query string with `parseQueryReplacePlus True`:
+        // a raw `+` is a space, while `%2B` is a literal plus. URLSearchParams
+        // writes `select=id, name` as `select=id%2C+name`, so leaving `+`
+        // alone turned the second item into a column named `+name`.
+        let decoded_value = percent_decode_str(&value.replace('+', " "))
             .decode_utf8()
             .map_err(|_| Error::InvalidQueryParam(key.into()))?
             .to_string();
@@ -67,7 +71,7 @@ pub fn parse_query_params_with(
         // The key is decoded as well as the value. A filter on a JSON path
         // arrives as `data-%3E%3Eb` from any client that escapes `>`, and
         // would otherwise be looked up as a column of that literal name.
-        let decoded_key = percent_decode_str(key)
+        let decoded_key = percent_decode_str(&key.replace('+', " "))
             .decode_utf8()
             .map_err(|_| Error::InvalidQueryParam(key.into()))?
             .to_string();
@@ -1887,7 +1891,7 @@ mod tests {
             } => {
                 assert_eq!(*op, FtsOperator::Fts);
                 assert_eq!(language.as_deref(), Some("english"));
-                assert_eq!(value, "search+term");
+                assert_eq!(value, "search term");
             }
             _ => panic!("Expected FTS operation"),
         }
@@ -1968,5 +1972,33 @@ mod tests {
             error.to_string(),
             "\"failed to parse logic tree ((,))\" (line 1, column 4)"
         );
+    }
+
+    #[test]
+    fn test_parse_select_decodes_plus_as_space() {
+        let params = parse_query_params("select=id%2C+task_type%2C+title", false).unwrap();
+        let names = params
+            .select
+            .iter()
+            .map(|item| match item {
+                SelectItem::Field { field, .. } => field.name.as_str(),
+                _ => panic!("expected field select"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["id", "task_type", "title"]);
+    }
+
+    #[test]
+    fn test_parse_query_params_decodes_plus_as_space_but_not_percent_encoded_plus() {
+        let params = parse_query_params("name=eq.a+b&tag=eq.a%2Bb", false).unwrap();
+        let values = params
+            .filters_root
+            .iter()
+            .map(|filter| match &filter.op_expr.operation {
+                Operation::Quant { value, .. } => value.as_str(),
+                _ => panic!("expected quant operation"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["a b", "a+b"]);
     }
 }
