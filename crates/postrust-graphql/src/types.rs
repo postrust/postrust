@@ -150,7 +150,12 @@ fn graphql_type_name(name: &str) -> String {
             }
         })
         .collect();
-    let needs_prefix = sanitized != name;
+    // GraphQL reserves every name beginning with `__` for introspection, and
+    // the generated-type prefix itself must stay unambiguous even when a real
+    // PostgreSQL type already spells it.
+    let needs_prefix = sanitized != name
+        || sanitized.starts_with("__")
+        || sanitized.starts_with(GRAPHQL_TYPE_PREFIX);
     if sanitized.is_empty() || sanitized.starts_with(|c: char| c.is_ascii_digit()) {
         sanitized.insert(0, '_');
     }
@@ -188,6 +193,11 @@ mod tests {
         assert_eq!(
             pg_type_to_graphql("geometry"),
             GraphQLType::Custom("geometry".to_string())
+        );
+        // The generated prefix itself cannot pass through unchanged.
+        assert_eq!(
+            pg_type_to_graphql("pg_type__public_fa_cases"),
+            GraphQLType::Custom("pg_type__pg_type__public_fa_cases".to_string())
         );
     }
 
