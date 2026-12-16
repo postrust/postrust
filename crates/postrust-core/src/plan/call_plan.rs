@@ -483,12 +483,11 @@ mod tests {
             other => panic!("expected named null parameters, got {other:?}"),
         }
 
-        let sql = crate::query::QueryBuilder::build_call(&plan, None)
-            .unwrap()
-            .sql()
-            .to_string();
-        assert!(sql.contains("NULL::timestamp with time zone"), "got {sql}");
-        assert!(sql.contains("NULL::uuid"), "got {sql}");
+        let fragment = crate::query::QueryBuilder::build_call(&plan, None).unwrap();
+        let sql = fragment.sql();
+        assert!(sql.contains("$1::timestamp with time zone"), "got {sql}");
+        assert!(sql.contains("$2::uuid"), "got {sql}");
+        assert!(fragment.params().iter().all(|p| p.is_null()));
         assert!(!sql.contains("''"), "got {sql}");
     }
 

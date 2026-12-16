@@ -957,6 +957,8 @@ impl QueryBuilder {
         // signature; binding everything as `text` only works for text-taking
         // functions. An argument the schema cache doesn't know is left
         // untyped, so PostgreSQL applies its own inference rather than failing.
+        // A null is a bound parameter too, so a call with a null and one with
+        // a value keep the same statement shape for prepared statements.
         let declared_type = |name: &str| {
             plan.param_types
                 .iter()
@@ -982,8 +984,8 @@ impl QueryBuilder {
                         frag.push(" => ");
                     }
                     match (value, declared_type(name)) {
-                        (None, Some(pg_type)) => frag.push(&format!("NULL::{}", pg_type)),
-                        (None, None) => frag.push("NULL"),
+                        (None, Some(pg_type)) => frag.push_typed_param(SqlParam::Null, &pg_type),
+                        (None, None) => frag.push_param(SqlParam::Null),
                         (Some(value), Some(pg_type)) => {
                             frag.push_typed_param(SqlParam::Text(value.clone()), &pg_type)
                         }
@@ -997,8 +999,10 @@ impl QueryBuilder {
                         frag.push(", ");
                     }
                     match (value, plan.param_types.get(i)) {
-                        (None, Some((_, pg_type))) => frag.push(&format!("NULL::{}", pg_type)),
-                        (None, None) => frag.push("NULL"),
+                        (None, Some((_, pg_type))) => {
+                            frag.push_typed_param(SqlParam::Null, pg_type)
+                        }
+                        (None, None) => frag.push_param(SqlParam::Null),
                         (Some(value), Some((_, pg_type))) => {
                             frag.push_typed_param(SqlParam::Text(value.clone()), pg_type)
                         }
