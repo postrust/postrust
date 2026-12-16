@@ -21,6 +21,10 @@ pub struct GraphQLField {
     /// PostgreSQL type, required)`. Empty for a column, and for a computed
     /// field that takes only the row and the session.
     pub arguments: Vec<(String, String, bool)>,
+    /// The PostgreSQL type this field's scalar is spelled from, when it came
+    /// from the database. The scalar's description names that type, even where
+    /// its GraphQL name had to be sanitized to a different spelling.
+    pub source_type: Option<String>,
 }
 
 impl GraphQLField {
@@ -36,6 +40,7 @@ impl GraphQLField {
             nullable,
             is_pk: column.is_pk,
             arguments: Vec::new(),
+            source_type: Some(column.nominal_type.clone()),
         }
     }
 
@@ -114,6 +119,7 @@ impl TableObjectType {
             nullable: true,
             is_pk: false,
             arguments: Vec::new(),
+            source_type: Some(computed.data_type.clone()),
         }
     }
 

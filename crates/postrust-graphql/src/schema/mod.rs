@@ -293,13 +293,19 @@ fn type_name_of(rendered: &str) -> (Option<String>, String) {
 fn base_name_for(table: &Table, config: &SchemaConfig) -> String {
     // A name that was given is the answer; the rest of this is what to call a
     // table nobody named.
-    if let Some(given) = config.names.base_name(&table.schema, &table.name) {
-        return given.to_string();
-    }
-    if table.schema == config.default_schema() {
+    let base = if let Some(given) = config.names.base_name(&table.schema, &table.name) {
+        given.to_string()
+    } else if table.schema == config.default_schema() {
         table.name.clone()
     } else {
         format!("{}_{}", table.schema, table.name)
+    };
+    // Sanitized PostgreSQL type names use this prefix. A table type must not,
+    // or it would take the scalar's place when the scalar is registered later.
+    if base.starts_with(crate::types::GRAPHQL_TYPE_PREFIX) {
+        format!("t_{base}")
+    } else {
+        base
     }
 }
 
