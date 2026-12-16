@@ -822,7 +822,10 @@ fn build_dynamic_schema(
         builder = builder.register(input);
     }
 
-    let mut scalar_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Each scalar's GraphQL name paired with the PostgreSQL type it came from.
+    // A sanitized name would otherwise hide the real type in the description.
+    let mut scalar_sources: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for object in generated.object_types.values() {
         // Both halves. A column a role may set without seeing is named by the
         // insert input and by nothing a read produces, so collecting only the
@@ -830,17 +833,27 @@ fn build_dynamic_schema(
         // schema mentions but never registers makes the whole schema
         // unbuildable, which costs the role every field it has.
         for field in object.fields.iter().chain(&object.writable_fields) {
-            scalar_names.insert(leaf_scalar_name(&field.graphql_type));
+            let name = leaf_scalar_name(&field.graphql_type);
+            let source = field.source_type.clone().unwrap_or_else(|| name.clone());
+            scalar_sources.entry(name).or_insert(source);
         }
     }
     // Used as an argument type in its own right, whether or not any column is
     // one: `objects`, `_set` and the mutation inputs are still JSON.
-    scalar_names.insert("JSON".to_string());
+    scalar_sources
+        .entry("JSON".to_string())
+        .or_insert_with(|| "JSON".to_string());
     // A function's arguments name scalars of their own: a table may have no
     // geometry column while a function takes one.
+    let mut add_pg_type = |pg_type: &str| {
+        let name = leaf_scalar_name(&crate::types::pg_type_to_graphql(pg_type));
+        scalar_sources
+            .entry(name)
+            .or_insert_with(|| pg_type.to_string());
+    };
     for function in &generated.function_fields {
         for (_, pg_type, _) in &function.arguments {
-            scalar_names.insert(leaf_scalar_name(&crate::types::pg_type_to_graphql(pg_type)));
+            add_pg_type(pg_type);
         }
     }
     // The same for the functions behind computed fields, whose arguments are
@@ -848,14 +861,14 @@ fn build_dynamic_schema(
     for object in generated.object_types.values() {
         for field in &object.fields {
             for (_, pg_type, _) in &field.arguments {
-                scalar_names.insert(leaf_scalar_name(&crate::types::pg_type_to_graphql(pg_type)));
+                add_pg_type(pg_type);
             }
         }
     }
     for relationships in generated.relationship_fields.values() {
         for relationship in relationships {
             for (_, pg_type, _) in &relationship.arguments {
-                scalar_names.insert(leaf_scalar_name(&crate::types::pg_type_to_graphql(pg_type)));
+                add_pg_type(pg_type);
             }
         }
     }
@@ -865,9 +878,11 @@ fn build_dynamic_schema(
     // raster comparison names `geometry`. Taken from what was generated rather
     // than listed here, because a list here is a second place to keep in step
     // and it fell out of step twice.
-    scalar_names.extend(bool_exp_scalars);
+    for name in bool_exp_scalars {
+        scalar_sources.entry(name.clone()).or_insert(name);
+    }
 
-    for name in scalar_names {
+    for (name, source) in scalar_sources {
         if matches!(name.as_str(), "Int" | "Float" | "String" | "Boolean" | "ID") {
             continue;
         }
@@ -878,7 +893,7 @@ fn build_dynamic_schema(
             continue;
         }
         builder = builder
-            .register(Scalar::new(&name).description(format!("The PostgreSQL `{}` type.", name)));
+            .register(Scalar::new(&name).description(format!("The PostgreSQL `{}` type.", source)));
     }
 
     // Register the boolean expression inputs -- one per table, plus one
@@ -10337,6 +10352,10 @@ mod tests {
         assert!(
             !sdl.contains("scalar app_fa_cases\n"),
             "the scalar did not replace the table object:\n{sdl}"
+        );
+        assert!(
+            sdl.contains("The PostgreSQL `app.fa_cases` type."),
+            "the scalar description names the real type:\n{sdl}"
         );
     }
 
