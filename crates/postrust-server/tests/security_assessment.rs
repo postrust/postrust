@@ -291,6 +291,17 @@ async fn d2_the_starter_users_view_hides_inactive_users_from_anon() {
 /// `authors` 1 and 2 belong to users 2 and 3; user 2 owns two notes and user 3
 /// owns three, and `authors.rank` and `notes.score` sort them.
 async fn scratch(name: &str, permissions: &str, host: Host) -> (Router, sqlx::PgPool) {
+    scratch_as(name, permissions, host, false).await
+}
+
+/// The same, with `notes` partitioned where asked: an insert through a
+/// partitioned table is one PostgreSQL returns no system column from.
+async fn scratch_as(
+    name: &str,
+    permissions: &str,
+    host: Host,
+    partitioned: bool,
+) -> (Router, sqlx::PgPool) {
     let pool = sqlx::PgPool::connect(&config().db_uri).await.unwrap();
     let ddl = r#"
         DROP SCHEMA IF EXISTS "$S" CASCADE;
@@ -307,8 +318,19 @@ async fn scratch(name: &str, permissions: &str, host: Host) -> (Router, sqlx::Pg
             (2, 3, 'theirs', 100), (2, 3, 'theirs-2', 100), (1, 3, 'theirs-3', 1);
         GRANT USAGE ON SCHEMA "$S" TO web_user;
         GRANT ALL ON ALL TABLES IN SCHEMA "$S" TO web_user;
-        GRANT ALL ON ALL SEQUENCES IN SCHEMA "$S" TO web_user;"#
-        .replace("$S", name);
+        GRANT ALL ON ALL SEQUENCES IN SCHEMA "$S" TO web_user;"#;
+    // A unique constraint on a partitioned table has to hold the partition
+    // key, so the key is the slug and `id` is left without one.
+    let ddl = match partitioned {
+        false => ddl.to_string(),
+        true => ddl.replace("id serial PRIMARY KEY", "id serial").replace(
+            "UNIQUE (slug));",
+            r#"UNIQUE (slug)) PARTITION BY HASH (slug);
+        CREATE TABLE "$S".notes_0 PARTITION OF "$S".notes FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+        CREATE TABLE "$S".notes_1 PARTITION OF "$S".notes FOR VALUES WITH (MODULUS 2, REMAINDER 1);"#,
+        ),
+    }
+    .replace("$S", name);
     sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
         .execute(&pool)
         .await
@@ -444,6 +466,60 @@ async fn g11_an_upsert_is_checked_as_the_write_it_was() {
             .await
             .unwrap();
     assert_eq!(fresh, 2);
+}
+
+/// The same on a partitioned table, where `xmax` cannot be read to tell the
+/// two writes apart: PostgreSQL 12 and later answer `cannot retrieve a system
+/// column in this context` (G11).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g11_an_upsert_into_a_partitioned_table_is_checked_as_the_write_it_was() {
+    let user = hasura_token("2");
+    let written = |answer: &Value| answer["data"]["insert_notes"]["affected_rows"].as_i64();
+    let (app, pool) = scratch_as(
+        "assess_g11_partitioned",
+        &scratch_permissions(json!({
+            "select": {"columns": "*", "filter": {}},
+            "insert": {"columns": "*", "check": own()},
+            "update": {"columns": "*", "filter": {}, "check": {"owner": {"_eq": 3}}},
+        })),
+        Host::LAMBDA,
+        true,
+    )
+    .await;
+    let refused = graphql(&app, Some(&user), &upsert("fresh", 3)).await;
+    assert_eq!(code(&refused), Some("permission-error"), "{refused}");
+    let inserted = graphql(&app, Some(&user), &upsert("fresh", 2)).await;
+    assert_eq!(written(&inserted), Some(1), "{inserted}");
+    let refused = graphql(&app, Some(&user), &upsert("theirs", 2)).await;
+    assert_eq!(code(&refused), Some("permission-error"), "{refused}");
+    let updated = graphql(&app, Some(&user), &upsert("theirs", 3)).await;
+    assert_eq!(written(&updated), Some(1), "{updated}");
+
+    // One mutation, two upserts: the row the first overwrote does not make
+    // the second, which adds one, answer to the update check.
+    let both = r#"mutation { insert_notes(objects: [
+            {slug: "theirs-2", owner: 3, body: "new"}, {slug: "fresh-2", owner: 2, body: "new"}],
+            on_conflict: {constraint: notes_slug_key, update_columns: [body, owner]})
+            { affected_rows } }"#;
+    let answered = graphql(&app, Some(&user), both).await;
+    assert_eq!(written(&answered), Some(2), "{answered}");
+
+    let owners: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT slug, owner FROM assess_g11_partitioned.notes
+         WHERE slug IN ('fresh', 'fresh-2', 'theirs') ORDER BY slug",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        owners,
+        vec![
+            ("fresh".to_string(), 2),
+            ("fresh-2".to_string(), 2),
+            ("theirs".to_string(), 3)
+        ]
+    );
 }
 
 fn ids(answer: &Value, root: &str) -> Vec<i64> {

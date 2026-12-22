@@ -5409,8 +5409,10 @@ fn insert_row<'life>(
         // clause so a predicate on it can number its parameters after theirs.
         let column_names: Vec<&str> = columns.keys().map(|k| k.as_str()).collect();
         let mut conflict_values: Vec<serde_json::Value> = Vec::new();
-        // Whether the statement may overwrite a row rather than add one.
+        // Whether the statement may overwrite a row rather than add one, and
+        // the value it leaves in `OVERWRITE_SETTING` when it does.
         let mut overwrites = false;
+        let mut overwrite_mark: Option<String> = None;
         let conflict_sql = match &context.on_conflict {
             Some(serde_json::Value::Object(spec)) => {
                 let constraint = spec.get("constraint").and_then(|v| v.as_str());
@@ -5544,10 +5546,39 @@ fn insert_row<'life>(
                                 &mut conflict_values,
                                 &mut alias_counter,
                             )?
-                            .map(|sql| format!(" WHERE {}", sql))
-                            .unwrap_or_default()
                         }
-                        None => String::new(),
+                        None => None,
+                    };
+                    // Where the update permission has a check, the statement
+                    // says which write it turned out to be. This is evaluated
+                    // only for a row that is already there, and what it sets
+                    // is read back in `RETURNING` -- see the check below.
+                    let checked = crate::role::write_check(
+                        &context.caller,
+                        context.names,
+                        schema_name,
+                        table_name,
+                        crate::role::Verb::Update,
+                    )
+                    .map_err(|fault| coded_error(fault.code(), fault.to_string()))?
+                    .is_some();
+                    let marked = checked.then(|| {
+                        let mark = OVERWRITE_MARK
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .to_string();
+                        conflict_values.push(serde_json::Value::String(mark.clone()));
+                        overwrite_mark = Some(mark);
+                        format!(
+                            "set_config('{}', ${}::text, true) IS NOT NULL",
+                            OVERWRITE_SETTING, param_idx
+                        )
+                    });
+                    let condition = match (marked, condition) {
+                        (None, None) => String::new(),
+                        (Some(only), None) | (None, Some(only)) => format!(" WHERE {}", only),
+                        (Some(marked), Some(condition)) => {
+                            format!(" WHERE {} AND ({})", marked, condition)
+                        }
                     };
                     format!(
                         " ON CONFLICT ON CONSTRAINT {} DO UPDATE SET {}{}",
@@ -5612,22 +5643,33 @@ fn insert_row<'life>(
             // `ON CONFLICT DO UPDATE` writes one of two rows, and which one is
             // known only once it is written: a new row answers to the insert
             // permission's check and an overwritten one to the update
-            // permission's. `xmax` is zero on a row this statement inserted
-            // and is not on one it updated. An update permission with no check
-            // leaves the insert check deciding both, which is Hasura's rule;
-            // one whose check is `{}` is read the same way, which is stricter.
+            // permission's. The conflict clause's `WHERE` is evaluated only
+            // for a row that is already there, and leaves this statement's
+            // own mark in a transaction-local setting when it is; a row the
+            // statement inserted never sets it, and a mark left by an earlier
+            // statement of the transaction is not this one's. Not `xmax = 0`,
+            // which is how Hasura tells them apart: PostgreSQL 12 and later
+            // refuse a system column in the `RETURNING` of an insert through
+            // a partitioned table. An update permission with no check leaves
+            // the insert check deciding both, which is Hasura's rule; one
+            // whose check is `{}` is read the same way, which is stricter.
             let updated = match overwrites {
                 true => compile(crate::role::Verb::Update)?,
                 false => None,
             };
-            let check = match (inserted, updated) {
-                (inserted, None) => inserted,
-                (inserted, Some(updated)) => Some(format!(
-                    "CASE WHEN {}.xmax = 0 THEN ({}) ELSE ({}) END",
-                    qualified_table,
-                    inserted.as_deref().unwrap_or("true"),
-                    updated
-                )),
+            let check = match (inserted, updated, &overwrite_mark) {
+                (inserted, Some(updated), Some(mark)) => {
+                    values.push(serde_json::Value::String(mark.clone()));
+                    Some(format!(
+                        "CASE WHEN current_setting('{}', true) = ${}::text \
+                         THEN ({}) ELSE ({}) END",
+                        OVERWRITE_SETTING,
+                        param_idx,
+                        updated,
+                        inserted.as_deref().unwrap_or("true")
+                    ))
+                }
+                (inserted, _, _) => inserted,
             };
             match check {
                 None => (String::new(), Vec::new()),
@@ -6392,6 +6434,14 @@ fn permission_check_sql(
 
 /// The column a permission's check is returned in.
 const CHECK_COLUMN: &str = "pgrst_permission_check";
+
+/// The transaction-local setting an upsert leaves its mark in when it
+/// overwrites a row, so that `RETURNING` can tell which check applies.
+const OVERWRITE_SETTING: &str = "pgrst.upsert_overwrote";
+
+/// The next mark. One per statement, so that a row one upsert overwrote does
+/// not make the next upsert of the same transaction look like an overwrite.
+static OVERWRITE_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Refuse the whole write if any row it produced fails the permission's check.
 ///
