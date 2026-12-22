@@ -166,6 +166,11 @@ PGRST_JWT_SECRET="your-secret-key-at-least-32-characters"
 PGRST_JWT_SECRET='{"keys":[{"kid":"2024-07","kty":"RSA","alg":"RS256","n":"0vx7...","e":"AQAB"}]}'`}</code>
               </pre>
             </div>
+            <p class="mb-4 text-neutral-600">
+              A secret that is set and empty is refused at startup: anyone can
+              sign a token with it. Unset the variable to accept no tokens. A
+              secret shorter than 32 bytes is accepted with a warning.
+            </p>
             <div class="mb-4 overflow-x-auto">
               <table class="w-full text-left text-sm text-neutral-600">
                 <thead class="border-b border-neutral-200 text-neutral-900">
@@ -270,6 +275,16 @@ PGRST_JWT_ISS="https://<tenant>.auth0.com/"`}</code>
                 <code class="font-mono">"jwks": false</code>.
               </li>
               <li>
+                A well-formed set with no usable key, such as{" "}
+                <code class="font-mono">{`{"keys": []}`}</code>, is treated the
+                same way: the keys fetched before <strong>stay accepted</strong>
+                , and the log says so at error level. A broken deployment at the
+                provider looks exactly like a provider revoking its last key, so
+                publishing an empty set does not revoke that key here. Publish a
+                replacement key, or restart the server. Withdrawing one key of
+                several takes effect at the next fetch.
+              </li>
+              <li>
                 With <code class="font-mono">PGRST_JWT_SECRET</code> set as
                 well, a token either one verifies is accepted: a backend&rsquo;s
                 service tokens beside the provider&rsquo;s user tokens.
@@ -302,7 +317,7 @@ PGRST_JWT_ISS="https://<tenant>.auth0.com/"`}</code>
                 },
                 {
                   var: "PGRST_JWT_AUD",
-                  desc: "Required audience claim (optional)",
+                  desc: "The audience a token's aud must include (optional). As in PostgREST, a token whose aud is absent, null or [] is accepted too",
                 },
                 {
                   var: "PGRST_JWT_ISS",
@@ -362,6 +377,16 @@ CREATE POLICY admin_orders ON orders
             <h2 class="mb-4 text-2xl font-bold text-neutral-900">
               Accessing JWT Claims in SQL
             </h2>
+            <p class="mb-4 text-neutral-600">
+              The whole token is one setting,{" "}
+              <code class="font-mono">request.jwt.claims</code>, with{" "}
+              <code class="font-mono">role</code> set to the role the request
+              runs as. Where{" "}
+              <code class="font-mono">PGRST_JWT_ROLE_CLAIM_KEY</code> names
+              another claim, that replaces a <code class="font-mono">role</code>{" "}
+              claim of the token&rsquo;s own: put application roles under a
+              different name, such as <code class="font-mono">app_role</code>.
+            </p>
             <div class="overflow-hidden rounded-xl bg-neutral-900">
               <pre class="overflow-x-auto p-4 text-sm">
                 <code class="text-neutral-100">{`-- Get full claims object
@@ -424,6 +449,21 @@ $$ LANGUAGE SQL STABLE;`}</code>
               <code class="font-mono">{`{"headers": {"Authorization": "Bearer <token>"}}`}</code>
               , since a browser cannot set headers on a WebSocket &mdash; and
               every live query on it re-reads as that identity.
+            </p>
+            <p class="mt-4 text-neutral-600">
+              That identity lasts as long as its token is valid. When the
+              token&rsquo;s <code class="font-mono">exp</code> passes, an open
+              subscription is sent one last answer with the error{" "}
+              <code class="font-mono">JWT expired</code> and completes, a new
+              operation is refused, and the connection is closed with code{" "}
+              <code class="font-mono">4401</code>. A client reconnects with a
+              fresh token. An identity the admin secret settled has no expiry.
+              Expiry is judged by the server&rsquo;s clock, so keep it
+              synchronised.
+            </p>
+            <p class="mt-4 text-neutral-600">
+              A role with Hasura permissions can subscribe, and a subscription
+              is narrowed by the same permissions as the query it mirrors.
             </p>
           </section>
 
