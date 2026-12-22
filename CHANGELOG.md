@@ -3,6 +3,16 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A named RPC argument sent as JSON `null` is bound as SQL NULL**, not as
+  the empty string. PostgreSQL cannot parse `''` as `uuid`, `timestamptz` and
+  similar types, so a call PostgREST accepts used to fail with SQLSTATE 22P02.
+  A `json` or `jsonb` parameter also receives SQL NULL now, which is what
+  PostgREST's `json_to_record` produces. Non-null arguments are unchanged.
+
 ## 3.5.0
 
 A security release. It closes the findings of a runtime assessment of 3.4.0,
