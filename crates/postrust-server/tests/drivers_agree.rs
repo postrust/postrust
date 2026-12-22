@@ -199,7 +199,7 @@ async fn every_type_decodes_alike() {
     assert_eq!(row["i8"].to_string(), "9007199254740993");
     assert_eq!(row["tz"], "2015-12-08T04:22:57.472738+00:00");
     assert_eq!(row["ts"], "2015-12-08T04:22:57");
-    assert_eq!(row["t_midnight"], "00:00:00");
+    assert_eq!(row["t_midnight"], "24:00:00");
     assert_eq!(row["nnan"], Value::Null);
     assert_eq!(row["enum_value"], Value::Null);
     assert_eq!(row["domain_text"], "lbl");

@@ -717,16 +717,11 @@ fn decode(ty: &Type, raw: Option<&[u8]>) -> serde_json::Value {
                     .checked_add_signed(chrono::TimeDelta::try_days(days.into())?)
             })
             .map(|v| Value::String(v.to_string())),
+        // `24:00:00` included, which a `NaiveTime` cannot hold.
         oid::TIME => be_bytes(raw)
             .map(i64::from_be_bytes)
-            // Wrapping past midnight, as sqlx's `NaiveTime + Duration` does:
-            // `24:00:00` reads as `00:00:00`.
-            .map(|us| {
-                chrono::NaiveTime::default()
-                    .overflowing_add_signed(chrono::TimeDelta::microseconds(us))
-                    .0
-            })
-            .map(|v| Value::String(v.to_string())),
+            .and_then(super::time_text)
+            .map(Value::String),
         // The types sqlx reads as a string. Anything else -- an enum, an
         // array, an interval -- it refuses, and the column is null.
         oid::TEXT | oid::NAME | oid::BPCHAR | oid::VARCHAR | oid::UNKNOWN => {

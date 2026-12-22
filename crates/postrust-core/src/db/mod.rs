@@ -312,9 +312,44 @@ impl From<DbError> for Error {
     }
 }
 
+/// A binary `time` value, microseconds since midnight, as both drivers write
+/// it in JSON.
+///
+/// PostgreSQL's `time` runs to `24:00:00` inclusive, one microsecond past
+/// anything a `NaiveTime` can hold. That value is written as PostgreSQL and
+/// PostgREST write it, not wrapped to `00:00:00`. sqlx 0.9.0 wrapped it, and
+/// 0.9.1 refuses to decode it at all, which would have made it `null`.
+#[cfg(any(feature = "sqlx", feature = "pg-socket"))]
+pub(crate) fn time_text(microseconds: i64) -> Option<String> {
+    const END_OF_DAY: i64 = 24 * 60 * 60 * 1_000_000;
+    if microseconds == END_OF_DAY {
+        return Some("24:00:00".to_string());
+    }
+    let time = chrono::NaiveTime::default()
+        .overflowing_add_signed(chrono::TimeDelta::microseconds(microseconds));
+    match (microseconds, time) {
+        (0..END_OF_DAY, (time, 0)) => Some(time.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "sqlx", feature = "pg-socket"))]
+    #[test]
+    fn the_end_of_the_day_is_written_as_postgresql_writes_it() {
+        assert_eq!(time_text(0).as_deref(), Some("00:00:00"));
+        assert_eq!(time_text(49_501_250_000).as_deref(), Some("13:45:01.250"));
+        assert_eq!(
+            time_text(86_399_999_999).as_deref(),
+            Some("23:59:59.999999")
+        );
+        assert_eq!(time_text(86_400_000_000).as_deref(), Some("24:00:00"));
+        assert_eq!(time_text(86_400_000_001), None);
+        assert_eq!(time_text(-1), None);
+    }
 
     /// A connection that broke is the database being unavailable, whichever
     /// statement found out; anything else with no SQLSTATE is internal.
