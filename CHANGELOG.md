@@ -3,15 +3,49 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
-## Unreleased
+## 4.0.0
+
+Three REST answers move to what PostgREST gives -- a `+` in a query string, a
+JSON `null` passed to a function, a `time` of `24:00:00` -- and the
+dependencies move past three serde_json advisories.
+
+It is a major release for the Rust API, not for the HTTP one: one public enum,
+`postrust_core::plan::CallParams`, changes shape. A deployment that only runs
+the server or the image upgrades by changing the tag; its configuration keeps
+its meaning. Released beside it: `postrust-worker` 1.4.1, with the same REST
+fixes. `postrust-proxy` is unchanged and stays 2.0.3.
+
+### Upgrading
+
+- **`CallParams::Named` and `CallParams::Positional` hold `Option<String>`
+  values**, where they held `String`. `None` is SQL NULL. Only code that
+  builds or matches a `CallPlan`'s parameters is affected; a crate that adds
+  routes through `postrust_server::Builder` changes `"3"` to `"4"` in its
+  `Cargo.toml` and nothing else.
+- **A raw `+` in a query string is a space.** A client that sent an unescaped
+  `+` and meant a plus, as in `?phone=eq.+4412345`, has to send `%2B`.
+
+### Security
+
+- **serde_json 1.0.157**, past RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659. The rest of the lockfile moves to the latest compatible
+  versions with it, sqlx 0.9.1 among them. libsqlite3-sys, which is locked but
+  never built, is past RUSTSEC-2026-0459, so that entry leaves
+  `.cargo/audit.toml`.
 
 ### Fixed
 
+- **A `+` in a query string is read as a space**, in names and values alike,
+  as PostgREST reads it; `%2B` is still a plus. `URLSearchParams` writes
+  `select=id, name` as `select=id%2C+name`, which asked for a column named
+  `+name`. (#84)
+- **A `time` of `24:00:00` is answered as `24:00:00`**, as PostgreSQL and
+  PostgREST write it. It was answered as `00:00:00`. (#87)
 - **A named RPC argument sent as JSON `null` is bound as SQL NULL**, not as
   the empty string. PostgreSQL cannot parse `''` as `uuid`, `timestamptz` and
   similar types, so a call PostgREST accepts used to fail with SQLSTATE 22P02.
   A `json` or `jsonb` parameter also receives SQL NULL now, which is what
-  PostgREST's `json_to_record` produces. Non-null arguments are unchanged.
+  PostgREST's `json_to_record` produces. Non-null arguments are unchanged. (#79)
 
 ## 3.5.0
 
