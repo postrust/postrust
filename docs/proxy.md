@@ -218,6 +218,15 @@ check, requests are still spread over the enabled ones rather than refused: a
 wrong health check should not become an outage, and a backend that really is
 down answers 502 anyway. A disabled backend is never the fallback.
 
+**Health checks run by default.** Each enabled backend of an upstream gets a
+`GET` at `path` every `interval_secs`, and `unhealthy_threshold` answers in a row
+that are not a 2xx take it out until `healthy_threshold` in a row are. A redirect
+is not followed and is not a 2xx. If your backends do not serve `/health`, set
+`path` to something they do serve, or set `enabled = false` under
+`[upstreams.health_check]`: otherwise the ones that lack it lose their traffic to
+the ones that have it. Until 2.1.0 these settings were read and no check was
+ever sent. Upstreams changed after start-up are not picked up until a restart.
+
 `timeout_secs` is honoured: an upstream that does not answer in time gets a
 **504**, distinct from the 502 an upstream that refuses gets, because an
 operator reads those differently. `retry_count` is still declarable and unread.
@@ -248,7 +257,9 @@ enabled = true
 TLS to a backend is not implemented yet. A backend declared `scheme = "https"`
 is refused rather than dialled in the clear: ordinary requests to it fail with
 502, and WebSocket upgrades are refused before any bytes are sent, so the
-client's `Authorization` header never crosses the link unencrypted. Until
+client's `Authorization` header never crosses the link unencrypted. It is not
+health-checked either. A 502 tells the client only that the upstream could not
+be reached; the backend's address and the reason are in the log. Until
 upstream TLS lands, keep the proxy-to-backend link on a trusted network.
 
 Under `weighted`, shares are computed over the backends that are eligible at

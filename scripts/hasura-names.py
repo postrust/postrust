@@ -518,9 +518,12 @@ def convert(tables):
         if computed:
             given["computed_fields"] = computed
 
-        permissions = convert_permissions(entry)
-        if permissions:
-            given["permissions"] = permissions
+        # Written even when empty, for the same reason. In Hasura a tracked
+        # table nobody was granted is one only an administrator reaches; here
+        # a document with no `permissions` key anywhere is one with no
+        # permission layer, where every role reaches every table its database
+        # role may. Leaving the key out turned the first into the second.
+        given["permissions"] = convert_permissions(entry)
 
         if given:
             names[key] = given
@@ -616,6 +619,10 @@ def convert_functions(functions):
         placed = given.setdefault(f"{schema}.{name}", {})
         if exposed in ("query", "mutation"):
             placed["exposed_as"] = exposed
+        # Whether metadata spoke of this function's grants at all, which a
+        # list left empty by a revocation still did.
+        spoken = ("roles" in placed or entry.get("permissions") is not None
+                  or entry.get("revoked") is not None)
         roles = placed.get("roles") or []
         for granted in entry.get("permissions") or []:
             if isinstance(granted, dict) and granted.get("role") not in (None, *roles):
@@ -623,10 +630,8 @@ def convert_functions(functions):
         for revoked in entry.get("revoked") or []:
             if isinstance(revoked, dict):
                 roles = [role for role in roles if role != revoked.get("role")]
-        if roles:
+        if spoken:
             placed["roles"] = roles
-        else:
-            placed.pop("roles", None)
     # A function nothing was actually said about is left out, for the same
     # reason a derived name is.
     return {key: placed for key, placed in given.items() if placed}
@@ -687,6 +692,13 @@ def main():
         f"the rest are what this server derives anyway",
         file=sys.stderr,
     )
+    if names and not any(given.get("permissions") for given in names.values()):
+        print(
+            "note: no table grants any role anything, so with this document only "
+            "an administrator reaches them, as in Hasura. To leave access to "
+            "PostgreSQL's own grants instead, remove every \"permissions\" key",
+            file=sys.stderr,
+        )
     if placed:
         print(
             f"note: {len(placed)} function(s) are exposed on a root their "

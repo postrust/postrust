@@ -137,6 +137,28 @@ FROM public.posts p
 LEFT JOIN public.users u ON p.user_id = u.id
 WHERE p.status = 'published';
 
+-- A view runs with its owner's rights by default, and the owner here is the
+-- superuser running this script, so the author columns would show web_anon the
+-- names and emails of users the row policies below hide from it. With
+-- security_invoker the caller's own policies apply: a post by such a user is
+-- listed with no author.
+DO $$
+BEGIN
+    IF current_setting('server_version_num')::int >= 150000 THEN
+        EXECUTE 'ALTER VIEW public.published_posts SET (security_invoker = true)';
+    ELSE
+        -- No security_invoker before PostgreSQL 15: join only the users the
+        -- anonymous policy allows instead.
+        EXECUTE $v$CREATE OR REPLACE VIEW public.published_posts AS
+            SELECT p.*, u.name as author_name, u.email as author_email
+            FROM public.posts p
+            LEFT JOIN public.users u ON p.user_id = u.id AND u.status = 'active'
+            WHERE p.status = 'published'$v$;
+        RAISE WARNING 'PostgreSQL < 15: published_posts names active authors only';
+    END IF;
+END
+$$;
+
 -- =============================================================================
 -- STORED PROCEDURES / FUNCTIONS
 -- =============================================================================
@@ -233,7 +255,7 @@ CREATE POLICY users_auth_select ON public.users
 CREATE POLICY users_auth_update ON public.users
     FOR UPDATE
     TO web_user
-    USING (id = current_setting('request.jwt.claims.sub', true)::integer);
+    USING (id = NULLIF(current_setting('request.jwt.claims.sub', true), '')::integer);
 
 -- Admins can do everything
 CREATE POLICY users_admin_all ON public.users
@@ -254,13 +276,13 @@ CREATE POLICY posts_read_published ON public.posts
 CREATE POLICY posts_author_read ON public.posts
     FOR SELECT
     TO web_user
-    USING (user_id = current_setting('request.jwt.claims.sub', true)::integer);
+    USING (user_id = NULLIF(current_setting('request.jwt.claims.sub', true), '')::integer);
 
 -- Authors can update their own posts
 CREATE POLICY posts_author_update ON public.posts
     FOR UPDATE
     TO web_user
-    USING (user_id = current_setting('request.jwt.claims.sub', true)::integer);
+    USING (user_id = NULLIF(current_setting('request.jwt.claims.sub', true), '')::integer);
 
 -- Admins can do everything
 CREATE POLICY posts_admin_all ON public.posts

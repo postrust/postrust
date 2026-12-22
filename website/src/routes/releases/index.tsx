@@ -176,15 +176,47 @@ export default component$(() => {
         <div class="container-wide py-12">
           <div class="mb-4 flex items-center gap-3">
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
-              MINOR
+              MAJOR
             </span>
-            <span class="text-sm text-neutral-500">Security fixes for GraphQL</span>
+            <span class="text-sm text-neutral-500">Security fixes for GraphQL permissions, and four REST fixes</span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            A security release, closing the findings of a runtime assessment of
+            This release closes the findings of a security review of 3.5.0.
+            Under a Hasura permission document, a role could update, or learn
+            about, rows its permissions withhold. Anyone serving GraphQL with a
+            permission document should upgrade. A server whose{" "}
+            <code class="text-base">PGRST_JWT_SECRET</code> is set and empty no
+            longer starts. Roles with permissions can now subscribe.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            Four REST answers move to what PostgREST gives: a{" "}
+            <code class="text-base">+</code> in a query string is a space, a
+            JSON <code class="text-base">null</code> passed to a function is SQL
+            NULL, a <code class="text-base">time</code> of{" "}
+            <code class="text-base">24:00:00</code> is answered as itself, and
+            an infinite date or timestamp as{" "}
+            <code class="text-base">"infinity"</code>. The
+            dependencies move past three serde_json advisories. It is a major
+            release for the Rust API only, where{" "}
+            <code class="text-base">CallParams</code> changes shape: a
+            deployment that runs the server or the image upgrades by changing
+            the tag. Read the upgrade notes in the{" "}
+            <a
+              href="https://github.com/postrust/postrust/blob/main/CHANGELOG.md"
+              class="text-primary-600 hover:underline"
+            >
+              changelog
+            </a>{" "}
+            first. Released beside it:{" "}
+            <code class="text-base">postrust-worker</code> 1.4.1 and{" "}
+            <code class="text-base">postrust-proxy</code> 2.1.0, which now
+            health-checks its backends.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            3.5.0: a security release, closing the findings of a runtime assessment of
             3.4.0. Under a Hasura permission document, a caller with no Hasura
             role &mdash; a PostgREST-shaped token, or no token at all &mdash; is
             granted nothing, where it was read as an administrator. A server
@@ -1141,7 +1173,7 @@ export const head: DocumentHead = {
   meta: [
     {
       name: "description",
-      content: `Postrust ${LATEST}: one type-level @shareable per shared Federation entity, and hyper 1.12. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
+      content: `Postrust ${LATEST}: security fixes for GraphQL permissions, PostgREST's reading of + in query strings, null function arguments, 24:00:00 times and infinite dates, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
     },
   ],
 };

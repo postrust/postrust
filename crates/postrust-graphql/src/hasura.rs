@@ -86,6 +86,7 @@ fn code_for(error: &ServerError) -> &'static str {
         // async-graphql's wording, classified here rather than there.
         || message.contains("not configured for mutations")
         || message.contains("not configured for subscriptions")
+        || message.contains("subscription root not found")
     {
         "validation-failed"
     } else if message.contains("permission") || message.contains("not allowed") {

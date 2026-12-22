@@ -146,10 +146,11 @@ CREATE POLICY everything ON reviews FOR SELECT TO editor USING (true);`}
     <Code
       label="the catalog subgraph"
       lang="bash"
-      code={`docker run -p 3001:3000 \\
+      code={`JWT_SECRET=$(openssl rand -hex 32) # the same one for both subgraphs
+docker run -p 3001:3000 \\
   -e DATABASE_URL=postgres://authenticator:authenticator@catalog-db:5432/postgres \\
   -e PGRST_DB_ANON_ROLE=web_anon \\
-  -e PGRST_JWT_SECRET=an-example-secret-of-at-least-32-characters \\
+  -e PGRST_JWT_SECRET=$JWT_SECRET \\
   -e PGRST_GRAPHQL_FEDERATION=true \\
   -e PGRST_GRAPHQL_TYPE_PREFIX=catalog \\
   -e PGRST_GRAPHQL_METADATA=/config/metadata.json \\
@@ -447,6 +448,7 @@ router --config router.yaml --supergraph supergraph.graphql`}
       lang="bash"
       code={`git clone https://github.com/postrust/postrust
 cd postrust/examples/federation
+echo "PGRST_JWT_SECRET=$(openssl rand -hex 32)" > .env
 docker compose up --wait catalog reviews && docker compose up -d router
 # then send queries to http://localhost:4000`}
     />

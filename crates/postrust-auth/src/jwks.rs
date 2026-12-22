@@ -95,7 +95,7 @@ use std::sync::{Arc, Mutex};
 use jsonwebtoken::Algorithm;
 use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::{JwtKeys, KeySet};
+use crate::{JwtKeyError, JwtKeys, KeySet};
 use address::Address;
 
 mod address;
@@ -664,8 +664,14 @@ impl Jwks {
             }
         }
 
+        // A provider that answers with a well-formed set and nothing to
+        // verify with has said something, where one that is down has not.
+        let mut withdrawn = false;
         let fetched = self.download().await.and_then(|(body, max_age)| {
-            self.install(&body)?;
+            self.install(&body).map_err(|e| {
+                withdrawn = matches!(e, JwtKeyError::NoUsableKeys(_));
+                FetchError::new(format!("the response is not a usable JWKS: {e}"))
+            })?;
             Ok((body, max_age))
         });
         match fetched {
@@ -691,7 +697,18 @@ impl Jwks {
                         Instant::now() + retry_after(state.consecutive_failures, state.interval);
                     state.last_success.is_some()
                 };
-                if loaded {
+                if loaded && withdrawn {
+                    // Kept, because a bad deployment at the provider answers
+                    // exactly this and would otherwise log everybody out.
+                    // Said at error, because a provider revoking its last key
+                    // answers it too, and that key is still accepted here.
+                    tracing::error!(
+                        "PGRST_JWT_JWKS_URL: {} answered with no usable key, and the keys \
+                         fetched before it are STILL ACCEPTED. If they were revoked, publish \
+                         a replacement key or restart this server: {e}",
+                        self.url()
+                    );
+                } else if loaded {
                     tracing::warn!(
                         "PGRST_JWT_JWKS_URL: refreshing the keys from {} failed, keeping the \
                          ones fetched before: {e}",
@@ -723,12 +740,11 @@ impl Jwks {
     /// Parse `body` and put it in force, unless it is what is in force
     /// already. Parsing only when it changed also keeps the warnings about
     /// keys set aside to one per change rather than one per refresh.
-    fn install(&self, body: &str) -> Result<(), FetchError> {
+    fn install(&self, body: &str) -> Result<(), JwtKeyError> {
         if self.state().body.as_deref() == Some(body) {
             return Ok(());
         }
-        let fetched = KeySet::from_jwk_json(body)
-            .map_err(|e| FetchError::new(format!("the response is not a usable JWKS: {e}")))?;
+        let fetched = KeySet::from_jwk_json(body)?;
         let count = fetched.len();
         let set = match &self.inner.fixed {
             Some(fixed) => KeySet::union(fixed, &fetched),

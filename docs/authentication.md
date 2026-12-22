@@ -32,6 +32,10 @@ PGRST_JWT_SECRET_IS_BASE64=true
 PGRST_JWT_SECRET="eW91ci1zZWNyZXQ..."
 ```
 
+A secret that is set and empty is refused at startup: anyone can sign a token
+with it. Unset the variable to accept no tokens. One shorter than 32 bytes is
+accepted with a warning.
+
 ### Asymmetric keys: JWK and JWKS
 
 A JSON Web Key, or a JSON Web Key Set (`{"keys": [...]}`), is a set of
@@ -153,6 +157,13 @@ it expires. A fetch that brings the same set again changes nothing.
 - A failed fetch keeps the last set that loaded, logs a warning, and is
   retried after 1, 2, 4, ... seconds, up to 30. An identity provider's bad
   minute does not log every user out.
+- That includes a provider answering with a well-formed set that holds no usable
+  key, such as `{"keys": []}`. A broken deployment at the provider looks exactly
+  like a provider revoking its last key, so the keys fetched before **stay
+  accepted**, and the log says so at error level. Revoking the *last* key by
+  publishing an empty set therefore does not take effect here: publish a
+  replacement key, or restart the server, which starts with no fetched keys.
+  Withdrawing one key of several takes effect at the next fetch.
 - If no set has *ever* loaded, every token it would have verified is refused
   (`PGRST301`) -- the server fails closed -- and `/_/ready`, on the API port
   and on the admin port, answers `503` with `"jwks": false` and the reason. The
@@ -515,7 +526,10 @@ CREATE POLICY user_own_orders ON orders
 ## Accessing Claims in SQL
 
 The whole token is one setting, `request.jwt.claims`, a JSON document with
-`role` set to the role the request runs as. It is the form to reach for: it is
+`role` set to the role the request runs as. That replaces a `role` claim of the
+token's own where `PGRST_JWT_ROLE_CLAIM_KEY` names another claim: put
+application roles under a different name, such as `app_role`. It is the form to
+reach for: it is
 set on every request, so it is never missing, and it reaches nested claims.
 
 ```sql
@@ -590,9 +604,14 @@ from either place exactly as they are over HTTP. A connection HTTP would refuse
 identity: its role, its session variables and its claims, in every transaction
 a live query re-reads in.
 
-The identity is the one the connection was opened with. A token that expires
-while a subscription is open does not end it; a client that needs it to should
-reconnect with a fresh token.
+The identity is the one the connection was opened with, for as long as its token
+is valid. When the token's `exp` passes, an open subscription is sent one last
+answer with the error `JWT expired` and completes, a new operation is refused,
+and the connection is closed with code `4401`. A client reconnects with a fresh
+token. An identity the admin secret settled has no expiry.
+
+Expiry is judged by the server's wall clock, so a host whose clock runs slow
+accepts a token for that much longer. Keep it synchronised.
 
 ## Error Handling
 

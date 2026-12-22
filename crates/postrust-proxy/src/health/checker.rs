@@ -1,6 +1,6 @@
 //! Background health checker for backend servers.
 
-use crate::config::HealthCheckConfig;
+use crate::config::{HealthCheckConfig, Upstream};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -78,6 +78,10 @@ impl HealthChecker {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            // The question is what this backend answers, not what somewhere
+            // it points at does, nor a proxy named in the environment.
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .expect("Failed to build HTTP client");
 
@@ -126,7 +130,78 @@ impl HealthChecker {
         self.health.remove(&backend_id);
     }
 
-    /// Start the health checker background task.
+    /// Check one upstream's backends on its own schedule until cancelled.
+    ///
+    /// Registers every enabled backend and probes it with the path, interval,
+    /// timeout and thresholds of the upstream's `health_check`. Returns at
+    /// once where there is nothing to check: the upstream or its checks are
+    /// disabled, or no backend can be probed.
+    ///
+    /// A backend whose scheme is not `http` is left out. The proxy does not
+    /// speak TLS to one, so a probe that did would call healthy a backend
+    /// every request to which fails.
+    pub async fn watch_upstream(self: Arc<Self>, upstream: Upstream, cancel: CancellationToken) {
+        let config = &upstream.health_check;
+        if !upstream.enabled || !config.enabled {
+            return;
+        }
+        let health_path = match config.path.starts_with('/') {
+            true => config.path.clone(),
+            false => format!("/{}", config.path),
+        };
+        let mut watched = Vec::new();
+        for backend in upstream.backends.iter().filter(|b| b.enabled) {
+            if !backend.scheme.eq_ignore_ascii_case("http") {
+                warn!(
+                    "Backend {} of {} is not health-checked: scheme \"{}\" is not supported",
+                    backend.address, upstream.name, backend.scheme
+                );
+                continue;
+            }
+            let info = BackendInfo {
+                id: upstream.resolved_backend_id(backend),
+                address: backend.address.clone(),
+                scheme: "http".into(),
+                health_path: health_path.clone(),
+            };
+            self.register_backend(info.clone());
+            watched.push(info);
+        }
+        if watched.is_empty() {
+            return;
+        }
+
+        // Zero is read as one, as it is for the server's own timeouts.
+        let interval = Duration::from_secs(u64::from(config.interval_secs.max(1)));
+        let timeout = Duration::from_secs(u64::from(config.timeout_secs.max(1)));
+        info!(
+            "Health-checking {} backend(s) of {} at {} every {:?}",
+            watched.len(),
+            upstream.name,
+            health_path,
+            interval
+        );
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(interval) => {}
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = self.check_backends(
+                    &watched,
+                    timeout,
+                    config.healthy_threshold,
+                    config.unhealthy_threshold,
+                ) => {}
+            }
+        }
+    }
+
+    /// Check every registered backend on one schedule.
+    ///
+    /// The proxy itself uses [`watch_upstream`](Self::watch_upstream), which
+    /// keeps each upstream's own settings.
     pub async fn start(
         self: Arc<Self>,
         config: HealthCheckConfig,
@@ -166,8 +241,22 @@ impl HealthChecker {
         healthy_threshold: u32,
         unhealthy_threshold: u32,
     ) {
-        for entry in self.backends.iter() {
-            let backend = entry.value();
+        // Copied out: holding the map across a request would block whoever
+        // registers a backend for as long as the slowest one takes to answer.
+        let backends: Vec<BackendInfo> = self.backends.iter().map(|e| e.value().clone()).collect();
+        self.check_backends(&backends, timeout, healthy_threshold, unhealthy_threshold)
+            .await;
+    }
+
+    /// Probe these backends, all at once, so one that hangs delays no other.
+    async fn check_backends(
+        &self,
+        backends: &[BackendInfo],
+        timeout: Duration,
+        healthy_threshold: u32,
+        unhealthy_threshold: u32,
+    ) {
+        futures::future::join_all(backends.iter().map(|backend| async move {
             let health_url = format!(
                 "{}://{}{}",
                 backend.scheme, backend.address, backend.health_path
@@ -184,7 +273,8 @@ impl HealthChecker {
                 healthy_threshold,
                 unhealthy_threshold,
             );
-        }
+        }))
+        .await;
     }
 
     fn update_health(

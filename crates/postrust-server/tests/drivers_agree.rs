@@ -199,11 +199,32 @@ async fn every_type_decodes_alike() {
     assert_eq!(row["i8"].to_string(), "9007199254740993");
     assert_eq!(row["tz"], "2015-12-08T04:22:57.472738+00:00");
     assert_eq!(row["ts"], "2015-12-08T04:22:57");
-    assert_eq!(row["t_midnight"], "00:00:00");
+    assert_eq!(row["t_midnight"], "24:00:00");
     assert_eq!(row["nnan"], Value::Null);
     assert_eq!(row["enum_value"], Value::Null);
     assert_eq!(row["domain_text"], "lbl");
     assert_eq!(row["nothing"], Value::Null);
+}
+
+/// chrono has no infinity, so both drivers used to answer null for one.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL database"]
+async fn infinite_dates_are_written_as_postgresql_writes_them() {
+    let columns = "'infinity'::date AS d, '-infinity'::date AS d_neg,
+                   'infinity'::timestamp AS ts, '-infinity'::timestamp AS ts_neg,
+                   'infinity'::timestamptz AS tz, '-infinity'::timestamptz AS tz_neg,
+                   NULL::date AS d_null, NULL::timestamptz AS tz_null";
+    let answer = agree(
+        "",
+        &format!("SELECT {columns}, (SELECT to_json(r) FROM (SELECT {columns}) r) AS pg"),
+        &[],
+    )
+    .await;
+    let mut row = rows(&answer)[0].clone();
+    let pg = row.as_object_mut().unwrap().remove("pg").unwrap();
+    assert_eq!(row, pg);
+    assert_eq!(row["d"], "infinity");
+    assert_eq!(row["tz_neg"], "-infinity");
 }
 
 #[tokio::test]

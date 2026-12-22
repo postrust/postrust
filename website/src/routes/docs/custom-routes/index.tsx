@@ -154,8 +154,8 @@ export default component$(() => {
               </div>
               <pre class="overflow-x-auto p-4 text-sm">
                 <code class="text-neutral-100">{`[dependencies]
-postrust-server = "3"
-postrust-core = "3"
+postrust-server = "4"
+postrust-core = "4"
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres"] }

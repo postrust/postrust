@@ -683,10 +683,11 @@ async fn health_status(State(state): State<Arc<ProxyState>>) -> impl IntoRespons
     for upstream in &config.upstreams {
         for backend in &upstream.backends {
             total += 1;
-            if let Some(id) = backend.id {
-                if state.health_checker.is_healthy(id) {
-                    healthy += 1;
-                }
+            if state
+                .health_checker
+                .is_healthy(upstream.resolved_backend_id(backend))
+            {
+                healthy += 1;
             }
         }
     }

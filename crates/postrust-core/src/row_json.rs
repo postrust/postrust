@@ -49,6 +49,17 @@ where
     let name = index;
 
     let value = match type_name {
+        // Before the types themselves: chrono cannot hold an infinity, and a
+        // failure to decode reads as null.
+        "TIMESTAMPTZ"
+        | "TIMESTAMP WITH TIME ZONE"
+        | "TIMESTAMP"
+        | "TIMESTAMP WITHOUT TIME ZONE"
+        | "DATE"
+            if infinity(row, name).is_some() =>
+        {
+            infinity(row, name).map(|text| serde_json::Value::String(text.to_string()))
+        }
         "INT2" | "SMALLINT" => row
             .try_get::<i16, _>(name)
             .ok()
@@ -114,10 +125,30 @@ where
             .try_get::<chrono::NaiveDate, _>(name)
             .ok()
             .map(|v| serde_json::Value::String(v.to_string())),
+        // Read from the wire rather than through `NaiveTime`, which cannot
+        // hold `24:00:00`: sqlx 0.9.1 refuses to decode that value, and a
+        // closing time of midnight would otherwise read as null.
         "TIME" | "TIME WITHOUT TIME ZONE" => row
-            .try_get::<chrono::NaiveTime, _>(name)
+            .try_get_raw(name)
             .ok()
-            .map(|v| serde_json::Value::String(v.to_string())),
+            .and_then(|raw| match raw.format() {
+                sqlx::postgres::PgValueFormat::Binary => raw
+                    .as_bytes()
+                    .ok()?
+                    .try_into()
+                    .ok()
+                    .map(i64::from_be_bytes)
+                    .and_then(crate::db::time_text),
+                sqlx::postgres::PgValueFormat::Text => {
+                    let text = raw.as_str().ok()?;
+                    match chrono::NaiveTime::parse_from_str(text, "%H:%M:%S%.f") {
+                        Ok(time) => Some(time.to_string()),
+                        Err(_) if text == "24:00:00" => Some(text.to_string()),
+                        Err(_) => None,
+                    }
+                }
+            })
+            .map(serde_json::Value::String),
         _ => row
             .try_get::<String, _>(name)
             .ok()
@@ -125,6 +156,25 @@ where
     };
 
     value.unwrap_or(serde_json::Value::Null)
+}
+
+/// An infinite `date`, `timestamp` or `timestamptz`, as PostgreSQL writes it
+/// in JSON. `None` for a finite value or a null.
+fn infinity<I>(row: &sqlx::postgres::PgRow, index: I) -> Option<&'static str>
+where
+    I: sqlx::ColumnIndex<sqlx::postgres::PgRow>,
+{
+    use sqlx::Row;
+
+    let raw = row.try_get_raw(index).ok()?;
+    match raw.format() {
+        sqlx::postgres::PgValueFormat::Binary => crate::db::infinity_text(raw.as_bytes().ok()?),
+        sqlx::postgres::PgValueFormat::Text => match raw.as_str().ok()? {
+            "infinity" => Some("infinity"),
+            "-infinity" => Some("-infinity"),
+            _ => None,
+        },
+    }
 }
 
 #[cfg(test)]

@@ -577,6 +577,17 @@ impl Upstream {
         self.id
             .unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, self.name.as_bytes()))
     }
+
+    /// The identifier one of this upstream's backends is health-checked under.
+    ///
+    /// The database's, or one derived from the address for a backend that
+    /// came from a file. Without it a file-configured backend had no key to
+    /// record a failed check against, and was healthy whatever happened to it.
+    pub fn resolved_backend_id(&self, backend: &Backend) -> Uuid {
+        backend
+            .id
+            .unwrap_or_else(|| Uuid::new_v5(&self.resolved_id(), backend.address.as_bytes()))
+    }
 }
 
 /// Load balancing strategy.

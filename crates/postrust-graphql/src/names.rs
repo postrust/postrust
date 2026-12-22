@@ -576,6 +576,19 @@ impl NameOverrides {
                     .any(|table| table.get("permissions").is_some())
             });
 
+        // The same for a function: `"roles": []` is what a converter writes
+        // for a function whose every grant was revoked, and it is a statement
+        // about who may call it.
+        let function_permissions_declared = sectioned
+            && parsed
+                .get("functions")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|functions| {
+                    functions
+                        .values()
+                        .any(|function| function.get("roles").is_some())
+                });
+
         let (tables, functions, introspection_disabled_for) = match sectioned {
             true => {
                 let document: Sections = serde_json::from_value(parsed)
@@ -617,10 +630,7 @@ impl NameOverrides {
             }
         }
 
-        let permissions_declared = table_permissions_declared
-            || functions
-                .values()
-                .any(|function| !function.roles.is_empty());
+        let permissions_declared = table_permissions_declared || function_permissions_declared;
 
         Ok(Self {
             tables,
@@ -1262,6 +1272,14 @@ mod tests {
         .unwrap();
         assert!(functions_only.has_permissions());
         assert_eq!(functions_only.roles(), vec!["user"]);
+
+        // Every grant revoked is still a statement about grants.
+        let revoked = NameOverrides::parse(
+            r#"{"functions": {"public.add_to_score": {"exposed_as": "mutation", "roles": []}}}"#,
+        )
+        .unwrap();
+        assert!(revoked.has_permissions());
+        assert!(revoked.roles().is_empty());
 
         let placed_only = NameOverrides::parse(
             r#"{"functions": {"public.add_to_score": {"exposed_as": "query"}}}"#,

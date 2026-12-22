@@ -1,9 +1,11 @@
 # Two PostgreSQL databases, a Postrust subgraph over each, and Apollo Router
-# in front. `docker compose up --wait`, then send queries to localhost:4000.
+# in front. Needs PGRST_JWT_SECRET, in the environment or in `.env` beside this
+# file; see README.md. Queries go to localhost:4000, which only this machine
+# can reach. The databases publish no port at all.
 name: postrust-federation-example
 
 x-postrust: &postrust
-  image: ${POSTRUST_IMAGE:-postrust/postrust:3.5.0}
+  image: ${POSTRUST_IMAGE:-postrust/postrust:4.0.0}
   healthcheck:
     test: ["CMD", "curl", "--fail", "--silent", "http://localhost:3000/_/health"]
     interval: 2s
@@ -12,7 +14,9 @@ x-postrust: &postrust
 x-environment: &environment
   PGRST_DB_SCHEMAS: public
   PGRST_DB_ANON_ROLE: web_anon
-  PGRST_JWT_SECRET: an-example-secret-of-at-least-32-characters
+  # Yours, not one from a repository: whoever knows it can sign themselves in
+  # as an editor.
+  PGRST_JWT_SECRET: ${PGRST_JWT_SECRET:?set it to a random secret; see README.md}
   PGRST_GRAPHQL_FEDERATION: "true"
   PGRST_GRAPHQL_METADATA: /config/metadata.json
   PGRST_SERVER_HOST: 0.0.0.0
@@ -84,7 +88,7 @@ services:
       compose: { condition: service_completed_successfully }
     command: ["--config", "/config/router.yaml", "--supergraph", "/supergraph/supergraph.graphql"]
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     volumes:
       - ./router.yaml:/config/router.yaml:ro
       - supergraph:/supergraph:ro
