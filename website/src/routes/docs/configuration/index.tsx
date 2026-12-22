@@ -62,7 +62,7 @@ const configVars = [
         name: "PGRST_JWT_SECRET",
         required: false,
         default: "-",
-        desc: "An HMAC secret (HS256), or a JWK or JWKS of public keys (RS, PS, ES, EdDSA)",
+        desc: "An HMAC secret (HS256), or a JWK or JWKS of public keys (RS, PS, ES, EdDSA). Set and empty, the server does not start: anyone can sign a token with an empty secret. Shorter than 32 bytes, it is accepted with a warning",
       },
       {
         name: "PGRST_JWT_SECRET_IS_BASE64",
@@ -74,7 +74,7 @@ const configVars = [
         name: "PGRST_JWT_AUD",
         required: false,
         default: "-",
-        desc: "Required JWT audience claim",
+        desc: "The audience a token's aud must include. As in PostgREST, a token whose aud is absent, null or [] is accepted too: this refuses tokens meant for someone else, not tokens meant for nobody in particular",
       },
       {
         name: "PGRST_JWT_ISS",
@@ -172,7 +172,7 @@ const configVars = [
         name: "PGRST_HASURA_UNAUTHORIZED_ROLE",
         required: false,
         default: "-",
-        desc: "Role for a request nothing authenticated. Unset means such a request is refused, which is the default. Alias: HASURA_GRAPHQL_UNAUTHORIZED_ROLE",
+        desc: "Role for a request nothing authenticated. Unset means such a request is refused, which is the default. Does nothing without an admin secret, and the server warns at startup when it is set alone. Alias: HASURA_GRAPHQL_UNAUTHORIZED_ROLE",
       },
     ],
   },
@@ -183,7 +183,7 @@ const configVars = [
         name: "PGRST_GRAPHQL_METADATA",
         required: false,
         default: "-",
-        desc: 'Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; column_types, which exposes a text, integer or UUID column as GraphQL ID without changing its database type; and Apollo Federation table metadata, such as "federation": {"shared": true}. A JSON document, or a path to a file holding one. Unset means every name is derived and there is no permission layer. Also read as PGRST_GRAPHQL_NAMES, which is what it was called when names were all it carried.',
+        desc: 'Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; column_types, which exposes a text, integer or UUID column as GraphQL ID without changing its database type; and Apollo Federation table metadata, such as "federation": {"shared": true}. A JSON document, or a path to a file holding one. Unset means every name is derived and there is no permission layer. The permissions apply to GraphQL only; REST does not read them. Also read as PGRST_GRAPHQL_NAMES, which is what it was called when names were all it carried.',
       },
       {
         name: "PGRST_GRAPHQL_FEDERATION",
@@ -456,6 +456,66 @@ curl 'localhost:3000/api/users?select=status,name,id&limit=1'
               <code class="font-mono">Artist</code> and{" "}
               <code class="font-mono">anonymous</code> need not exist in any
               catalogue.
+            </p>
+            <p class="mb-4 text-neutral-600">
+              <strong>
+                <code class="font-mono">admin</code> is the exception, however a
+                caller came by it.
+              </strong>{" "}
+              As in Hasura, the role of that name is the administrator, and no
+              permission applies to it. That holds when a verified token names
+              it in <code class="font-mono">x-hasura-default-role</code> or{" "}
+              <code class="font-mono">x-hasura-allowed-roles</code>, and when{" "}
+              <code class="font-mono">PGRST_HASURA_UNAUTHORIZED_ROLE</code> is{" "}
+              <code class="font-mono">admin</code>, not only when the admin
+              secret was sent. Do not let an identity provider issue it to
+              anyone who is not one, and do not use it as the name of a role you
+              mean to restrict: permissions the document gives{" "}
+              <code class="font-mono">admin</code> are never applied, and the
+              server warns about them at startup. Being{" "}
+              <code class="font-mono">admin</code> through a token does not
+              unlock another role&rsquo;s{" "}
+              <code class="font-mono">backend_only</code> mutations, which need
+              the secret itself.
+            </p>
+            <p class="mb-4 text-neutral-600">
+              A session variable may be given both inside{" "}
+              <code class="font-mono">https://hasura.io/jwt/claims</code> and as
+              a top-level claim. The one in the namespace is used. Claims that
+              describe the authentication, such as{" "}
+              <code class="font-mono">x-hasura-allowed-roles</code>, are not
+              session variables.
+            </p>
+            <p class="mb-4 text-neutral-600">
+              <code class="font-mono">PGRST_HASURA_UNAUTHORIZED_ROLE</code> does
+              nothing without an admin secret: with no secret there is no gate,
+              and a request with no token is answered as{" "}
+              <code class="font-mono">PGRST_DB_ANON_ROLE</code>.
+            </p>
+
+            <h3 class="mt-6 mb-2 text-lg font-semibold text-neutral-900">
+              The permission document governs GraphQL only
+            </h3>
+            <p class="mb-4 text-neutral-600">
+              REST does not read{" "}
+              <code class="font-mono">PGRST_GRAPHQL_METADATA</code>: there, what
+              a caller may do is its database role&rsquo;s grants and the
+              row-level security policies on the tables. A deployment that
+              serves both and restricts a table in the document alone has not
+              restricted it over REST. Grant the database roles no more than
+              they need, and use row-level security for rules that must hold on
+              both.
+            </p>
+            <p class="mb-4 text-neutral-600">
+              <code class="font-mono">scripts/hasura-names.py</code> converts a
+              Hasura metadata export into this document. A tracked table with no
+              permissions in Hasura is written with{" "}
+              <code class="font-mono">{`"permissions": {}`}</code>, because in
+              Hasura only an administrator reaches it. A document converted from
+              metadata with no permissions at all therefore refuses every other
+              role; remove the <code class="font-mono">permissions</code> keys,
+              and any function&rsquo;s <code class="font-mono">roles</code>, to
+              leave access to PostgreSQL&rsquo;s own grants instead.
             </p>
 
             <h3 class="mt-6 mb-2 text-lg font-semibold text-neutral-900">
