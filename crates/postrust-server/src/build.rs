@@ -508,6 +508,14 @@ async fn assemble(
                             names.roles().len(),
                             names.granted()
                         );
+                        if names.roles().contains(&postrust_auth::hasura::ADMIN_ROLE) {
+                            tracing::warn!(
+                                "{}: the permissions given to the role \"admin\" are not \
+                                 applied: a caller speaking as it is an administrator, \
+                                 whatever the document says. Rename the role to restrict it",
+                                var
+                            );
+                        }
                     }
                     names
                 }
@@ -627,6 +635,22 @@ async fn assemble(
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone()
+                }
+            }
+
+            // Two settings that do not do what they look like they do.
+            if let Some(role) = &config.hasura_unauthorized_role {
+                if config.hasura_admin_secret.is_none() {
+                    tracing::warn!(
+                        "PGRST_HASURA_UNAUTHORIZED_ROLE is \"{}\" and has no effect, because \
+                         no admin secret is set (PGRST_HASURA_ADMIN_SECRET)",
+                        role
+                    );
+                } else if role == postrust_auth::hasura::ADMIN_ROLE {
+                    tracing::warn!(
+                        "PGRST_HASURA_UNAUTHORIZED_ROLE is \"admin\", so GraphQL answers a \
+                         request with no credentials as an administrator"
+                    );
                 }
             }
 
@@ -912,10 +936,8 @@ async fn assemble(
                         postrust_auth::hasura::role_from_claims(claims),
                         postrust_auth::hasura::session_from_claims(claims),
                         false,
-                        match token_verified {
-                            true => Settled::Token,
-                            false => Settled::Nothing,
-                        },
+                        // A verified token was settled by the arm above.
+                        Settled::Nothing,
                     ),
                 };
                 let expires_at = match settled {
@@ -1294,6 +1316,8 @@ async fn assemble(
                                         return None;
                                     }
                                     tokio::select! {
+                                        // The deadline first: when a row and the
+                                        // expiry are both ready, the row is not sent.
                                         biased;
                                         _ = &mut deadline => Some((
                                             hasura_response(postrust_graphql::hasura::invalid_jwt(

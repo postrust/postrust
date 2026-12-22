@@ -7,13 +7,17 @@ releases are described by their tags and the pull requests behind them.
 
 Four REST answers move to what PostgREST gives -- a `+` in a query string, a
 JSON `null` passed to a function, a `time` of `24:00:00`, an infinite date --
-and the dependencies move past three serde_json advisories.
+and the dependencies move past three serde_json advisories. It also closes the
+findings of a security review of 3.5.0. Most are in GraphQL under a Hasura
+permission document, where a role could write or learn about rows its
+permissions withhold. **Anyone serving GraphQL with a permission document should
+upgrade**, and so should anyone whose `PGRST_JWT_SECRET` might be set and empty.
 
 It is a major release for the Rust API, not for the HTTP one: one public enum,
 `postrust_core::plan::CallParams`, changes shape. A deployment that only runs
-the server or the image upgrades by changing the tag; its configuration keeps
-its meaning. Released beside it: `postrust-worker` 1.4.1, with the same REST
-fixes. `postrust-proxy` is unchanged and stays 2.0.3.
+the server or the image upgrades by changing the tag, after reading the list
+below. Released beside it: `postrust-worker` 1.4.1, with the same REST and
+token fixes, and `postrust-proxy` 2.1.0.
 
 ### Upgrading
 
@@ -24,17 +28,75 @@ fixes. `postrust-proxy` is unchanged and stays 2.0.3.
   `Cargo.toml` and nothing else.
 - **A raw `+` in a query string is a space.** A client that sent an unescaped
   `+` and meant a plus, as in `?phone=eq.+4412345`, has to send `%2B`.
+- **A server whose `PGRST_JWT_SECRET` is set and empty does not start.** Set a
+  secret, or unset the variable to accept no tokens. A secret shorter than 32
+  bytes still works and is warned about.
+- **A session variable given both in `https://hasura.io/jwt/claims` and as a
+  top-level claim is the one in the namespace.** It was the top-level one.
+- **`scripts/hasura-names.py` writes `"permissions": {}` for a tracked table with
+  no permissions.** Converting metadata that grants nothing used to give a
+  document with no permission layer, open to every role; now only an
+  administrator is answered. A document that is already converted does not
+  change: convert it again. To leave access to PostgreSQL's own grants, remove
+  the `permissions` keys.
+- **`postrust-proxy` health-checks its backends.** `[upstreams.health_check]` is
+  on by default and asks for `/health`, but no check was ever sent. If your
+  backends do not serve that path, set `path` or `enabled = false` before
+  upgrading.
+- **`examples/federation` needs a `PGRST_JWT_SECRET` of your own**, and it and the
+  Apollo fixture publish on `127.0.0.1` only.
 
 ### Security
 
+- **`update_<table>_many` applies the update permission's `filter`.** A role
+  could update rows of a table that the filter withholds from it.
+- **An upsert that overwrites a row applies the update permission's `check`.**
+  Only the insert permission's was applied. A row the upsert adds still answers
+  to the insert check.
+- **Related rows a role may not read no longer affect what it is told.** The
+  select permission of the related table now applies to `<relation>_aggregate`
+  in a `where`, to ordering by a related row or an aggregate of related rows,
+  and to a relationship in the `where` of an update, a delete or an
+  `on_conflict`. Each let a role infer values it could not read.
+- **An empty JWT secret is refused**, in the server, the Lambda adapter, the
+  Worker and the proxy's SaaS API: anyone can sign a token with it.
+- **A top-level `x-hasura-*` claim does not replace the one in the namespace**,
+  and claims that describe the authentication, such as
+  `x-hasura-allowed-roles`, are not session variables.
+- **A JWKS that comes back with no usable key is logged as an error** saying
+  that the keys fetched before are still accepted. They are kept so that a
+  provider's mistake does not log everybody out;
+  [Keys from a JWKS URL](docs/authentication.md#keys-from-a-jwks-url) says how
+  to revoke a last key.
+- **The server warns at startup** when a permission document restricts the role
+  `admin`, which is the administrator and is never restricted; when
+  `PGRST_HASURA_UNAUTHORIZED_ROLE` is `admin`; and when it is set with no admin
+  secret, where it does nothing.
+- **`postrust-proxy` does not describe a backend to a client.** A 502 carried the
+  backend's address and the connection error; both are only logged now.
+- **`published_posts` in the starter schema is `security_invoker`**, so it no
+  longer shows anonymous callers the name and email of an inactive author. A
+  database made from `scripts/init-db.sql` keeps the old view until you run
+  `ALTER VIEW public.published_posts SET (security_invoker = true)`.
 - **serde_json 1.0.157**, past RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
   RUSTSEC-2026-0659. The rest of the lockfile moves to the latest compatible
   versions with it, sqlx 0.9.1 among them. libsqlite3-sys, which is locked but
   never built, is past RUSTSEC-2026-0459, so that entry leaves
   `.cargo/audit.toml`.
 
+### Added
+
+- **A role with Hasura permissions can subscribe.** Its schema had no
+  subscription root, so only an administrator could, or anyone where no
+  permission document was in force. A subscription is narrowed by the same
+  permissions as the query it mirrors.
+
 ### Fixed
 
+- **A GraphQL caller with a Hasura role is answered when there is no permission
+  document**, as its database role. It was refused with `permission-error`.
+- **`order_by` through a relationship takes the `_nulls_first` and `_nulls_last`
+  directions.** They were a syntax error.
 - **A `+` in a query string is read as a space**, in names and values alike,
   as PostgREST reads it; `%2B` is still a plus. `URLSearchParams` writes
   `select=id, name` as `select=id%2C+name`, which asked for a column named

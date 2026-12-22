@@ -351,13 +351,13 @@ impl BackendAppManager {
         let healthy: Vec<usize> = enabled
             .iter()
             .copied()
-            .filter(
-                |&idx| match (&self.health_checker, upstream.backends[idx].id) {
-                    (Some(checker), Some(id)) => checker.is_healthy(id),
-                    // No health checker or no ID means assume healthy
-                    _ => true,
-                },
-            )
+            .filter(|&idx| match &self.health_checker {
+                Some(checker) => {
+                    checker.is_healthy(upstream.resolved_backend_id(&upstream.backends[idx]))
+                }
+                // No health checker means assume healthy
+                None => true,
+            })
             .collect();
 
         // When every enabled backend is unhealthy, keep balancing across all
@@ -376,6 +376,11 @@ impl BackendAppManager {
 
         let ptr = entry.load_balance.get_ptr(ctx, candidates)?;
         upstream.backends.get(ptr.ptr).cloned()
+    }
+
+    /// Every registered upstream.
+    pub fn upstreams(&self) -> Vec<Upstream> {
+        self.upstreams.iter().map(|e| e.upstream.clone()).collect()
     }
 
     /// Get upstream by ID.

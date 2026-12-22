@@ -103,6 +103,16 @@ pub enum JwtKeyError {
     #[error("the JWT secret is configured as base64 and is not valid base64")]
     NotBase64,
 
+    /// The secret holds no bytes: a variable that is set and empty.
+    ///
+    /// An empty HMAC secret is one everybody knows, so a server that accepted
+    /// it would believe any token anyone cared to sign.
+    #[error(
+        "the JWT secret is empty, so anyone could sign a token with it; \
+         set a secret, or unset the variable to accept no tokens"
+    )]
+    Empty,
+
     /// The secret starts like a JSON object and does not parse as one.
     ///
     /// Not quietly read as an HMAC secret instead, which is what PostgREST
@@ -125,7 +135,7 @@ pub enum JwtKeyError {
     },
 
     /// Every key was set aside as unable to verify a signature.
-    #[error("no key in the JWT secret can verify a JWT signature ({0})")]
+    #[error("no key given can verify a JWT signature ({0})")]
     NoUsableKeys(String),
 
     /// `PGRST_JWT_JWKS_URL` is not a URL keys may be fetched from; see
@@ -198,6 +208,9 @@ impl std::fmt::Debug for KeySet {
     }
 }
 
+/// How long a plain secret should be, in bytes. Shorter ones are warned about.
+const MIN_SECRET_BYTES: usize = 32;
+
 impl KeySet {
     /// Read `PGRST_JWT_SECRET`.
     ///
@@ -213,6 +226,10 @@ impl KeySet {
             secret.as_bytes().to_vec()
         };
 
+        if bytes.is_empty() {
+            return Err(JwtKeyError::Empty);
+        }
+
         // A JSON object is a key or a set of them; anything else is the bytes
         // of an HMAC secret. Only text can be JSON: random bytes from a base64
         // secret that happen to start with `{` are almost never UTF-8, and
@@ -221,6 +238,17 @@ impl KeySet {
             if text.trim_start().starts_with('{') {
                 return Self::from_jwk_json(text);
             }
+        }
+
+        // Not refused: a deployment already running on one would not start.
+        // RFC 7518 asks for a key as long as the hash, which for HS256 is 32.
+        if bytes.len() < MIN_SECRET_BYTES {
+            tracing::warn!(
+                "the JWT secret is {} bytes long; use at least {} random bytes, \
+                 since a shorter one can be guessed offline from any token it signed",
+                bytes.len(),
+                MIN_SECRET_BYTES
+            );
         }
 
         Ok(Self {
@@ -276,7 +304,7 @@ impl KeySet {
             match parse_jwk(entry) {
                 Ok(Parsed::Key(key)) => keys.push(key),
                 Ok(Parsed::SetAside(why)) => {
-                    tracing::warn!("JWT secret: {at} is not used: {why}");
+                    tracing::warn!("JWT keys: {at} is not used: {why}");
                     set_aside.push(format!("{at}: {why}"));
                 }
                 Err(reason) => return Err(JwtKeyError::BadKey { at, reason }),
@@ -985,6 +1013,15 @@ mod tests {
             .unwrap();
         assert!(accepted(&token(Algorithm::HS256, None, &key), &config));
 
+        assert_eq!(
+            // S2: a variable that is set and empty is a secret everybody knows.
+            KeySet::from_secret("", false).unwrap_err(),
+            JwtKeyError::Empty
+        );
+        assert_eq!(
+            KeySet::from_secret("", true).unwrap_err(),
+            JwtKeyError::Empty
+        );
         assert_eq!(
             KeySet::from_secret("not base64!", true).unwrap_err(),
             JwtKeyError::NotBase64

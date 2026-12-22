@@ -257,14 +257,15 @@ pub struct Caller<'a> {
 impl Caller<'_> {
     /// Whether any permission applies to this caller at all.
     ///
-    /// An administrator is unrestricted, and so is a caller with no Hasura
-    /// role on a server with no permission document. A caller with no Hasura
+    /// An administrator is unrestricted, and so is every caller on a server
+    /// with no permission document, whatever role it names: there are no rules
+    /// to apply, and the database's own grants decide. A caller with no Hasura
     /// role while a document *is* in force is not: "no role" there means a
     /// role that was granted nothing, never one the rules do not apply to.
     pub fn unrestricted(&self, names: &NameOverrides) -> bool {
         match self.role {
             None => !names.has_permissions(),
-            Some(role) => role == postrust_auth::hasura::ADMIN_ROLE,
+            Some(role) => role == postrust_auth::hasura::ADMIN_ROLE || !names.has_permissions(),
         }
     }
 }
@@ -1554,5 +1555,13 @@ mod tests {
 
         let off = NameOverrides::default();
         assert!(caller.unrestricted(&off));
+
+        // Nor is any role restricted by a document that is not there (G6).
+        let named = Caller {
+            role: Some("user"),
+            ..caller
+        };
+        assert!(named.unrestricted(&off));
+        assert!(!named.unrestricted(&names));
     }
 }

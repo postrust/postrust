@@ -2,4 +2,4 @@
 
 mod checker;
 
-pub use checker::HealthChecker;
+pub use checker::{BackendHealth, BackendInfo, HealthChecker};

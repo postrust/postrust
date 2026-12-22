@@ -97,7 +97,7 @@ curl http://localhost:3000/users \
 | `PGRST_JWT_SECRET_IS_BASE64` | Is secret base64 encoded? | `false` |
 | `PGRST_JWT_JWKS_URL` | Fetch the verification keys from this JWKS URL (an identity provider's `jwks_uri`) and keep them current. `https`, or `http` to a loopback host. With `PGRST_JWT_SECRET` too, a token either verifies is accepted | (none) |
 | `PGRST_JWT_JWKS_REFRESH` | Seconds between fetches of `PGRST_JWT_JWKS_URL` when its response has no `Cache-Control: max-age` (a `max-age` is honoured between 60 s and a day) | `300` |
-| `PGRST_JWT_AUD` | Required audience claim | (none) |
+| `PGRST_JWT_AUD` | The audience a token's `aud` must include. As in PostgREST, a token whose `aud` is absent, `null` or `[]` is accepted too: this refuses tokens meant for someone else, not tokens meant for nobody in particular | (none) |
 | `PGRST_JWT_ISS` | Required issuer: a token's `iss` must equal it, and must be present | (none) |
 | `PGRST_JWT_ROLE_CLAIM_KEY` | Claim key containing role | `role` |
 | `PGRST_JWT_CACHE_ENABLED` | Cache validated tokens, so a repeated token is not verified again | `true` |
@@ -185,6 +185,19 @@ in any catalogue: what the role decides is what `x-hasura-role` reads as, and
 (once permissions land) which rules apply. Which database user the transaction
 runs as is still `PGRST_DB_ANON_ROLE` or the JWT's role claim.
 
+**`admin` is the exception, however a caller came by it.** As in Hasura, the
+role of that name is the administrator: no permission applies to it. That holds
+when a verified token names it in `x-hasura-default-role` or
+`x-hasura-allowed-roles`, and when `PGRST_HASURA_UNAUTHORIZED_ROLE` is `admin`,
+not only when the admin secret was sent. Do not let an identity provider issue
+it to anyone who is not one, and do not use it as the name of a role you mean to
+restrict: permissions the document gives `admin` are never applied, and the
+server warns about them at startup. Being `admin` through a token does not
+unlock `backend_only` mutations of another role, which need the secret itself.
+
+A session variable may be given both inside `https://hasura.io/jwt/claims` and
+as a top-level claim. The one in the namespace is used.
+
 ### Choosing a role with a token
 
 A token that allows more than one identity carries both claims Hasura mints for
@@ -254,6 +267,10 @@ Set `PGRST_HASURA_UNAUTHORIZED_ROLE` to answer such a request as a named role
 instead — with no session variables, since nothing established any. A wrong
 secret is always refused rather than falling back to that role: a caller that
 tried to be an administrator and failed is not then treated as a stranger.
+
+The variable does nothing without an admin secret, and the server warns at
+startup when it is set alone: with no secret there is no gate, and a request
+with no token is answered as `PGRST_DB_ANON_ROLE`.
 
 ## Server Settings
 
@@ -741,9 +758,23 @@ a permission layer that grants no table to anyone, so every role but the
 administrator is answered from a schema with no tables in it. Grant the tables
 those roles should read alongside it.
 
+**The document governs GraphQL only.** REST does not read it: there, what a
+caller may do is its database role's grants and the row-level security policies
+on the tables. A deployment that serves both and restricts a table in the
+document alone has not restricted it over REST. Grant the database roles no more
+than they need, and use row-level security for rules that must hold on both.
+
+An administrator (see [Hasura Authentication](#hasura-authentication)) is
+answered from the whole schema, which includes `backend_only` mutations and
+`VOLATILE` functions nobody was granted.
+
 `scripts/hasura-names.py` converts these from Hasura's own metadata alongside
 the names, from a running engine, a metadata directory, an export, or a list of
-migration commands.
+migration commands. A tracked table with no permissions in Hasura is written with
+`"permissions": {}`, because in Hasura only an administrator reaches it. A
+document converted from metadata with no permissions at all therefore refuses
+every other role; remove the `permissions` keys to leave access to PostgreSQL's
+own grants instead.
 
 ### Where a function is exposed
 

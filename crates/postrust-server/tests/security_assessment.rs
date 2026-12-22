@@ -1,8 +1,10 @@
-//! Regression tests for the 2026-12-05 runtime security assessment.
+//! Regression tests for the 2026-12-05 runtime security assessment and the
+//! 2026-12-18 review that followed it.
 //!
 //! Each test asserts the secure behaviour. G3 is covered in
 //! `graphql_tokens.rs`, P1 in `postrust-proxy`'s forwarder tests and S1 in
-//! `build.rs`'s unit tests.
+//! `build.rs`'s unit tests. S3 and S4 are in `postrust-auth`'s and
+//! `postrust-proxy`'s unit tests, and P2 and P3 in the proxy's `data_plane.rs`.
 //!
 //! The database must have `scripts/init-db.sql` and `scripts/test-fixtures.sql`
 //! loaded, and `DATABASE_URL` must name a role that can become `web_anon` and
@@ -228,8 +230,8 @@ async fn without_a_permission_document_a_postgrest_token_still_works() {
     assert_eq!(order_ids(&answered), vec![1, 2, 3, 4, 5], "{answered}");
 }
 
-/// A WebSocket opened with a short-lived token is closed when it expires,
-/// and an open subscription stops with it (G4).
+/// A WebSocket opened with a short-lived token is closed when it expires, even
+/// with nothing running on it (G4).
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn g4_a_websocket_is_closed_when_the_token_expires() {
@@ -283,6 +285,483 @@ async fn d2_the_starter_users_view_hides_inactive_users_from_anon() {
             "{profile} shows anonymous callers inactive users: {rows:?}"
         );
     }
+}
+
+/// A server over a schema of the test's own, so that writes disturb nobody.
+/// `authors` 1 and 2 belong to users 2 and 3; user 2 owns two notes and user 3
+/// owns three, and `authors.rank` and `notes.score` sort them.
+async fn scratch(name: &str, permissions: &str, host: Host) -> (Router, sqlx::PgPool) {
+    let pool = sqlx::PgPool::connect(&config().db_uri).await.unwrap();
+    let ddl = r#"
+        DROP SCHEMA IF EXISTS "$S" CASCADE;
+        CREATE SCHEMA "$S";
+        CREATE TABLE "$S".authors (id int PRIMARY KEY, tenant int NOT NULL, rank int NOT NULL);
+        CREATE TABLE "$S".notes (
+            id serial PRIMARY KEY, author_id int REFERENCES "$S".authors(id),
+            owner int NOT NULL, slug text NOT NULL, body text NOT NULL DEFAULT '',
+            score int NOT NULL DEFAULT 0,
+            CONSTRAINT notes_slug_key UNIQUE (slug));
+        INSERT INTO "$S".authors VALUES (1, 2, 20), (2, 3, 10);
+        INSERT INTO "$S".notes (author_id, owner, slug, score) VALUES
+            (1, 2, 'mine', 5), (2, 2, 'mine-2', 4),
+            (2, 3, 'theirs', 100), (2, 3, 'theirs-2', 100), (1, 3, 'theirs-3', 1);
+        GRANT USAGE ON SCHEMA "$S" TO web_user;
+        GRANT ALL ON ALL TABLES IN SCHEMA "$S" TO web_user;
+        GRANT ALL ON ALL SEQUENCES IN SCHEMA "$S" TO web_user;"#
+        .replace("$S", name);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let _building = BUILDING.lock().await;
+    std::env::set_var("PGRST_GRAPHQL_METADATA", permissions.replace("$S", name));
+    let mut config = config();
+    config.db_schemas = vec![name.to_string()];
+    let router = build(config, host).await.expect("build").router;
+    std::env::remove_var("PGRST_GRAPHQL_METADATA");
+    (router, pool)
+}
+
+/// The permissions of role `user` on a scratch schema's two tables.
+fn scratch_permissions(notes: Value) -> String {
+    json!({"tables": {
+        "$S.authors": {"name": "authors", "permissions": {"user": {
+            "select": {"columns": "*", "filter": {"tenant": {"_eq": "X-Hasura-User-Id"}}},
+        }}},
+        "$S.notes": {"name": "notes", "permissions": {"user": notes}},
+    }})
+    .to_string()
+}
+
+fn own() -> Value {
+    json!({"owner": {"_eq": "X-Hasura-User-Id"}})
+}
+
+/// With no permission document, a caller with a Hasura role is answered as its
+/// database role, as one without is (G6).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g6_a_hasura_role_without_a_permission_document_is_not_refused() {
+    let app = app(None, Host::LAMBDA).await;
+    let answered = graphql(&app, Some(&hasura_token("2")), "{ orders { id } }").await;
+    assert_eq!(order_ids(&answered), vec![1, 2, 3, 4, 5], "{answered}");
+}
+
+/// `update_x_many` reaches only the rows the update permission does (G9).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g9_update_many_is_narrowed_to_the_rows_the_role_may_update() {
+    let permissions = scratch_permissions(json!({
+        "select": {"columns": "*", "filter": {}},
+        "update": {"columns": ["body"], "filter": own()},
+    }));
+    let (app, pool) = scratch("assess_g9", &permissions, Host::LAMBDA).await;
+    let answered = graphql(
+        &app,
+        Some(&hasura_token("2")),
+        r#"mutation { update_notes_many(updates: [
+            {where: {slug: {_eq: "theirs"}}, _set: {body: "x"}},
+            {where: {slug: {_eq: "mine"}}, _set: {body: "x"}},
+            {where: {}, _set: {body: "y"}}
+        ]) { affected_rows } }"#,
+    )
+    .await;
+    let counts: Vec<i64> = answered["data"]["update_notes_many"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answered}"))
+        .iter()
+        .map(|entry| entry["affected_rows"].as_i64().unwrap())
+        .collect();
+    assert_eq!(counts, vec![0, 1, 2], "{answered}");
+    let touched: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM assess_g9.notes WHERE owner = 3 AND body <> ''")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(touched, 0);
+}
+
+fn upsert(slug: &str, owner: i64) -> String {
+    format!(
+        r#"mutation {{ insert_notes(objects: [{{slug: "{slug}", owner: {owner}, body: "new"}}],
+            on_conflict: {{constraint: notes_slug_key, update_columns: [body, owner]}})
+            {{ affected_rows }} }}"#
+    )
+}
+
+/// An upsert answers to the check of whichever write it turned out to be: the
+/// update permission's where it overwrote a row, the insert permission's where
+/// it added one (G11).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g11_an_upsert_is_checked_as_the_write_it_was() {
+    let user = hasura_token("2");
+    let written = |answer: &Value| answer["data"]["insert_notes"]["affected_rows"].as_i64();
+
+    // Only the update is checked.
+    let (app, _) = scratch(
+        "assess_g11_update",
+        &scratch_permissions(json!({
+            "select": {"columns": "*", "filter": {}},
+            "insert": {"columns": "*", "check": {}},
+            "update": {"columns": "*", "filter": {}, "check": own()},
+        })),
+        Host::LAMBDA,
+    )
+    .await;
+    let refused = graphql(&app, Some(&user), &upsert("mine", 3)).await;
+    assert_eq!(code(&refused), Some("permission-error"), "{refused}");
+    let updated = graphql(&app, Some(&user), &upsert("mine", 2)).await;
+    assert_eq!(written(&updated), Some(1), "{updated}");
+    let inserted = graphql(&app, Some(&user), &upsert("fresh", 3)).await;
+    assert_eq!(written(&inserted), Some(1), "{inserted}");
+
+    // Each is checked, differently.
+    let (app, pool) = scratch(
+        "assess_g11_both",
+        &scratch_permissions(json!({
+            "select": {"columns": "*", "filter": {}},
+            "insert": {"columns": "*", "check": own()},
+            "update": {"columns": "*", "filter": {}, "check": {"owner": {"_eq": 3}}},
+        })),
+        Host::LAMBDA,
+    )
+    .await;
+    let refused = graphql(&app, Some(&user), &upsert("fresh", 3)).await;
+    assert_eq!(code(&refused), Some("permission-error"), "{refused}");
+    let inserted = graphql(&app, Some(&user), &upsert("fresh", 2)).await;
+    assert_eq!(written(&inserted), Some(1), "{inserted}");
+    let refused = graphql(&app, Some(&user), &upsert("theirs", 2)).await;
+    assert_eq!(code(&refused), Some("permission-error"), "{refused}");
+    let updated = graphql(&app, Some(&user), &upsert("theirs", 3)).await;
+    assert_eq!(written(&updated), Some(1), "{updated}");
+
+    // What was refused was not written.
+    let fresh: i32 =
+        sqlx::query_scalar("SELECT owner FROM assess_g11_both.notes WHERE slug = 'fresh'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(fresh, 2);
+}
+
+fn ids(answer: &Value, root: &str) -> Vec<i64> {
+    answer["data"][root]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {root} in {answer}"))
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect()
+}
+
+/// Counting, folding and sorting by related rows sees only the ones the caller
+/// may read (G12).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g12_related_rows_the_caller_may_not_read_decide_nothing() {
+    let user = hasura_token("2");
+    // Every author is readable here; only the notes are narrowed.
+    let permissions = json!({"tables": {
+        "$S.authors": {"name": "authors", "permissions": {"user": {
+            "select": {"columns": "*", "filter": {}, "allow_aggregations": true}}}},
+        "$S.notes": {"name": "notes", "permissions": {"user": {
+            "select": {"columns": "*", "filter": own(), "allow_aggregations": true}}}},
+    }})
+    .to_string();
+    let (app, _) = scratch("assess_g12", &permissions, Host::LAMBDA).await;
+
+    // Author 2 has three notes, one of them the caller's.
+    let query = "{ authors(where: {notes_aggregate: {count: {predicate: {_gt: 1}}}}) { id } }";
+    let answered = graphql(&app, Some(&user), query).await;
+    assert_eq!(ids(&answered, "authors"), Vec::<i64>::new(), "{answered}");
+    let query = "{ authors(where: {notes_aggregate: {count: {predicate: {_eq: 1}}}}, order_by: {id: asc}) { id } }";
+    let answered = graphql(&app, Some(&user), query).await;
+    assert_eq!(ids(&answered, "authors"), vec![1, 2], "{answered}");
+
+    // By every note author 2 sorts first (score 100); by the caller's, last.
+    // The filter and the limit bind parameters around the ordering's.
+    for order in [
+        "[{notes_aggregate: {max: {score: desc}}}]",
+        "[{notes_aggregate: {sum: {score: desc_nulls_last}}}, {id: asc}]",
+        "[{notes_aggregate: {count: desc}}, {id: asc}]",
+    ] {
+        let query = format!(
+            "{{ authors(where: {{rank: {{_gt: 0}}}}, order_by: {order}, limit: 2) {{
+                id notes(where: {{score: {{_gt: 0}}}}) {{ id }} }} }}"
+        );
+        let answered = graphql(&app, Some(&user), &query).await;
+        assert_eq!(ids(&answered, "authors"), vec![1, 2], "{order}: {answered}");
+    }
+    // The aggregate root orders the same way, for its rows and its numbers.
+    let query = "{ authors_aggregate(where: {rank: {_gt: 0}}, limit: 1,
+        order_by: [{notes_aggregate: {max: {score: desc}}}]) { aggregate { max { id } } nodes { id } } }";
+    let answered = graphql(&app, Some(&user), query).await;
+    let root = &answered["data"]["authors_aggregate"];
+    assert_eq!(root["aggregate"]["max"]["id"], 1, "{answered}");
+    assert_eq!(root["nodes"][0]["id"], 1, "{answered}");
+}
+
+/// The same for the row a note points at, which a sort can ask about too.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g12_a_parent_the_caller_may_not_read_decides_nothing() {
+    let user = hasura_token("2");
+    let permissions = scratch_permissions(json!({
+        "select": {"columns": "*", "filter": own()},
+    }));
+    let (app, _) = scratch("assess_g12_parent", &permissions, Host::LAMBDA).await;
+
+    // Note 2's author, which the caller may not read, has the lower rank: it
+    // sorts as no author does, in either direction, nulls where asked.
+    for (direction, expected) in [
+        ("asc", vec![1, 2]),
+        ("asc_nulls_last", vec![1, 2]),
+        ("asc_nulls_first", vec![2, 1]),
+        ("desc_nulls_first", vec![2, 1]),
+        ("desc_nulls_last", vec![1, 2]),
+    ] {
+        let query = format!("{{ notes(order_by: [{{author: {{rank: {direction}}}}}]) {{ id }} }}");
+        let answered = graphql(&app, Some(&user), &query).await;
+        assert_eq!(ids(&answered, "notes"), expected, "{direction}: {answered}");
+    }
+}
+
+/// Matching a write through a parent the caller may not read would say what
+/// that parent holds.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g12_a_write_is_not_matched_through_a_parent_the_caller_may_not_read() {
+    let user = hasura_token("2");
+    let permissions = scratch_permissions(json!({
+        "select": {"columns": "*", "filter": {}},
+        "insert": {"columns": "*", "check": {}},
+        "update": {"columns": ["body"], "filter": {}},
+        "delete": {"filter": {}},
+    }));
+    let (app, pool) = scratch("assess_g12_write", &permissions, Host::LAMBDA).await;
+    for mutation in [
+        r#"mutation { r: update_notes(where: {author: {rank: {_eq: 10}}}, _set: {body: "x"}) { affected_rows } }"#,
+        "mutation { r: delete_notes(where: {author: {rank: {_eq: 10}}}) { affected_rows } }",
+    ] {
+        let answered = graphql(&app, Some(&user), mutation).await;
+        assert_eq!(
+            answered["data"]["r"]["affected_rows"], 0,
+            "{mutation}: {answered}"
+        );
+    }
+    let overwrite = r#"mutation { insert_notes(objects: [{slug: "theirs", owner: 2, body: "x"}],
+        on_conflict: {constraint: notes_slug_key, update_columns: [body],
+                      where: {author: {rank: {_eq: 10}}}}) { affected_rows } }"#;
+    let answered = graphql(&app, Some(&user), overwrite).await;
+    assert_eq!(
+        answered["data"]["insert_notes"]["affected_rows"], 0,
+        "{answered}"
+    );
+
+    // Control: through an author it may read, the write goes ahead.
+    let answered = graphql(
+        &app,
+        Some(&user),
+        r#"mutation { update_notes(where: {author: {rank: {_eq: 20}}}, _set: {body: "x"}) { affected_rows } }"#,
+    )
+    .await;
+    assert_eq!(
+        answered["data"]["update_notes"]["affected_rows"], 2,
+        "{answered}"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM assess_g12_write.notes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 5);
+}
+
+/// The namespace's session variable is the one a permission compares with, not
+/// a top-level claim of the same name (A2).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a2_a_top_level_claim_does_not_replace_the_namespaced_one() {
+    let app = app(Some(PERMISSIONS), Host::LAMBDA).await;
+    let bearer = token(json!({
+        "role": "web_user",
+        "x-hasura-user-id": "2",
+        "https://hasura.io/jwt/claims": {
+            "x-hasura-default-role": "user",
+            "x-hasura-user-id": "3",
+        },
+        "exp": now() + 3600,
+    }));
+    let answered = graphql(&app, Some(&bearer), "{ orders { id } }").await;
+    assert_eq!(order_ids(&answered), vec![2], "{answered}");
+}
+
+/// A server told to verify with an empty secret does not start (S2).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn s2_an_empty_jwt_secret_refuses_to_start() {
+    let _building = BUILDING.lock().await;
+    let mut config = config();
+    config.jwt_secret = Some(String::new());
+    let error = match build(config, Host::LAMBDA).await {
+        Ok(_) => panic!("the server started with an empty JWT secret"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("the JWT secret is empty"), "{error}");
+}
+
+/// The starter schema's `published_posts` names an author only to a caller who
+/// may read that user (D3).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn d3_the_starter_posts_view_hides_inactive_authors_from_anon() {
+    let app = app(None, Host::LAMBDA).await;
+    let pool = sqlx::PgPool::connect(&config().db_uri).await.unwrap();
+    // User 5 is inactive, and has no post in the fixtures.
+    sqlx::raw_sql(
+        "DELETE FROM public.posts WHERE id = 90005;
+         INSERT INTO public.posts (id, user_id, title, content, status)
+         VALUES (90005, 5, 'd3', 'x', 'published')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = app
+        .oneshot(
+            Request::get(
+                "/api/published_posts?select=id,author_name,author_email&id=in.(1,90005)&order=id",
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DELETE FROM public.posts WHERE id = 90005")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rows: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        rows,
+        json!([
+            {"id": 1, "author_name": "Alice Johnson", "author_email": "alice@example.com"},
+            {"id": 90005, "author_name": null, "author_email": null},
+        ])
+    );
+}
+
+/// Serve `app` on a port and open a WebSocket to it as `bearer`.
+async fn connect(app: Router, bearer: &str) -> WebSocket {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut ws = WebSocket::open(address, "graphql-transport-ws").await;
+    ws.send(json!({"type": "connection_init", "payload": {"headers": {"Authorization": format!("Bearer {bearer}")}}}))
+        .await;
+    let ack = ws.next_text().await.expect("an answer to connection_init");
+    assert_eq!(ack["type"], "connection_ack", "{ack}");
+    ws
+}
+
+fn subscribe(id: &str, query: &str) -> Value {
+    json!({"id": id, "type": "subscribe", "payload": {"query": query}})
+}
+
+/// The next message, or a failure rather than a hang.
+async fn soon(ws: &mut WebSocket) -> Value {
+    tokio::time::timeout(Duration::from_secs(8), ws.next_text())
+        .await
+        .expect("no message arrived")
+        .expect("the connection closed instead")
+}
+
+/// A role with permissions may subscribe, and is sent only its own rows (F1).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn f1_a_role_subscribes_to_the_rows_it_may_read() {
+    let app = app(Some(PERMISSIONS), Host::SERVER).await;
+    let mut ws = connect(app, &hasura_token("2")).await;
+    ws.send(subscribe("1", "subscription { orders { id } }"))
+        .await;
+    let first = soon(&mut ws).await;
+    assert_eq!(first["type"], "next", "{first}");
+    assert_eq!(order_ids(&first["payload"]), vec![1], "{first}");
+
+    // A table the role was not granted is not there to subscribe to.
+    ws.send(subscribe("2", "subscription { users { id } }"))
+        .await;
+    let refused = soon(&mut ws).await;
+    assert_eq!(refused["id"], "2", "{refused}");
+    assert!(
+        refused.to_string().contains("validation-failed"),
+        "{refused}"
+    );
+}
+
+/// And a role the document does not name has nothing to subscribe to.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn f1_a_role_with_no_permissions_subscribes_to_nothing() {
+    let app = app(Some(PERMISSIONS), Host::SERVER).await;
+    let stranger = token(json!({
+        "role": "web_user", "x-hasura-default-role": "stranger", "exp": now() + 3600,
+    }));
+    let mut ws = connect(app, &stranger).await;
+    ws.send(subscribe("1", "subscription { orders { id } }"))
+        .await;
+    let refused = soon(&mut ws).await;
+    assert!(
+        refused.to_string().contains("validation-failed"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("\"orders\":["), "{refused}");
+}
+
+/// An open subscription is told the token expired, completes, and the
+/// connection closes with 4401 (G4).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g4_a_subscription_stops_when_the_token_expires() {
+    let app = app(None, Host::SERVER).await;
+    let short = token(json!({"role": "web_user", "sub": "2", "exp": now() + 2}));
+    let mut ws = connect(app, &short).await;
+    ws.send(subscribe("1", "subscription { orders { id } }"))
+        .await;
+    let first = soon(&mut ws).await;
+    assert!(first["payload"]["data"]["orders"].is_array(), "{first}");
+
+    let last = soon(&mut ws).await;
+    assert_eq!(last["type"], "next", "{last}");
+    assert_eq!(code(&last["payload"]), Some("invalid-jwt"), "{last}");
+    assert!(last.to_string().contains("JWT expired"), "{last}");
+    let complete = soon(&mut ws).await;
+    assert_eq!(complete["type"], "complete", "{complete}");
+    let closed = tokio::time::timeout(Duration::from_secs(8), ws.until_close())
+        .await
+        .expect("the connection was not closed");
+    assert_eq!(closed, Some(4401));
+}
+
+/// An operation sent in the moment between the token's expiry and the close is
+/// refused (G4).
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn g4_an_operation_after_the_token_expires_is_refused() {
+    let app = app(None, Host::SERVER).await;
+    let exp = now() + 2;
+    let short = token(json!({"role": "web_user", "sub": "2", "exp": exp}));
+    let mut ws = connect(app, &short).await;
+    // Valid up to and including `exp`; closed a second after it stops being.
+    while now() <= exp {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ws.send(subscribe("1", "{ orders { id } }")).await;
+    let refused = soon(&mut ws).await;
+    assert_eq!(code(&refused["payload"]), Some("invalid-jwt"), "{refused}");
+    assert!(refused["payload"]["data"].is_null(), "{refused}");
 }
 
 /// Just enough of a WebSocket client, spoken by hand as `graphql_tokens.rs`

@@ -985,6 +985,10 @@ permission rule would have seen. Session variables come from the token, never
 from request headers: honouring the header would let any caller name its own
 identity.
 
+A Hasura permission document (`PGRST_GRAPHQL_METADATA`) applies to GraphQL only.
+REST serves the same tables by database grants and row-level security alone; see
+[What each role may do](configuration.md#what-each-role-may-do).
+
 ### Introspection
 
 The schema supports full introspection, which is what a codegen tool reads:

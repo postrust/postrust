@@ -168,14 +168,16 @@ fn build_role_schemas(
             role_config.role = Some(role.to_string());
 
             let generated = build_schema(&view, &role_config);
-            // Subscriptions are left to the unrestricted schema for now: a live
-            // query is one this server answers from notifications rather than from
-            // the query root, so restricting it is a different piece of work from
-            // restricting a read.
+            // A live query mirrors this role's own query root and re-reads
+            // through the same resolvers, so the permissions that narrow a
+            // query narrow every answer of a subscription too.
+            let subscription_fields = role_config
+                .enable_subscriptions
+                .then(|| generate_subscription_fields(&view, &generated));
             let built = build_dynamic_schema(
                 &generated,
                 &view,
-                None,
+                subscription_fields.as_deref(),
                 role_config.max_rows,
                 Arc::new(role_config.names.clone()),
                 role_config.subscription_refresh(),
@@ -193,8 +195,8 @@ fn build_role_schemas(
                 // path already reads as a refusal: it fails closed, loudly, and
                 // alone.
                 Err(e) => tracing::error!(
-                    "GraphQL schema for role \"{}\" could not be built, \
-                 so that role is refused: {}",
+                    "GraphQL schema for role \"{}\" could not be built, so that role \
+                     is answered from the schema of a role with nothing granted: {}",
                     role,
                     e
                 ),
@@ -3767,6 +3769,8 @@ async fn aggregate_value(
             postrust_sql::escape_ident(&spec.table_name)
         ),
         spec.names.as_ref(),
+        gql_ctx.caller(),
+        &mut bound_values,
     )
     .await?;
 
@@ -4246,6 +4250,8 @@ async fn query_rows(
                 relationships,
                 &source_ref,
                 spec.names.as_ref(),
+                gql_ctx.caller(),
+                &mut bound_values,
             )
             .await?,
             build_distinct_on(
@@ -4547,7 +4553,19 @@ async fn resolve_mutation<'a>(
                 &type_name,
                 operators,
                 column_types.clone(),
-                entry.get("where").cloned(),
+                // Narrowed to the rows this role may change, as every other
+                // update is: `update_x_many` is several updates, not a way
+                // around the permission on one.
+                and_predicates(
+                    entry.get("where").cloned(),
+                    permission_filter(
+                        &gql_ctx.caller(),
+                        names.as_ref(),
+                        schema_name,
+                        table_name,
+                        crate::role::Verb::Update,
+                    )?,
+                ),
                 relationships.as_ref(),
                 names.as_ref(),
             )
@@ -5391,6 +5409,8 @@ fn insert_row<'life>(
         // clause so a predicate on it can number its parameters after theirs.
         let column_names: Vec<&str> = columns.keys().map(|k| k.as_str()).collect();
         let mut conflict_values: Vec<serde_json::Value> = Vec::new();
+        // Whether the statement may overwrite a row rather than add one.
+        let mut overwrites = false;
         let conflict_sql = match &context.on_conflict {
             Some(serde_json::Value::Object(spec)) => {
                 let constraint = spec.get("constraint").and_then(|v| v.as_str());
@@ -5430,6 +5450,7 @@ fn insert_row<'life>(
                         postrust_sql::escape_ident(constraint)
                     )
                 } else {
+                    overwrites = true;
                     // An `ON CONFLICT DO UPDATE` is an update, so the update
                     // permission's presets are written here too -- and a
                     // column a preset writes does not also take its value from
@@ -5510,7 +5531,11 @@ fn insert_row<'life>(
                                 context.names,
                             )
                             .under_alias(WRITTEN_ROW)
-                            .with_resolution(context.cache, context.relationships);
+                            .with_resolution(context.cache, context.relationships)
+                            // The request's half follows relationships as the
+                            // caller; the permission's half is marked, and is
+                            // compiled as the server.
+                            .for_caller(context.caller);
                             let mut alias_counter = 0usize;
                             build_condition(
                                 filter,
@@ -5560,38 +5585,60 @@ fn insert_row<'life>(
             context.names,
         );
         let (check_sql, check_values) = {
-            let check = crate::role::write_check(
-                &context.caller,
-                context.names,
-                schema_name,
-                table_name,
-                crate::role::Verb::Insert,
-            )
-            .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
-            match check {
-                None => (String::new(), Vec::new()),
-                Some(check) => {
-                    let mut values = Vec::new();
-                    let mut param_idx = column_names.len() + conflict_values.len() + 1;
-                    let mut alias_counter = 0usize;
-                    match build_condition(
+            let mut values = Vec::new();
+            let mut param_idx = column_names.len() + conflict_values.len() + 1;
+            let mut alias_counter = 0usize;
+            let mut compile = |verb| -> Result<Option<String>, async_graphql::Error> {
+                let check = crate::role::write_check(
+                    &context.caller,
+                    context.names,
+                    schema_name,
+                    table_name,
+                    verb,
+                )
+                .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+                match check {
+                    None => Ok(None),
+                    Some(check) => build_condition(
                         &check,
                         &check_scope,
                         &mut param_idx,
                         &mut values,
                         &mut alias_counter,
-                    )? {
-                        None => (String::new(), Vec::new()),
-                        Some(sql) => (
-                            format!(
-                                ", ({}) AS {}",
-                                sql,
-                                postrust_sql::escape_ident(CHECK_COLUMN)
-                            ),
-                            values,
-                        ),
-                    }
+                    ),
                 }
+            };
+            let inserted = compile(crate::role::Verb::Insert)?;
+            // `ON CONFLICT DO UPDATE` writes one of two rows, and which one is
+            // known only once it is written: a new row answers to the insert
+            // permission's check and an overwritten one to the update
+            // permission's. `xmax` is zero on a row this statement inserted
+            // and is not on one it updated. An update permission with no check
+            // leaves the insert check deciding both, which is Hasura's rule;
+            // one whose check is `{}` is read the same way, which is stricter.
+            let updated = match overwrites {
+                true => compile(crate::role::Verb::Update)?,
+                false => None,
+            };
+            let check = match (inserted, updated) {
+                (inserted, None) => inserted,
+                (inserted, Some(updated)) => Some(format!(
+                    "CASE WHEN {}.xmax = 0 THEN ({}) ELSE ({}) END",
+                    qualified_table,
+                    inserted.as_deref().unwrap_or("true"),
+                    updated
+                )),
+            };
+            match check {
+                None => (String::new(), Vec::new()),
+                Some(sql) => (
+                    format!(
+                        ", ({}) AS {}",
+                        sql,
+                        postrust_sql::escape_ident(CHECK_COLUMN)
+                    ),
+                    values,
+                ),
             }
         };
 
@@ -6216,9 +6263,14 @@ async fn execute_update(
     let cache = guard
         .as_ref()
         .ok_or_else(|| async_graphql::Error::new("schema cache is not loaded"))?;
+    //
+    // As the caller, so that a relationship it follows reaches only the rows
+    // the caller may read: which rows an update matched is an answer about
+    // the rows it was matched through.
     let scope = WhereScope::table(schema_name, table_name, type_name, names)
         .under_alias(WRITTEN_ROW)
-        .with_resolution(cache, relationships);
+        .with_resolution(cache, relationships)
+        .for_caller(gql_ctx.caller());
     let (where_sql, where_values) = build_where_clause(where_clause.as_ref(), param_idx, &scope)?;
 
     // An absent or unrecognised `where` argument yields an empty clause, which
@@ -6241,7 +6293,8 @@ async fn execute_update(
         schema_name,
         table_name,
         crate::role::Verb::Update,
-        &scope,
+        // The server's own predicate, so not evaluated as the caller.
+        &scope.as_system(),
         param_idx + where_values.len(),
     )?;
 
@@ -6397,10 +6450,12 @@ async fn execute_delete(
 
     // Build WHERE clause. It can follow a relationship -- `delete_article(where:
     // {author: {id: {_eq: 2}}})` is the article-by-author delete anyone writes
-    // -- so the scope is given the schema to resolve one with.
+    // -- so the scope is given the schema to resolve one with, and the caller
+    // whose permissions decide which related rows it may be matched through.
     let scope = WhereScope::table(schema_name, table_name, type_name, names)
         .under_alias(WRITTEN_ROW)
-        .with_resolution(cache, relationships);
+        .with_resolution(cache, relationships)
+        .for_caller(gql_ctx.caller());
     let (where_sql, mut values) = build_where_clause(where_clause.as_ref(), 1, &scope)?;
 
     // An absent or unrecognised `where` argument yields an empty clause, which
@@ -7294,26 +7349,8 @@ fn exists_sql(
     // asks whether a related row exists, and a row this caller may not read is
     // one it may not learn the existence of either -- so the child's filter
     // narrows the EXISTS exactly as it narrows a read of the same table.
-    if let Some(caller) = &child_scope.caller {
-        // Through `permission_predicate` rather than `role::read_predicate`,
-        // so the far side's filter is marked as the server's own -- see
-        // `PERMISSION`. Without the mark it was compiled as the caller, and a
-        // filter that follows a relationship of its own then needed a
-        // permission on *that* table: `dml_rbp_tasks` is filtered through
-        // `grants`, which the role reading tasks may not read.
-        let permission = permission_predicate(
-            caller,
-            child_scope.names,
-            &plan.foreign_schema,
-            &plan.foreign_table,
-        )?;
-        if let Some(predicate) = permission {
-            if let Some(sql) =
-                build_condition(&predicate, &child_scope, param_idx, values, alias_counter)?
-            {
-                correlation.push(format!("({})", sql));
-            }
-        }
+    if let Some(sql) = related_permission_sql(&child_scope, param_idx, values, alias_counter)? {
+        correlation.push(sql);
     }
     if correlation.is_empty() {
         correlation.push("true".to_string());
@@ -7406,6 +7443,44 @@ fn table_exists_sql(
         postrust_sql::escape_ident(&alias),
         condition.unwrap_or_else(|| "true".to_string())
     ))
+}
+
+/// The select permission on a related table, as a condition over its alias.
+///
+/// Everything a request can ask about a row's relatives -- whether one exists,
+/// how many there are, which sorts first -- is answered from the relatives the
+/// caller may read, and this is what narrows them. `None` where nothing does:
+/// a scope with no caller is a permission's own predicate, which the server
+/// evaluates as itself.
+///
+/// Through `permission_predicate` rather than `role::read_predicate`, so the
+/// far side's filter is marked as the server's own -- see `PERMISSION`.
+/// Without the mark it was compiled as the caller, and a filter that follows a
+/// relationship of its own then needed a permission on *that* table:
+/// `dml_rbp_tasks` is filtered through `grants`, which the role reading tasks
+/// may not read.
+fn related_permission_sql(
+    scope: &WhereScope<'_>,
+    param_idx: &mut usize,
+    values: &mut Vec<serde_json::Value>,
+    alias_counter: &mut usize,
+) -> Result<Option<String>, async_graphql::Error> {
+    let Some(caller) = &scope.caller else {
+        return Ok(None);
+    };
+    let permission = permission_predicate(
+        caller,
+        scope.names,
+        &scope.qualified.schema,
+        &scope.qualified.name,
+    )?;
+    let Some(predicate) = permission else {
+        return Ok(None);
+    };
+    Ok(
+        build_condition(&predicate, scope, param_idx, values, alias_counter)?
+            .map(|sql| format!("({})", sql)),
+    )
 }
 
 /// A predicate over an aggregate of a related set, as SQL.
@@ -7514,6 +7589,12 @@ fn aggregate_predicate_sql(
             {
                 correlation.push(format!("({})", sql));
             }
+        }
+        // The far side's own permission, as in `exists_sql`: "more than five
+        // articles" is a question about the articles this caller may read,
+        // and counting the others would answer it from rows it may not.
+        if let Some(sql) = related_permission_sql(&child_scope, param_idx, values, alias_counter)? {
+            correlation.push(sql);
         }
         if correlation.is_empty() {
             correlation.push("true".to_string());
@@ -8006,6 +8087,10 @@ fn comparison_sql(
 /// schema cache before being quoted, so a name that is unknown, or crafted to
 /// inject SQL, is rejected rather than interpolated. Returns an empty string
 /// when no ordering was requested.
+///
+/// Ordering by a related row reads that row, so `caller`'s permission on its
+/// table applies. What the permission compares against is appended to
+/// `values`, numbered on from what is already there.
 #[allow(clippy::too_many_arguments)] // one parameter per SQL clause
 async fn build_order_by_clause(
     ctx: &ResolverContext<'_>,
@@ -8016,6 +8101,8 @@ async fn build_order_by_clause(
     relationships: &HashMap<String, Vec<RelationshipField>>,
     reference: &str,
     names: &crate::names::NameOverrides,
+    caller: crate::role::Caller<'_>,
+    values: &mut Vec<serde_json::Value>,
 ) -> Result<String, async_graphql::Error> {
     let Ok(order_arg) = ctx.args.try_get("order_by") else {
         return Ok(String::new());
@@ -8052,15 +8139,20 @@ async fn build_order_by_clause(
 
     let mut terms = Vec::new();
     let mut alias_counter = 0usize;
+    let ordering = Ordering {
+        cache,
+        relationships,
+        names,
+        caller,
+    };
     for entry in entries {
         order_terms_into(
             entry,
-            cache,
-            relationships,
+            &ordering,
             type_name,
             table,
             reference,
-            names,
+            values,
             &mut alias_counter,
             &mut terms,
         )?;
@@ -8069,7 +8161,49 @@ async fn build_order_by_clause(
     if terms.is_empty() {
         return Ok(String::new());
     }
+    let terms: Vec<String> = terms
+        .into_iter()
+        .map(|(expression, direction)| format!("{} {}", expression, direction))
+        .collect();
     Ok(format!(" ORDER BY {}", terms.join(", ")))
+}
+
+/// What every term of one `order_by` is read against.
+struct Ordering<'a> {
+    cache: &'a SchemaCache,
+    relationships: &'a HashMap<String, Vec<RelationshipField>>,
+    names: &'a crate::names::NameOverrides,
+    caller: crate::role::Caller<'a>,
+}
+
+impl Ordering<'_> {
+    /// The caller's select permission on a related table, as ` AND (...)` to
+    /// follow the correlation of the subselect that reads it.
+    fn permission_sql(
+        &self,
+        plan: &postrust_core::embed::EmbedPlan,
+        target_type: &str,
+        alias: &str,
+        values: &mut Vec<serde_json::Value>,
+        alias_counter: &mut usize,
+    ) -> Result<String, async_graphql::Error> {
+        let scope = WhereScope::for_alias(
+            &plan.foreign_schema,
+            &plan.foreign_table,
+            alias,
+            target_type,
+            self.cache,
+            self.relationships,
+            self.names,
+        )
+        .for_caller(self.caller);
+        let mut param_idx = values.len() + 1;
+        Ok(
+            related_permission_sql(&scope, &mut param_idx, values, alias_counter)?
+                .map(|sql| format!(" AND {}", sql))
+                .unwrap_or_default(),
+        )
+    }
 }
 
 /// Collect the `ORDER BY` terms one entry contributes.
@@ -8082,15 +8216,20 @@ async fn build_order_by_clause(
 #[allow(clippy::too_many_arguments)]
 fn order_terms_into(
     entry: &serde_json::Value,
-    cache: &SchemaCache,
-    relationships: &HashMap<String, Vec<RelationshipField>>,
+    ordering: &Ordering<'_>,
     type_name: &str,
     table: &postrust_core::schema_cache::Table,
     reference: &str,
-    names: &crate::names::NameOverrides,
+    values: &mut Vec<serde_json::Value>,
     alias_counter: &mut usize,
-    terms: &mut Vec<String>,
+    terms: &mut Vec<(String, String)>,
 ) -> Result<(), async_graphql::Error> {
+    let Ordering {
+        cache,
+        relationships,
+        names,
+        ..
+    } = *ordering;
     let serde_json::Value::Object(map) = entry else {
         return Err(async_graphql::Error::new(
             "each order_by entry is an object mapping a column to a direction",
@@ -8122,11 +8261,9 @@ fn order_terms_into(
             })?;
             let column = table_column_for(names, table, key);
             if table.get_column(column).is_some() {
-                terms.push(format!(
-                    "{}.{} {}",
-                    reference,
-                    postrust_sql::escape_ident(column),
-                    sql
+                terms.push((
+                    format!("{}.{}", reference, postrust_sql::escape_ident(column)),
+                    sql.to_string(),
                 ));
                 continue;
             }
@@ -8136,10 +8273,9 @@ fn order_terms_into(
                 .computed_source(&table.schema, &table.name, key)
                 .unwrap_or(key);
             if let Some(definition) = table.get_computed_column(function) {
-                terms.push(format!(
-                    "{} {}",
+                terms.push((
                     computed_call(definition, &format!("{}.*", reference), reference),
-                    sql
+                    sql.to_string(),
                 ));
                 continue;
             }
@@ -8154,7 +8290,15 @@ fn order_terms_into(
             .strip_suffix("_aggregate")
             .and_then(|name| available.iter().find(|r| r.name == name && r.is_list))
         {
-            aggregate_order_terms(value, rel, cache, reference, alias_counter, terms)?;
+            aggregate_order_terms(
+                value,
+                rel,
+                ordering,
+                reference,
+                values,
+                alias_counter,
+                terms,
+            )?;
             continue;
         }
 
@@ -8201,28 +8345,35 @@ fn order_terms_into(
             let mut nested = Vec::new();
             order_terms_into(
                 value,
-                cache,
-                relationships,
+                ordering,
                 &rel.target_type,
                 target,
                 &quoted_alias,
-                names,
+                values,
                 alias_counter,
                 &mut nested,
             )?;
-            for term in nested {
-                let (expression, direction) = term
-                    .rsplit_once(' ')
-                    .map(|(e, d)| (e.to_string(), d.to_string()))
-                    .unwrap_or((term.clone(), String::new()));
-                terms.push(format!(
-                    "(SELECT {} FROM {}.{} AS {} WHERE {}) {}",
-                    expression,
-                    postrust_sql::escape_ident(&plan.foreign_schema),
-                    postrust_sql::escape_ident(&plan.foreign_table),
-                    quoted_alias,
-                    correlation,
-                    direction
+            // Nothing to read, so nothing to bind: a parameter no term names
+            // is one PostgreSQL refuses.
+            if nested.is_empty() {
+                continue;
+            }
+            // A related row the caller may not read sorts as one that is not
+            // there. Written into every term under the same placeholders.
+            let permission =
+                ordering.permission_sql(&plan, &rel.target_type, &alias, values, alias_counter)?;
+            for (expression, direction) in nested {
+                terms.push((
+                    format!(
+                        "(SELECT {} FROM {}.{} AS {} WHERE {}{})",
+                        expression,
+                        postrust_sql::escape_ident(&plan.foreign_schema),
+                        postrust_sql::escape_ident(&plan.foreign_table),
+                        quoted_alias,
+                        correlation,
+                        permission
+                    ),
+                    direction,
                 ));
             }
             continue;
@@ -8240,11 +8391,13 @@ fn order_terms_into(
 fn aggregate_order_terms(
     value: &serde_json::Value,
     rel: &RelationshipField,
-    cache: &SchemaCache,
+    ordering: &Ordering<'_>,
     reference: &str,
+    values: &mut Vec<serde_json::Value>,
     alias_counter: &mut usize,
-    terms: &mut Vec<String>,
+    terms: &mut Vec<(String, String)>,
 ) -> Result<(), async_graphql::Error> {
+    let cache = ordering.cache;
     let serde_json::Value::Object(spec) = value else {
         return Err(async_graphql::Error::new(
             "ordering by an aggregate takes an object, such as {count: desc}",
@@ -8269,7 +8422,8 @@ fn aggregate_order_terms(
     }
 
     *alias_counter += 1;
-    let alias = postrust_sql::escape_ident(&format!("pgrst_ord_{}", alias_counter));
+    let plain_alias = format!("pgrst_ord_{}", alias_counter);
+    let alias = postrust_sql::escape_ident(&plain_alias);
     // A computed relationship is correlated by argument -- the function takes
     // the parent row -- where a key relationship is correlated by columns.
     let (source, correlation) = match &plan.function {
@@ -8367,10 +8521,18 @@ fn aggregate_order_terms(
         }
     }
 
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let permission =
+        ordering.permission_sql(&plan, &rel.target_type, &plain_alias, values, alias_counter)?;
     for (expression, direction) in wanted {
-        terms.push(format!(
-            "(SELECT {} FROM {} AS {} WHERE {}) {}",
-            expression, source, alias, correlation, direction
+        terms.push((
+            format!(
+                "(SELECT {} FROM {} AS {} WHERE {}{})",
+                expression, source, alias, correlation, permission
+            ),
+            direction,
         ));
     }
     Ok(())

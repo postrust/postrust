@@ -2849,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-proxy"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "ahash",
  "anyhow",

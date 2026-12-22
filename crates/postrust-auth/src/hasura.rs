@@ -359,9 +359,14 @@ pub fn role_for_token(
 ///
 /// Hasura puts them under the namespace by default and allows them at the top
 /// level; both spellings are read, and the prefix is dropped so a policy names
-/// `hasura.user_id` rather than `hasura.x-hasura-user-id`. `x-hasura-role` is
-/// left out: the role is what the token was authenticated as, and re-reading
-/// it here would let a claim override that decision.
+/// `hasura.user_id` rather than `hasura.x-hasura-user-id`. Where both say the
+/// same name, the namespace wins, as it does for the role: an identity
+/// provider often lets a user write top-level claims and guards the namespace.
+///
+/// What is left out is what describes the authentication rather than the
+/// caller: `x-hasura-role`, since the role is what the token was authenticated
+/// as and re-reading it would let a claim override that decision; the lists
+/// that role was settled from; and the names no header may set either.
 pub fn session_from_claims(claims: &HashMap<String, serde_json::Value>) -> HashMap<String, String> {
     let mut session = HashMap::new();
 
@@ -370,7 +375,7 @@ pub fn session_from_claims(claims: &HashMap<String, serde_json::Value>) -> HashM
         let Some(name) = lowered.strip_prefix("x-hasura-") else {
             return;
         };
-        if name == "role" || name.is_empty() {
+        if name.is_empty() || reserved(name) || matches!(name, "default-role" | "allowed-roles") {
             return;
         }
         // A claim may be a string, a number or a list of ids; the setting is
@@ -380,9 +385,10 @@ pub fn session_from_claims(claims: &HashMap<String, serde_json::Value>) -> HashM
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         };
-        session.insert(name.replace('-', "_"), rendered);
+        session.entry(name.replace('-', "_")).or_insert(rendered);
     };
 
+    // The namespace first, and the first value stays.
     if let Some(serde_json::Value::Object(namespaced)) = claims.get(NAMESPACE) {
         for (key, value) in namespaced {
             take(key, value);
@@ -703,6 +709,41 @@ mod tests {
             session.get("org_ids").map(String::as_str),
             Some("[\"1\",\"2\"]")
         );
+    }
+
+    /// A2: a top-level claim, which an identity provider may let a user write,
+    /// does not replace the one in the namespace.
+    #[test]
+    fn a_session_variable_in_the_namespace_wins_over_the_top_level() {
+        let token = claims(serde_json::json!({
+            "X-Hasura-User-Id": "2",
+            "x-hasura-user-id": "2",
+            "x-hasura-org-id": "9",
+            "https://hasura.io/jwt/claims": {"X-Hasura-User-Id": "3"},
+        }));
+        let session = session_from_claims(&token);
+        assert_eq!(session.get("user_id").map(String::as_str), Some("3"));
+        // Said only at the top level, and still read.
+        assert_eq!(session.get("org_id").map(String::as_str), Some("9"));
+    }
+
+    #[test]
+    fn claims_about_the_authentication_are_not_session_variables() {
+        let names = [
+            "x-hasura-role",
+            "x-hasura-default-role",
+            "x-hasura-allowed-roles",
+            "x-hasura-admin-secret",
+            "x-hasura-access-key",
+            "x-hasura-use-backend-only-permissions",
+        ];
+        let map: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| (name.to_string(), serde_json::json!("x")))
+            .collect();
+        let namespaced = claims(serde_json::json!({ "https://hasura.io/jwt/claims": map }));
+        assert!(session_from_claims(&namespaced).is_empty());
+        assert!(session_from_claims(&claims(map.into())).is_empty());
     }
 
     #[test]

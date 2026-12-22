@@ -31,10 +31,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+/// What a client is told when its request could not be forwarded.
+///
+/// Not why: the reason names the backend's address and what went wrong on a
+/// network the client is not on. It is logged instead.
+const UPSTREAM_FAILED: &str = "The upstream could not be reached";
+
 /// Proxy service that handles incoming HTTP connections.
 pub struct ProxyService {
     /// Backend manager
     backend_manager: Arc<BackendAppManager>,
+    /// Which backends are passing their checks
+    health_checker: Arc<HealthChecker>,
     /// Forwarder client
     forwarder: Arc<ForwarderClient>,
     /// Rate limiter
@@ -44,7 +52,7 @@ pub struct ProxyService {
     /// One slot per open client connection, shared by every listener, sized
     /// by `server.max_connections` when the first listener starts.
     connection_slots: OnceLock<Arc<Semaphore>>,
-    /// Whether the rate limiter's cleanup task has been started.
+    /// Whether the background tasks have been started.
     cleanup_started: AtomicBool,
 }
 
@@ -173,11 +181,12 @@ impl ProxyService {
         rate_limiter: Arc<RateLimiter>,
     ) -> Self {
         let backend_manager =
-            Arc::new(BackendAppManager::new().with_health_checker(health_checker));
+            Arc::new(BackendAppManager::new().with_health_checker(health_checker.clone()));
         let forwarder = Arc::new(ForwarderClient::default());
 
         Self {
             backend_manager,
+            health_checker,
             forwarder,
             rate_limiter,
             config,
@@ -491,7 +500,9 @@ impl ProxyService {
     ///
     /// The rate limiter's cleanup is here rather than left to the caller
     /// because nothing called it: every client that was ever rate limited
-    /// stayed in memory for the life of the process.
+    /// stayed in memory for the life of the process. The health checks are here
+    /// for the same reason: `[upstreams.health_check]` was read, and nothing
+    /// ever probed a backend.
     fn start_background_tasks(&self, cancel_token: &CancellationToken) {
         if !self.cleanup_started.swap(true, Ordering::AcqRel) {
             tokio::spawn(
@@ -499,6 +510,13 @@ impl ProxyService {
                     .clone()
                     .start_cleanup(cancel_token.clone()),
             );
+            for upstream in self.backend_manager.upstreams() {
+                tokio::spawn(
+                    self.health_checker
+                        .clone()
+                        .watch_upstream(upstream, cancel_token.clone()),
+                );
+            }
         }
     }
 
@@ -711,10 +729,7 @@ impl ProxyService {
                 Ok(response) => Ok(response),
                 Err(e) => {
                     error!("Extended CONNECT error to {}: {}", backend.address, e);
-                    Ok(MessageHandler::bad_gateway(&format!(
-                        "Extended CONNECT error: {}",
-                        e
-                    )))
+                    Ok(MessageHandler::bad_gateway(UPSTREAM_FAILED))
                 }
             };
         }
@@ -734,10 +749,7 @@ impl ProxyService {
                 Ok(response) => Ok(response),
                 Err(e) => {
                     error!("Upgrade error to {}: {}", backend.address, e);
-                    Ok(MessageHandler::bad_gateway(&format!(
-                        "Upgrade error: {}",
-                        e
-                    )))
+                    Ok(MessageHandler::bad_gateway(UPSTREAM_FAILED))
                 }
             };
         }
@@ -766,10 +778,7 @@ impl ProxyService {
             }
             Ok(Err(e)) => {
                 error!("Forward error to {}: {}", backend.address, e);
-                Ok(MessageHandler::bad_gateway(&format!(
-                    "Backend error: {}",
-                    e
-                )))
+                Ok(MessageHandler::bad_gateway(UPSTREAM_FAILED))
             }
             Err(_) => {
                 error!(
