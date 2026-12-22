@@ -5,9 +5,9 @@ releases are described by their tags and the pull requests behind them.
 
 ## 4.0.0
 
-Three REST answers move to what PostgREST gives -- a `+` in a query string, a
-JSON `null` passed to a function, a `time` of `24:00:00` -- and the
-dependencies move past three serde_json advisories.
+Four REST answers move to what PostgREST gives -- a `+` in a query string, a
+JSON `null` passed to a function, a `time` of `24:00:00`, an infinite date --
+and the dependencies move past three serde_json advisories.
 
 It is a major release for the Rust API, not for the HTTP one: one public enum,
 `postrust_core::plan::CallParams`, changes shape. A deployment that only runs
@@ -41,6 +41,9 @@ fixes. `postrust-proxy` is unchanged and stays 2.0.3.
   `+name`. (#84)
 - **A `time` of `24:00:00` is answered as `24:00:00`**, as PostgreSQL and
   PostgREST write it. It was answered as `00:00:00`. (#87)
+- **An infinite `date`, `timestamp` or `timestamptz` is answered as
+  `"infinity"` or `"-infinity"`**, as PostgreSQL and PostgREST write it.
+  Neither database driver could decode one before.
 - **A named RPC argument sent as JSON `null` is bound as SQL NULL**, not as
   the empty string. PostgreSQL cannot parse `''` as `uuid`, `timestamptz` and
   similar types, so a call PostgREST accepts used to fail with SQLSTATE 22P02.

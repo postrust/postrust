@@ -659,8 +659,7 @@ fn row_to_values(row: &Row) -> Vec<serde_json::Value> {
 /// A value that would fail to decode under sqlx is null here too: sqlx's
 /// `try_get(..).ok()` turns the failure into `None`. That covers a type sqlx
 /// will not read as a string (an enum, an array, an interval), a `numeric`
-/// NaN, and a timestamp out of chrono's range, which sqlx itself would panic
-/// on rather than decode.
+/// NaN, and a finite timestamp out of chrono's range.
 fn decode(ty: &Type, raw: Option<&[u8]>) -> serde_json::Value {
     use serde_json::Value;
 
@@ -669,6 +668,10 @@ fn decode(ty: &Type, raw: Option<&[u8]>) -> serde_json::Value {
     };
     let number = |n: serde_json::Number| Some(Value::Number(n));
     let value = match ty.oid() {
+        // Before the types themselves: chrono cannot hold an infinity.
+        oid::DATE | oid::TIMESTAMP | oid::TIMESTAMPTZ if super::infinity_text(raw).is_some() => {
+            super::infinity_text(raw).map(|text| Value::String(text.to_string()))
+        }
         oid::INT2 => be_bytes(raw)
             .map(i16::from_be_bytes)
             .and_then(|v| number(v.into())),

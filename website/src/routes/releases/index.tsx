@@ -178,17 +178,19 @@ export default component$(() => {
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
               MAJOR
             </span>
-            <span class="text-sm text-neutral-500">Three REST fixes, and dependency updates</span>
+            <span class="text-sm text-neutral-500">Four REST fixes, and dependency updates</span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            Three REST answers move to what PostgREST gives: a{" "}
+            Four REST answers move to what PostgREST gives: a{" "}
             <code class="text-base">+</code> in a query string is a space, a
             JSON <code class="text-base">null</code> passed to a function is SQL
-            NULL, and a <code class="text-base">time</code> of{" "}
-            <code class="text-base">24:00:00</code> is answered as itself. The
+            NULL, a <code class="text-base">time</code> of{" "}
+            <code class="text-base">24:00:00</code> is answered as itself, and
+            an infinite date or timestamp as{" "}
+            <code class="text-base">"infinity"</code>. The
             dependencies move past three serde_json advisories. It is a major
             release for the Rust API only, where{" "}
             <code class="text-base">CallParams</code> changes shape: a
@@ -1161,7 +1163,7 @@ export const head: DocumentHead = {
   meta: [
     {
       name: "description",
-      content: `Postrust ${LATEST}: PostgREST's reading of + in query strings, null function arguments and 24:00:00 times, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
+      content: `Postrust ${LATEST}: PostgREST's reading of + in query strings, null function arguments, 24:00:00 times and infinite dates, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
     },
   ],
 };

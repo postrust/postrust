@@ -333,9 +333,47 @@ pub(crate) fn time_text(microseconds: i64) -> Option<String> {
     }
 }
 
+/// A binary `date`, `timestamp` or `timestamptz` that is infinite, as
+/// PostgreSQL writes it in JSON; `None` for a finite one.
+///
+/// The infinities are the extremes of the integer on the wire: 32 bits of
+/// days for a `date`, 64 of microseconds for the other two. chrono has no
+/// value for either, so they are read before it is asked.
+#[cfg(any(feature = "sqlx", feature = "pg-socket"))]
+pub(crate) fn infinity_text(raw: &[u8]) -> Option<&'static str> {
+    let (value, min, max) = match raw.len() {
+        4 => (
+            i32::from_be_bytes(raw.try_into().ok()?).into(),
+            i32::MIN.into(),
+            i32::MAX.into(),
+        ),
+        8 => (i64::from_be_bytes(raw.try_into().ok()?), i64::MIN, i64::MAX),
+        _ => return None,
+    };
+    match value {
+        v if v == max => Some("infinity"),
+        v if v == min => Some("-infinity"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "sqlx", feature = "pg-socket"))]
+    #[test]
+    fn only_the_extremes_are_infinite() {
+        assert_eq!(infinity_text(&i32::MAX.to_be_bytes()), Some("infinity"));
+        assert_eq!(infinity_text(&i32::MIN.to_be_bytes()), Some("-infinity"));
+        assert_eq!(infinity_text(&i64::MAX.to_be_bytes()), Some("infinity"));
+        assert_eq!(infinity_text(&i64::MIN.to_be_bytes()), Some("-infinity"));
+        assert_eq!(infinity_text(&(i32::MAX - 1).to_be_bytes()), None);
+        assert_eq!(infinity_text(&(i64::MIN + 1).to_be_bytes()), None);
+        // A `date`'s infinity is an ordinary number of microseconds.
+        assert_eq!(infinity_text(&i64::from(i32::MAX).to_be_bytes()), None);
+        assert_eq!(infinity_text(&[]), None);
+    }
 
     #[cfg(any(feature = "sqlx", feature = "pg-socket"))]
     #[test]
