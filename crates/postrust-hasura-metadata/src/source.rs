@@ -15,6 +15,11 @@
 //! - **Tables kept elsewhere.** Includes are followed out of the directory, and
 //!   tables written into `databases.yaml` or a version 2 `tables.yaml` at the
 //!   top are read. The script finds neither.
+//! - **Inherited roles.** [`convert`](crate::convert()) resolves them into
+//!   ordinary permissions, whichever source they came from, and
+//!   [`from_commands`] applies `add_inherited_role` and `drop_inherited_role`.
+//!   The script ignores all of it, and its document says nothing about such a
+//!   role. The two agree on metadata with no inherited roles.
 
 use crate::convert::Warning;
 use crate::value::{list, name, qualified, says_something, text};
@@ -140,8 +145,8 @@ pub fn from_directory(path: &Path) -> Result<Reading, Error> {
     let mut metadata = Map::new();
     metadata.insert("version".to_string(), json!(3));
     metadata.insert("sources".to_string(), Value::Array(sources));
-    // Read so that `convert` can say they were not carried over, or, for the
-    // introspection options, so that it can carry them.
+    // Read so that `convert` can carry them, or say that it did not. Remote
+    // schemas and actions also name roles an inherited one may have as parent.
     for key in [
         "inherited_roles",
         "remote_schemas",
@@ -380,6 +385,7 @@ pub fn from_commands<P: AsRef<Path>>(paths: &[P], default_schema: &str) -> Resul
         tables: Keyed::default(),
         functions: Keyed::default(),
         introspection_disabled: Vec::new(),
+        inherited_roles: Vec::new(),
         warnings: Vec::new(),
     };
     for path in paths {
@@ -398,6 +404,9 @@ pub fn from_commands<P: AsRef<Path>>(paths: &[P], default_schema: &str) -> Resul
     if !fold.introspection_disabled.is_empty() {
         metadata["graphql_schema_introspection"] =
             json!({"disabled_for_roles": fold.introspection_disabled});
+    }
+    if !fold.inherited_roles.is_empty() {
+        metadata["inherited_roles"] = json!(fold.inherited_roles);
     }
     Ok(Reading {
         metadata,
@@ -440,6 +449,7 @@ struct Fold<'a> {
     tables: Keyed,
     functions: Keyed,
     introspection_disabled: Vec<Value>,
+    inherited_roles: Vec<Value>,
     warnings: Vec<Warning>,
 }
 
@@ -500,6 +510,16 @@ impl Fold<'_> {
         if kind == "set_graphql_schema_introspection_options" {
             self.introspection_disabled
                 .extend_from_slice(list(given, "disabled_for_roles"));
+            return;
+        }
+        if matches!(kind, "add_inherited_role" | "drop_inherited_role") {
+            // Adding one that is there replaces it.
+            let role = given.get("role_name");
+            self.inherited_roles
+                .retain(|defined| defined.get("role_name") != role);
+            if kind == "add_inherited_role" {
+                self.inherited_roles.push(given.clone());
+            }
             return;
         }
         let Some(named) = named else { return };

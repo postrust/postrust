@@ -6,8 +6,10 @@
 //! 1. [`install_sql`], once,
 //! 2. [`grant_sql`] for the role the server connects as, unless that role
 //!    owns the outbox, and [`grant_retention_sql`] if it is to delete old
+//!    events; [`grant_scheduled_sql`] if it runs cron triggers or one-off
 //!    events,
-//! 3. [`create_trigger_sql`] for each trigger.
+//! 3. [`create_trigger_sql`] for each event trigger. A cron trigger needs
+//!    nothing of its own.
 //!
 //! Each returns several statements, so run them as a script (`psql`,
 //! `sqlx::raw_sql`) and not as one prepared statement, and in a transaction:
@@ -67,20 +69,37 @@ BEGIN
 END;
 $postrust$;
 
+-- The indexes are looked up first too. CREATE INDEX IF NOT EXISTS locks the
+-- table before it finds that there is nothing to do, and this may be applied
+-- while servers are delivering: with both tables locked in turn, one of them
+-- and this would deadlock.
+
 -- Only what is still to be delivered, so finding it stays cheap however many
 -- delivered events are kept.
-CREATE INDEX IF NOT EXISTS event_log_due_idx
-    ON postrust.event_log (trigger_name, next_retry_at)
-    WHERE status IN ('pending', 'error');
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.event_log_due_idx') IS NULL THEN
+        CREATE INDEX event_log_due_idx
+        ON postrust.event_log (trigger_name, next_retry_at)
+        WHERE status IN ('pending', 'error');
+    END IF;
+END $postrust$;
 
 -- What cleanup reads: the events settled longest ago, of one trigger.
-CREATE INDEX IF NOT EXISTS event_log_settled_idx
-    ON postrust.event_log (trigger_name, status, settled_at)
-    WHERE settled_at IS NOT NULL;
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.event_log_settled_idx') IS NULL THEN
+        CREATE INDEX event_log_settled_idx
+        ON postrust.event_log (trigger_name, status, settled_at)
+        WHERE settled_at IS NOT NULL;
+    END IF;
+END $postrust$;
 
 -- What the admin routes read: the newest events, a page at a time.
-CREATE INDEX IF NOT EXISTS event_log_created_idx
-    ON postrust.event_log (created_at, id);
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.event_log_created_idx') IS NULL THEN
+        CREATE INDEX event_log_created_idx
+        ON postrust.event_log (created_at, id);
+    END IF;
+END $postrust$;
 
 -- One row per attempt. status_code is null when no answer came, and response
 -- then says why.
@@ -94,8 +113,88 @@ CREATE TABLE IF NOT EXISTS postrust.event_invocation_log (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS event_invocation_log_event_idx
-    ON postrust.event_invocation_log (event_id);
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.event_invocation_log_event_idx') IS NULL THEN
+        CREATE INDEX event_invocation_log_event_idx
+        ON postrust.event_invocation_log (event_id);
+    END IF;
+END $postrust$;
+
+-- Scheduled deliveries: the occurrences of cron triggers, written down ahead of
+-- time, and one-off events, which have no trigger_name and bring their own
+-- webhook. The rest is as in event_log.
+CREATE TABLE IF NOT EXISTS postrust.scheduled_event (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    trigger_name text CHECK (trigger_name <> ''),
+    -- The cron expression that put the row here.
+    schedule text,
+    scheduled_time timestamptz NOT NULL,
+    webhook text,
+    webhook_from_env text,
+    headers jsonb,
+    payload jsonb,
+    comment text,
+    num_retries bigint,
+    retry_interval_seconds bigint,
+    timeout_seconds bigint,
+    tolerance_seconds bigint,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    status text NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'error', 'delivered', 'dead', 'cancelled')),
+    tries integer NOT NULL DEFAULT 0,
+    next_retry_at timestamptz NOT NULL,
+    locked_until timestamptz,
+    settled_at timestamptz,
+    -- What makes a slot of a cron trigger fire once, however many servers
+    -- write it down.
+    UNIQUE (trigger_name, scheduled_time),
+    CHECK (CASE WHEN trigger_name IS NULL
+        THEN num_nonnulls(webhook, webhook_from_env) = 1
+            AND num_nonnulls(num_retries, retry_interval_seconds, timeout_seconds,
+                             tolerance_seconds) = 4
+        ELSE schedule IS NOT NULL
+    END)
+);
+
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.scheduled_event_due_idx') IS NULL THEN
+        CREATE INDEX scheduled_event_due_idx
+        ON postrust.scheduled_event (coalesce(trigger_name, ''), next_retry_at)
+        WHERE status IN ('pending', 'error');
+    END IF;
+END $postrust$;
+
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.scheduled_event_settled_idx') IS NULL THEN
+        CREATE INDEX scheduled_event_settled_idx
+        ON postrust.scheduled_event (coalesce(trigger_name, ''), status, settled_at)
+        WHERE settled_at IS NOT NULL;
+    END IF;
+END $postrust$;
+
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.scheduled_event_time_idx') IS NULL THEN
+        CREATE INDEX scheduled_event_time_idx
+        ON postrust.scheduled_event (scheduled_time, id);
+    END IF;
+END $postrust$;
+
+CREATE TABLE IF NOT EXISTS postrust.scheduled_event_invocation_log (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    event_id uuid NOT NULL REFERENCES postrust.scheduled_event (id) ON DELETE CASCADE,
+    attempt integer NOT NULL,
+    status_code integer,
+    request jsonb NOT NULL,
+    response text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+DO $postrust$ BEGIN
+    IF to_regclass('postrust.scheduled_event_invocation_log_event_idx') IS NULL THEN
+        CREATE INDEX scheduled_event_invocation_log_event_idx
+        ON postrust.scheduled_event_invocation_log (event_id);
+    END IF;
+END $postrust$;
 
 -- SECURITY DEFINER so that a role writing to a watched table needs no rights
 -- on the outbox, which holds rows of every watched table.
@@ -149,8 +248,10 @@ $postrust$;
 REVOKE ALL ON FUNCTION postrust.capture_event() FROM PUBLIC;
 "#;
 
-/// The outbox: `postrust.event_log` and `postrust.event_invocation_log`, and
-/// the function every capture trigger calls. Idempotent.
+/// The outbox: `postrust.event_log` and `postrust.event_invocation_log`, the
+/// function every capture trigger calls, and the same pair of tables for
+/// scheduled deliveries, `postrust.scheduled_event` and
+/// `postrust.scheduled_event_invocation_log`. Idempotent.
 pub fn install_sql() -> String {
     INSTALL.to_string()
 }
@@ -166,6 +267,43 @@ pub fn grant_sql(role: &str) -> Result<String, ConfigError> {
         "GRANT USAGE ON SCHEMA postrust TO {role};\n\
          GRANT SELECT, UPDATE ON postrust.event_log TO {role};\n\
          GRANT SELECT, INSERT ON postrust.event_invocation_log TO {role};\n"
+    ))
+}
+
+/// What `role` needs to run cron triggers and one-off scheduled events. Beside
+/// [`grant_sql`], or instead of it on a server with no event triggers.
+///
+/// More than for captured events, because here the server is who writes the
+/// rows: it inserts the coming occurrences of a cron trigger, and deletes those
+/// of a schedule that was replaced. That covers retention too.
+pub fn grant_scheduled_sql(role: &str) -> Result<String, ConfigError> {
+    check_identifier("role", role)?;
+    let role = escape_ident(role);
+    Ok(format!(
+        "GRANT USAGE ON SCHEMA postrust TO {role};\n\
+         GRANT SELECT, INSERT, UPDATE, DELETE ON postrust.scheduled_event TO {role};\n\
+         GRANT SELECT, INSERT ON postrust.scheduled_event_invocation_log TO {role};\n"
+    ))
+}
+
+/// Delete what is still to be delivered of the cron trigger called `name`. To
+/// apply after taking the trigger out of every server's configuration.
+///
+/// Without it nothing is delivered either: a server delivers for the triggers
+/// it has. But the occurrences written down in advance stay, and if a trigger of
+/// that name and schedule is configured again, those that came due in the
+/// meantime are delivered as if every server had been down, back to its
+/// `tolerance_seconds`.
+///
+/// The server does not do this by itself because it cannot tell a trigger that
+/// was removed from one that another server, or the next version of this one,
+/// has.
+pub fn drop_cron_trigger_sql(name: &str) -> Result<String, ConfigError> {
+    check_identifier("cron trigger name", name)?;
+    Ok(format!(
+        "DELETE FROM postrust.scheduled_event\n    \
+         WHERE trigger_name = {} AND status IN ('pending', 'error');\n",
+        quote_literal(name)
     ))
 }
 
@@ -378,6 +516,18 @@ CREATE TRIGGER "postrust_on_update_order-paid"
         assert!(install_sql().contains("Requires PostgreSQL 13 or later"));
     }
 
+    /// Applied again while servers deliver, either would lock a table they use.
+    #[test]
+    fn applying_the_install_sql_again_locks_no_table() {
+        let sql: String = install_sql()
+            .lines()
+            .filter(|line| !line.starts_with("--"))
+            .collect();
+        assert!(!sql.contains("INDEX IF NOT EXISTS"), "{sql}");
+        let indexes = sql.matches("CREATE INDEX ").count();
+        assert_eq!(sql.matches("IF to_regclass(").count(), indexes);
+    }
+
     #[test]
     fn a_name_that_is_not_valid_reaches_no_sql() {
         let mut trigger = trigger(vec![Operation::Insert]);
@@ -420,5 +570,24 @@ CREATE TRIGGER "postrust_on_update_order-paid"
             "GRANT DELETE ON postrust.event_log TO \"a\"\"b\";\n"
         );
         assert!(grant_retention_sql("").is_err());
+    }
+
+    #[test]
+    fn what_scheduled_deliveries_need_is_granted_apart() {
+        let sql = grant_scheduled_sql(r#"a"b"#).unwrap();
+        assert_eq!(sql.matches(r#"TO "a""b";"#).count(), 3, "{sql}");
+        assert!(!sql.contains("event_log"), "{sql}");
+        assert!(grant_scheduled_sql("").is_err());
+        assert!(!grant_sql("a").unwrap().contains("scheduled"));
+    }
+
+    #[test]
+    fn dropping_a_cron_trigger_quotes_its_name() {
+        assert_eq!(
+            drop_cron_trigger_sql("Bob's; --").unwrap(),
+            "DELETE FROM postrust.scheduled_event\n    \
+             WHERE trigger_name = 'Bob''s; --' AND status IN ('pending', 'error');\n"
+        );
+        assert!(drop_cron_trigger_sql("").is_err());
     }
 }

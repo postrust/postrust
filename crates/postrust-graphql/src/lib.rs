@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod error;
+pub mod extension;
 pub mod scalar;
 pub mod types;
 
@@ -22,4 +23,10 @@ pub mod role;
 
 // Re-exports
 pub use error::GraphQLError;
+pub use extension::{RootField, SchemaExtender, SchemaExtension, Scope};
+
+/// The GraphQL library the schema is built with, for whoever writes a
+/// [`SchemaExtension`]: its fields and types are this library's, and have to
+/// be this version's.
+pub use async_graphql;
 pub use types::GraphQLType;

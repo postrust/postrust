@@ -120,3 +120,81 @@ async fn a_failing_init_stops_the_build_and_names_the_plugin() {
     assert!(message.contains("plugin \"missing\""), "{message}");
     assert!(message.contains("no_such_schema"), "{message}");
 }
+
+/// A plugin's GraphQL field is served beside the tables', and answers. Needs
+/// a database, as the test above does.
+#[cfg(feature = "graphql")]
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_plugin_adds_a_graphql_field() {
+    use postrust_server::graphql::async_graphql::dynamic::{FieldFuture, TypeRef};
+    use postrust_server::graphql::async_graphql::Value;
+    use postrust_server::graphql::{RootField, SchemaExtender, SchemaExtension, Scope};
+    use tower::ServiceExt;
+
+    struct Hello;
+
+    impl SchemaExtension for Hello {
+        fn name(&self) -> &str {
+            "hello"
+        }
+        fn extend(&self, _: Scope<'_>, schema: &mut SchemaExtender) -> Result<(), String> {
+            schema.query_field(RootField::new(
+                "plugin_hello",
+                TypeRef::named_nn(TypeRef::STRING),
+                |_| FieldFuture::new(async { Ok(Some(Value::from("from a plugin"))) }),
+            ));
+            Ok(())
+        }
+    }
+
+    impl Plugin for Hello {
+        fn name(&self) -> &'static str {
+            "hello"
+        }
+        fn graphql(&self) -> Option<Arc<dyn SchemaExtension>> {
+            Some(Arc::new(Hello))
+        }
+    }
+
+    let mut config = AppConfig::default();
+    config.db_uri = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "postgres://postgres:postgres@localhost:5432/postrust_test".to_string()
+    });
+    config.db_pool_size = 2;
+    config.hasura_admin_secret = Some("plugins-test-secret".to_string());
+    // A request with no token needs a role to run as. The one the test
+    // connects as exists in whatever database this is pointed at.
+    let pool = sqlx::PgPool::connect(&config.db_uri).await.unwrap();
+    let me: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    config.db_anon_role = Some(me);
+    let app = Builder::new(config, Host::LAMBDA)
+        .plugin(Hello)
+        .build()
+        .await
+        .unwrap_or_else(|e| panic!("the application builds: {e}"));
+
+    let response = app
+        .router
+        .oneshot(
+            axum::http::Request::post("/v1/graphql")
+                .header("content-type", "application/json")
+                .header("x-hasura-admin-secret", "plugins-test-secret")
+                .body(axum::body::Body::from(r#"{"query": "{ plugin_hello }"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let answered: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        answered,
+        serde_json::json!({"data": {"plugin_hello": "from a plugin"}}),
+    );
+}

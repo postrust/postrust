@@ -58,6 +58,9 @@ pub struct SchemaConfig {
     pub enable_federation: bool,
     /// Namespace applied to generated table types and root fields.
     pub type_prefix: Option<String>,
+    /// Root fields added by something other than the database. Empty by
+    /// default. See [`crate::extension`] for what one may and may not do.
+    pub extensions: crate::extension::Extensions,
 
     /// Whose schema this is.
     ///
@@ -80,6 +83,7 @@ impl Default for SchemaConfig {
             max_rows: None,
             enable_federation: false,
             type_prefix: None,
+            extensions: crate::extension::Extensions::default(),
             role: None,
         }
     }

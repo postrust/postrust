@@ -2,16 +2,20 @@
 
 use crate::admin;
 use crate::config::{ConfigError, EventTrigger};
+use crate::delivery;
 use crate::preflight;
 use crate::retention::{self, Retention};
+use crate::schedule::CronTrigger;
+use crate::scheduler::Scheduler;
 use crate::worker::Worker;
 use axum::Router;
 use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
 use postrust_server::AppState;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Event triggers, as a [`Plugin`].
+/// Event triggers, cron triggers and one-off scheduled events, as a [`Plugin`].
 ///
 /// ```no_run
 /// # async fn run(triggers: Vec<postrust_events::EventTrigger>) -> anyhow::Result<()> {
@@ -37,6 +41,21 @@ use std::time::Duration;
 /// SQL to apply. A capture trigger that is missing is only warned about, so
 /// the migration adding one may land after the binary that delivers for it.
 ///
+/// # Scheduled deliveries
+///
+/// [`EventTriggers::cron_triggers`] adds webhooks called on a schedule, and
+/// [`EventTriggers::scheduled_events`] has one-off events delivered. They are
+/// independent of the event triggers, of which there may be none, and are
+/// delivered by the same background task in the same way:
+///
+/// - **Each slot of a cron trigger is delivered at least once and is one
+///   delivery**, however many servers run the trigger: two slots are never
+///   merged into one, and a repeat has the `id` of the first.
+/// - **An occurrence missed while every server was down is delivered late**, if
+///   it is no later than the trigger's `tolerance_seconds` (6 hours unless
+///   given) and was among the 100 next ones when the last server stopped. One
+///   that is later is dropped, as `dead`. Those beyond the 100 never were.
+///
 /// # Admin routes
 ///
 /// Served at `/_/events` to an administrator, and to nobody else: they show
@@ -47,6 +66,18 @@ use std::time::Duration;
 /// | `GET /_/events` | events, newest first. Filtered by `trigger` and `status` (`pending`, `retrying`, `delivered`, `dead`); `limit` is 50 unless given and at most 200; `before` takes the `next` of the page before |
 /// | `GET /_/events/{id}` | one event, with its rows, session variables and latest 100 attempts |
 /// | `POST /_/events/{id}/redeliver` | deliver it again |
+///
+/// With cron triggers or [`EventTriggers::scheduled_events`] also:
+///
+/// | route | |
+/// |---|---|
+/// | `GET /_/events/scheduled` | occurrences and one-off events, latest scheduled first. Filtered as events are, and by `type` (`cron`, `one_off`); `status` may be `cancelled` too |
+/// | `GET /_/events/scheduled/{id}` | one of them, with its payload, comment and latest 100 attempts |
+/// | `POST /_/events/scheduled` | create a one-off event. The body is the arguments of Hasura's `create_scheduled_event`, and the answer its `event_id` |
+/// | `POST /_/events/scheduled/{id}/cancel` | have a one-off event not delivered |
+///
+/// The last two only with [`EventTriggers::scheduled_events`]. No answer holds a
+/// webhook's URL or a header's value, those of a one-off event included.
 ///
 /// An administrator is a caller with the Hasura admin secret
 /// (`PGRST_HASURA_ADMIN_SECRET`) in `x-hasura-admin-secret`, or one with a
@@ -66,6 +97,11 @@ pub struct EventTriggers {
     retention: Retention,
     admin_routes: bool,
     admin_role: Option<String>,
+    cron: Vec<CronTrigger>,
+    /// The variables one-off events may name, or `None` if there are to be no
+    /// such events.
+    one_off: Option<BTreeSet<String>>,
+    scheduler: Scheduler,
 }
 
 impl EventTriggers {
@@ -84,7 +120,53 @@ impl EventTriggers {
             retention: Retention::default(),
             admin_routes: true,
             admin_role: None,
+            cron: Vec::new(),
+            one_off: None,
+            scheduler: Scheduler::new(&[], None)?,
         })
+    }
+
+    /// Also call webhooks on a schedule. Added to those given before.
+    ///
+    /// Fails as [`Self::new`] does, and on a schedule that cannot be read or
+    /// never comes due.
+    ///
+    /// The server's role needs [`crate::sql::grant_scheduled_sql`]. Nothing
+    /// has to be created for a trigger, and to take one away it is enough to
+    /// take it out of the configuration: a server delivers only for the
+    /// triggers it has. See [`crate::sql::drop_cron_trigger_sql`] for what is
+    /// left in the table, and [`crate::schedule`] for what a schedule may be.
+    pub fn cron_triggers(mut self, triggers: Vec<CronTrigger>) -> Result<Self, ConfigError> {
+        self.cron.extend(triggers);
+        self.scheduler = Scheduler::new(&self.cron, self.one_off.clone())?;
+        Ok(self)
+    }
+
+    /// Also deliver one-off events, those created by
+    /// [`ScheduledEvent::create`](crate::ScheduledEvent#method.create) and over
+    /// the admin routes.
+    ///
+    /// Off unless asked for, because it lets an administrator do more than look:
+    /// have this server send a request to any address it can reach, one behind
+    /// the firewall included, and read the start of the answer.
+    ///
+    /// The server's role needs [`crate::sql::grant_scheduled_sql`].
+    pub fn scheduled_events(mut self) -> Self {
+        let variables = self.one_off.take().unwrap_or_default();
+        self.one_off = Some(variables.clone());
+        self.scheduler.deliver_one_off(variables);
+        self
+    }
+
+    /// Deliver one-off events, as [`Self::scheduled_events`] does, and let them
+    /// take a webhook or a header's value from the environment variable
+    /// `name`.
+    ///
+    /// Each has to be named here. An event says where it goes, so one that
+    /// could name any variable would send the database's password there.
+    pub fn scheduled_event_variable(mut self, name: impl Into<String>) -> Self {
+        self.one_off.get_or_insert_default().insert(name.into());
+        self.scheduled_events()
     }
 
     /// Delete an event, and the log of its attempts, once it was delivered
@@ -93,6 +175,9 @@ impl EventTriggers {
     /// Without this nothing is deleted and the outbox grows with every event.
     /// That is the default because deleting is the surprise that cannot be
     /// taken back.
+    ///
+    /// Occurrences of cron triggers and one-off events go the same way, one that
+    /// was cancelled as one that was delivered.
     ///
     /// Only events of this plugin's triggers are deleted. Those of a trigger
     /// taken out of the configuration stay until somebody deletes them.
@@ -131,6 +216,10 @@ impl EventTriggers {
         self
     }
 
+    fn has_scheduled(&self) -> bool {
+        !self.cron.is_empty() || self.one_off.is_some()
+    }
+
     fn names(&self) -> Vec<String> {
         self.triggers.iter().map(|t| t.name.clone()).collect()
     }
@@ -151,6 +240,8 @@ impl Plugin for EventTriggers {
             let settings = admin::Settings {
                 admin_role: self.admin_role.clone(),
                 triggers: self.names(),
+                scheduled: self.has_scheduled(),
+                one_off: self.one_off.clone(),
             };
             (admin::PREFIX.to_string(), admin::router(settings))
         })
@@ -161,17 +252,26 @@ impl Plugin for EventTriggers {
             &ctx.state.pool,
             &self.triggers,
             &self.retention,
+            self.has_scheduled(),
         ))
     }
 
     fn background(&self, ctx: PluginContext) -> Option<BackgroundTask> {
         let pool = ctx.state.pool.clone();
         let deliver = self.worker.clone().run(pool.clone());
-        let clean = retention::run(pool, self.names(), self.retention);
+        let schedule = self.scheduler.clone().run(pool.clone());
+        let events = self.names().into_iter();
+        let cron = self.cron.iter().map(|trigger| trigger.name.clone());
+        let one_off = self.one_off.iter().map(|_| String::new());
+        let queues = events
+            .map(|name| (&delivery::EVENTS, name))
+            .chain(cron.chain(one_off).map(|name| (&delivery::SCHEDULED, name)))
+            .collect();
+        let clean = retention::run(pool, queues, self.retention);
         Some(Box::pin(async move {
-            // Each ends when the pool is closed, and cleaning up at once when
-            // there is no limit.
-            tokio::join!(deliver, clean);
+            // Each ends when the pool is closed, or at once when there is
+            // nothing for it to do.
+            tokio::join!(deliver, schedule, clean);
         }))
     }
 }

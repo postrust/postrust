@@ -192,6 +192,71 @@ task has no caller: its queries run with every grant that role has.
 
 See [Schema Reloads](#schema-reloads).
 
+### `graphql`
+
+Root fields of your own on the GraphQL schema, with the server's `graphql`
+feature. It returns a `SchemaExtension`, which is asked to add to every
+schema the server builds:
+
+```rust
+use postrust_server::graphql::async_graphql::dynamic::{FieldFuture, TypeRef};
+use postrust_server::graphql::async_graphql::Value;
+use postrust_server::graphql::{RootField, SchemaExtender, SchemaExtension, Scope};
+
+struct Version;
+
+impl SchemaExtension for Version {
+    fn name(&self) -> &str {
+        "version"
+    }
+
+    fn extend(&self, scope: Scope<'_>, schema: &mut SchemaExtender) -> Result<(), String> {
+        // Only for the administrator's schema and the role `support`.
+        if !matches!(scope.role, None | Some("support")) {
+            return Ok(());
+        }
+        schema.query_field(RootField::new(
+            "service_version",
+            TypeRef::named_nn(TypeRef::STRING),
+            |_| FieldFuture::new(async { Ok(Some(Value::from(env!("CARGO_PKG_VERSION")))) }),
+        ));
+        Ok(())
+    }
+}
+```
+
+`extend` runs once for the unrestricted schema (`scope.role` is `None`) and
+once for each role the permission document names, at start-up and again on
+every reload. Keep it cheap and free of IO; read what it needs in `init`,
+which has run by the time `graphql` is asked for the extension.
+
+**Which roles get a field is yours to decide.** The permission document is
+about tables, and a field you add is not one, so nothing checks it for you:
+what you add to a role's schema, that role can call. Two cases to keep in
+mind:
+
+- A server with no permission document answers *everyone* from the
+  unrestricted schema, so a field added when `scope.role` is `None` is public
+  there.
+- A resolver that queries the database through the pool runs as the
+  authenticator role, outside the caller's transaction, with no row-level
+  security of the caller's applied.
+
+What an extension cannot do:
+
+- Replace anything. A root field or a type whose name is already in the
+  schema, or that two extensions both add, is refused. A role whose schema
+  hits such a clash is answered as a role with nothing granted, with an error
+  in the log; a clash in the unrestricted schema leaves the server without
+  GraphQL until it is fixed.
+- Reach a role the permission document does not name. That schema is built
+  without extensions.
+- Add fields to a table's type, or to the subscription root. There are no
+  hooks for either.
+
+The resolver finds the caller in the context's data as a
+`postrust_server::graphql::context::GraphQLContext`.
+
 ## Hosts Without Background Work
 
 A server process (`Host::SERVER`) runs background tasks. AWS Lambda
@@ -471,8 +536,9 @@ code of your own: written or reviewed by you.
 
 ## Not There Yet
 
-- There is no hook for extending the GraphQL schema: a plugin cannot add a
-  field, a type or a remote schema.
+- A plugin can add GraphQL root fields ([`graphql`](#graphql)), and that is
+  the hook remote schemas will be built on, but there is no remote schema
+  plugin yet, and no way to add a field to a table's type or a subscription.
 - There is no hook for reading a verified request's claims. A plugin's own
   routes can take a `User`, but neither a plugin nor a layer is told who the
   caller of a REST or GraphQL request turned out to be: a layer runs before the

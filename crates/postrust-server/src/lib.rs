@@ -41,6 +41,10 @@ pub use app::handle_request;
 pub use build::{build, App, Builder, Host, RESERVED_PREFIXES};
 pub use error::Error;
 pub use plugin::{Plugin, PluginContext};
+/// The GraphQL crate, for a plugin that extends the schema
+/// ([`Plugin::graphql`]) without depending on it by a version of its own.
+#[cfg(feature = "graphql")]
+pub use postrust_graphql as graphql;
 pub use state::{AppState, TxOptions};
 pub use user::User;
 

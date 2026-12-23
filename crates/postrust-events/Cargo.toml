@@ -31,6 +31,9 @@ reqwest.workspace = true
 # The admin routes.
 axum.workspace = true
 
+# Cron expressions. Only its five-field subset is let through; see `schedule`.
+croner = { version = "5.0.1", default-features = false, features = ["std", "chrono"] }
+
 [dev-dependencies]
 # The documentation example reads a configuration.
 postrust-core.workspace = true

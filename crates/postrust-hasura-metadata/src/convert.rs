@@ -9,6 +9,7 @@
 //! Permissions are the exception, and are always written: nothing derives a
 //! permission, so one that is not in the document does not exist.
 
+use crate::inherit::Inheritance;
 use crate::value::{list, name, object, qualified, says_something, text};
 use crate::Error;
 use serde_json::{json, Map, Value};
@@ -45,10 +46,6 @@ impl std::fmt::Display for Warning {
 /// Parts of the metadata model this server has no counterpart for, and what
 /// their absence means.
 const NOT_CARRIED: &[(&str, &str)] = &[
-    (
-        "inherited_roles",
-        "inherited roles are not converted; a role that only inherits has no access",
-    ),
     ("actions", "actions are not converted"),
     ("remote_schemas", "remote schemas are not converted"),
     ("cron_triggers", "cron triggers are not converted"),
@@ -61,6 +58,11 @@ const NOT_CARRIED: &[(&str, &str)] = &[
 ///
 /// `default_schema` is the schema a table named without one belongs to;
 /// Hasura's is `public`.
+///
+/// Inherited roles come out as ordinary ones, each with the permissions it
+/// inherits. Where those cannot be written down exactly the role is granted
+/// less than in Hasura, with a warning, and never more. Roles that inherit from
+/// each other are [`Error::InheritedRoleCycle`].
 pub fn convert(metadata: &Value, default_schema: &str) -> Result<Converted, Error> {
     let metadata = metadata.get("metadata").unwrap_or(metadata);
     check_shape(metadata)?;
@@ -68,6 +70,7 @@ pub fn convert(metadata: &Value, default_schema: &str) -> Result<Converted, Erro
     let mut out = Conversion {
         default_schema,
         warnings: Vec::new(),
+        inheritance: Inheritance::default(),
     };
     for (key, message) in NOT_CARRIED {
         if metadata.get(key).is_some_and(says_something) {
@@ -94,6 +97,8 @@ pub fn convert(metadata: &Value, default_schema: &str) -> Result<Converted, Erro
     if functions.is_empty() {
         functions.extend(list(metadata, "functions"));
     }
+
+    out.inheritance = Inheritance::read(metadata, &tables, &mut out.warnings)?;
 
     let mut names = Map::new();
     for entry in &tables {
@@ -295,7 +300,7 @@ fn relationship_key(using: Option<&Value>, default_schema: &str) -> Option<Strin
 }
 
 /// Which keys of a permission the server reads, per verb.
-const PERMISSION_KEYS: &[(&str, &[&str])] = &[
+pub(crate) const PERMISSION_KEYS: &[(&str, &[&str])] = &[
     (
         "select",
         &[
@@ -321,9 +326,38 @@ const PERMISSION_KEYS: &[(&str, &[&str])] = &[
 /// permission's to say, whatever this is set to.
 const MEANINGLESS_KEYS: &[(&str, &str)] = &[("insert", "allow_upsert")];
 
+/// The part of a permission the server reads, and the keys it does not.
+pub(crate) fn keep<'a>(
+    verb: &str,
+    permission: &'a Map<String, Value>,
+) -> (Map<String, Value>, Vec<&'a str>) {
+    let wanted = PERMISSION_KEYS
+        .iter()
+        .find(|(named, _)| *named == verb)
+        .map_or(&[][..], |(_, wanted)| wanted);
+    let mut kept = Map::new();
+    let mut unread = Vec::new();
+    for (name, value) in permission {
+        if wanted.contains(&name.as_str()) {
+            kept.insert(name.clone(), value.clone());
+        } else if !MEANINGLESS_KEYS.contains(&(verb, name.as_str())) {
+            unread.push(name.as_str());
+        }
+    }
+    unread.sort_unstable();
+    // A write permission that names no columns covers all of them. Stated
+    // rather than left to a default, because getting it the other way round
+    // refuses every insert it was written to allow.
+    if wanted.contains(&"columns") {
+        kept.entry("columns").or_insert_with(|| "*".into());
+    }
+    (kept, unread)
+}
+
 struct Conversion<'a> {
     default_schema: &'a str,
     warnings: Vec<Warning>,
+    inheritance: Inheritance,
 }
 
 impl Conversion<'_> {
@@ -493,7 +527,7 @@ impl Conversion<'_> {
     /// What each role may do with one table, keyed by role.
     fn permissions(&mut self, entry: &Value, key: &str) -> Map<String, Value> {
         let mut by_role = Map::new();
-        for (verb, wanted) in PERMISSION_KEYS {
+        for (verb, _) in PERMISSION_KEYS {
             let field = format!("{verb}_permissions");
             for granted in list(entry, &field) {
                 let Some(role) = name(granted, "role") else {
@@ -509,17 +543,8 @@ impl Conversion<'_> {
                     continue;
                 };
 
-                let mut kept = Map::new();
-                let mut unread = Vec::new();
-                for (name, value) in permission {
-                    if wanted.contains(&name.as_str()) {
-                        kept.insert(name.clone(), value.clone());
-                    } else if !MEANINGLESS_KEYS.contains(&(*verb, name.as_str())) {
-                        unread.push(name.as_str());
-                    }
-                }
+                let (kept, unread) = keep(verb, permission);
                 if !unread.is_empty() {
-                    unread.sort_unstable();
                     self.warn(
                         at,
                         format!(
@@ -529,19 +554,22 @@ impl Conversion<'_> {
                         ),
                     );
                 }
-                // A write permission that names no columns covers all of them.
-                // Stated rather than left to a default, because getting it the
-                // other way round refuses every insert it was written to allow.
-                if wanted.contains(&"columns") {
-                    kept.entry("columns").or_insert_with(|| "*".into());
-                }
-
                 let role = by_role
                     .entry(role)
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Value::Object(verbs) = role {
                     verbs.insert(verb.to_string(), Value::Object(kept));
                 }
+            }
+        }
+
+        let inherited = self.inheritance.permissions(entry, key, &mut self.warnings);
+        for (role, verb, permission) in inherited {
+            let role = by_role
+                .entry(role)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(verbs) = role {
+                verbs.insert(verb.to_string(), permission);
             }
         }
         by_role
@@ -602,6 +630,11 @@ impl Conversion<'_> {
                 placed.insert("roles".to_string(), Value::Array(roles));
             }
             given.insert(key, Value::Object(placed));
+        }
+        for placed in given.values_mut() {
+            if let Some(Value::Array(callers)) = placed.get_mut("roles") {
+                self.inheritance.extend_callers(callers);
+            }
         }
         // A function nothing was actually said about is left out, for the same
         // reason a derived name is.

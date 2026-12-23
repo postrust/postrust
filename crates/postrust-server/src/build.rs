@@ -440,6 +440,8 @@ async fn assemble(
     }
     // The plugins hear of a reload from a receiver of their own, so neither
     // they nor the GraphQL rebuilder can miss one the other consumed.
+    #[cfg(feature = "graphql")]
+    let graphql_plugins = plugins.clone();
     crate::plugin::start(plugins, state.clone(), host, schema_reloads.clone()).await?;
     #[cfg(not(feature = "graphql"))]
     drop(schema_reloads);
@@ -552,6 +554,14 @@ async fn assemble(
         graphql_config.exposed_schemas = config.db_schemas.clone();
         graphql_config.enum_values = graphql_enum_values;
         graphql_config.names = graphql_names;
+        // After `init`, which `start` above ran: an extension is asked for
+        // what it read there.
+        for plugin in &graphql_plugins {
+            if let Some(extension) = plugin.graphql() {
+                info!("GraphQL schema extended by plugin \"{}\"", plugin.name());
+                graphql_config.extensions.push(extension);
+            }
+        }
         // A schema that cannot be built is a reason to serve without GraphQL,
         // not a reason to exit. The REST surface, the admin UI and the health
         // endpoint do not depend on it, and taking the process down with it
@@ -590,11 +600,18 @@ async fn assemble(
             // operation is never answered half from one schema and half from
             // the next.
             let current = Arc::new(std::sync::RwLock::new(graphql_state));
+            // Bumped when a reload brings a metadata document that differs
+            // from the one in use, once the schema built from it is serving.
+            // A subscription is a query read again and again from the schema
+            // it started on, so without this one opened before a permission
+            // was taken away would go on being answered under it.
+            let (metadata_changed, metadata_changes) = tokio::sync::watch::channel(0u64);
             spawn_graphql_rebuilder(
                 state.clone(),
                 current.clone(),
                 graphql_config,
                 schema_reloads,
+                metadata_changed,
             );
 
             // Combined state for GraphQL routes (includes JWT config for auth)
@@ -611,6 +628,9 @@ async fn assemble(
                 /// One copy for the server's life, since the configuration is
                 /// read once at start-up and never changes under it.
                 config: Arc<postrust_core::AppConfig>,
+                /// Changes when the metadata document does; see where it is
+                /// made. A stream started before a change ends at it.
+                metadata_changes: tokio::sync::watch::Receiver<u64>,
             }
 
             impl GraphQLAppState {
@@ -648,6 +668,7 @@ async fn assemble(
                     unauthorized_role: config.hasura_unauthorized_role.clone(),
                 },
                 config: Arc::new(state.config.clone()),
+                metadata_changes,
             };
 
             // Wrapper handler that creates context from request with proper auth
@@ -729,6 +750,13 @@ async fn assemble(
             /// What a client is told once its token has expired, worded as
             /// the refusal of a new connection is.
             const JWT_EXPIRED: &str = "JWT expired";
+
+            /// What a stream is told when the metadata changed under it.
+            /// Said whether or not the change touched this role: working that
+            /// out would mean comparing two schemas per stream, and
+            /// subscribing again costs a client one message.
+            const PERMISSIONS_CHANGED: &str =
+                "the permissions this operation started under have changed; subscribe again";
 
             /// An operation ready to run against the schema its role answers
             /// from, and the transaction its writes will share.
@@ -1265,6 +1293,11 @@ async fn assemble(
                         return stream::once(async move { hasura_response(refusal) }).boxed();
                     };
                     let expires_at = identity.expires_at;
+                    // Marked as seen before the schema is taken, so a change
+                    // landing between the two ends this stream rather than
+                    // slipping past it.
+                    let mut superseded = self.0.metadata_changes.clone();
+                    superseded.borrow_and_update();
                     match prepare_operation(&self.0, &identity, request) {
                         Err(refusal) => {
                             stream::once(async move { hasura_response(refusal) }).boxed()
@@ -1286,34 +1319,57 @@ async fn assemble(
                                     hasura_response(postrust_graphql::hasura::envelope(response))
                                 }
                             });
-                            let Some(exp) = expires_at else {
-                                return responses.boxed();
-                            };
                             // A subscription outlives the token it started
-                            // under. It stops when the token expires, with one
-                            // last message saying why, rather than pushing rows
-                            // to an identity that is no longer valid.
-                            let deadline =
-                                Box::pin(tokio::time::sleep(until_expired(exp, unix_now())));
+                            // under, and the permissions too. It stops when
+                            // the token expires or the metadata changes, with
+                            // one last message saying why, rather than pushing
+                            // rows to an identity that is no longer valid or
+                            // under a rule that no longer stands. A client
+                            // that subscribes again is answered from the
+                            // schema now in use.
+                            let deadline = expires_at.map(|exp| {
+                                Box::pin(tokio::time::sleep(until_expired(exp, unix_now())))
+                            });
                             stream::unfold(
-                                (responses.boxed(), deadline, false),
-                                |(mut responses, mut deadline, over)| async move {
+                                (responses.boxed(), deadline, superseded, false),
+                                |(mut responses, mut deadline, mut superseded, over)| async move {
                                     if over {
                                         return None;
                                     }
-                                    tokio::select! {
-                                        // The deadline first: when a row and the
-                                        // expiry are both ready, the row is not sent.
+                                    let expired = async {
+                                        match deadline.as_mut() {
+                                            Some(deadline) => deadline.await,
+                                            None => std::future::pending().await,
+                                        }
+                                    };
+                                    let changed = async {
+                                        // A sender that is gone will never
+                                        // announce a change.
+                                        if superseded.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    };
+                                    let last = tokio::select! {
+                                        // The endings first: when a row and an
+                                        // ending are both ready, the row is not sent.
                                         biased;
-                                        _ = &mut deadline => Some((
-                                            hasura_response(postrust_graphql::hasura::invalid_jwt(
-                                                JWT_EXPIRED,
-                                            )),
-                                            (responses, deadline, true),
+                                        _ = expired => Some(hasura_response(
+                                            postrust_graphql::hasura::invalid_jwt(JWT_EXPIRED),
                                         )),
-                                        next = responses.next() => next
-                                            .map(|response| (response, (responses, deadline, false))),
-                                    }
+                                        _ = changed => Some(hasura_response(
+                                            postrust_graphql::hasura::denied(PERMISSIONS_CHANGED),
+                                        )),
+                                        next = responses.next() => match next {
+                                            Some(response) => {
+                                                return Some((
+                                                    response,
+                                                    (responses, deadline, superseded, false),
+                                                ))
+                                            }
+                                            None => None,
+                                        },
+                                    };
+                                    last.map(|last| (last, (responses, deadline, superseded, true)))
                                 },
                             )
                             .boxed()
@@ -1862,10 +1918,17 @@ fn spawn_graphql_rebuilder(
     current: Arc<std::sync::RwLock<Option<Arc<postrust_graphql::handler::GraphQLState>>>>,
     mut config: postrust_graphql::schema::SchemaConfig,
     mut reloads: tokio::sync::watch::Receiver<u64>,
+    metadata_changed: tokio::sync::watch::Sender<u64>,
 ) {
     use postrust_graphql::handler::GraphQLState;
 
     tokio::spawn(async move {
+        // Whether a document read since the last schema that was built
+        // differs from the one that schema was built from. Kept across
+        // reloads: if the rebuild fails, the old schema and its permissions
+        // go on serving, and the streams started on it are told only once a
+        // schema with the new ones actually is.
+        let mut metadata_differs = false;
         while reloads.changed().await.is_ok() {
             let cache = Arc::new(state.schema_cache().await.clone());
             // The document is read again, so a permission changed in it takes
@@ -1876,6 +1939,7 @@ fn spawn_graphql_rebuilder(
                 Ok(names) => {
                     if names != config.names {
                         info!("GraphQL metadata changed and was read again");
+                        metadata_differs = true;
                     }
                     config.names = names;
                 }
@@ -1902,6 +1966,9 @@ fn spawn_graphql_rebuilder(
             }
             *current.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(next));
             info!("GraphQL schema rebuilt");
+            if std::mem::take(&mut metadata_differs) {
+                metadata_changed.send_modify(|n| *n += 1);
+            }
         }
     });
 }

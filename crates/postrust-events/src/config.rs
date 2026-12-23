@@ -152,12 +152,12 @@ impl Default for RetryPolicy {
 #[non_exhaustive]
 pub enum ConfigError {
     #[error(
-        "event trigger name {0:?} is not valid: it must start with a letter, hold only \
+        "trigger name {0:?} is not valid: it must start with a letter, hold only \
          letters, digits, '_' and '-', and be at most {MAX_NAME_LEN} characters"
     )]
     InvalidName(String),
 
-    #[error("two event triggers are named {0:?}")]
+    #[error("two triggers are named {0:?}")]
     DuplicateName(String),
 
     /// An empty identifier, or one with a NUL in it, which PostgreSQL has no
@@ -165,38 +165,59 @@ pub enum ConfigError {
     #[error("{what} {value:?} is not a valid identifier")]
     InvalidIdentifier { what: &'static str, value: String },
 
-    #[error("event trigger {0:?} has no operations, so it would never fire")]
+    #[error("trigger {0:?} has no operations, so it would never fire")]
     NoOperations(String),
 
-    #[error("event trigger {0:?} lists update columns but does not fire on update")]
+    #[error("trigger {0:?} lists update columns but does not fire on update")]
     UpdateColumnsWithoutUpdate(String),
 
-    #[error("event trigger {0:?} must have exactly one of webhook and webhook_from_env")]
+    #[error("trigger {0:?} must have exactly one of webhook and webhook_from_env")]
     WebhookSource(String),
 
-    #[error("the webhook of event trigger {trigger:?} is not usable: {reason}")]
+    #[error("the webhook of trigger {trigger:?} is not usable: {reason}")]
     InvalidWebhook { trigger: String, reason: String },
 
     #[error(
-        "header {header:?} of event trigger {trigger:?} must have exactly one of value and \
+        "header {header:?} of trigger {trigger:?} must have exactly one of value and \
          value_from_env"
     )]
     HeaderSource { trigger: String, header: String },
 
-    #[error("header {header:?} of event trigger {trigger:?} is not a valid HTTP header")]
+    #[error("header {header:?} of trigger {trigger:?} is not a valid HTTP header")]
     InvalidHeader { trigger: String, header: String },
 
-    #[error("retry_conf of event trigger {trigger:?}: {reason}")]
+    #[error("retry_conf of trigger {trigger:?}: {reason}")]
     InvalidRetry { trigger: String, reason: String },
 
     #[error(
-        "event trigger {trigger:?} needs the environment variable {variable}, which is not \
+        "trigger {trigger:?} needs the environment variable {variable}, which is not \
          set or is not valid Unicode"
     )]
     MissingVariable { trigger: String, variable: String },
 
+    /// A one-off event asking for a variable the operator did not offer. Whoever
+    /// creates one chooses where it goes, and would read the server's own
+    /// secrets this way.
+    #[error(
+        "{trigger:?} may not use the environment variable {variable}; allow it with \
+         EventTriggers::scheduled_event_variable"
+    )]
+    VariableNotAllowed { trigger: String, variable: String },
+
+    /// A cron expression that cannot be read, or that never comes due.
+    #[error("the schedule of cron trigger {trigger:?} is not usable: {reason}")]
+    InvalidSchedule { trigger: String, reason: String },
+
+    /// A payload or comment PostgreSQL cannot store, or a time it cannot.
+    #[error("{what} of {trigger:?} is not usable: {reason}")]
+    InvalidContent {
+        trigger: String,
+        what: &'static str,
+        reason: String,
+    },
+
     /// Hasura metadata asking for something this crate does not do.
-    #[error("event trigger {trigger:?}: {reason}")]
+    #[error("trigger {trigger:?}: {reason}")]
     Unsupported { trigger: String, reason: String },
 
     #[error("could not set up the HTTP client for webhooks: {0}")]
@@ -228,36 +249,17 @@ impl EventTrigger {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_capture()?;
 
-        match (&self.webhook, &self.webhook_from_env) {
-            (Some(url), None) => {
-                crate::outbound::parse_webhook(&self.name, url)?;
-            }
-            (None, Some(_)) => {}
-            _ => return Err(ConfigError::WebhookSource(self.name.clone())),
-        }
-        for header in &self.headers {
-            if header.value.is_some() == header.value_from_env.is_some() {
-                return Err(ConfigError::HeaderSource {
-                    trigger: self.name.clone(),
-                    header: header.name.clone(),
-                });
-            }
-        }
-
-        let retry = &self.retry_conf;
-        let refused = |reason: &str| {
-            Err(ConfigError::InvalidRetry {
-                trigger: self.name.clone(),
-                reason: reason.to_string(),
-            })
-        };
-        if retry.timeout_sec == 0 {
-            return refused("timeout_sec is 0, so every delivery would fail");
-        }
-        if retry.timeout_sec > MAX_SECONDS || retry.interval_sec > MAX_SECONDS {
-            return refused("timeout_sec and interval_sec must be at most a year");
-        }
-        Ok(())
+        check_endpoint(
+            &self.name,
+            &self.webhook,
+            &self.webhook_from_env,
+            &self.headers,
+        )?;
+        check_seconds(
+            &self.name,
+            ("timeout_sec", self.retry_conf.timeout_sec),
+            &[("interval_sec", self.retry_conf.interval_sec)],
+        )
     }
 
     /// The half of [`Self::validate`] the database side depends on. Generating
@@ -290,6 +292,56 @@ impl EventTrigger {
         check_identifier("schema", &self.schema)?;
         check_identifier("table", &self.table)
     }
+}
+
+/// Where deliveries of `trigger` go: one webhook, and headers with one value
+/// each. What a variable holds is not looked at.
+pub(crate) fn check_endpoint(
+    trigger: &str,
+    webhook: &Option<String>,
+    webhook_from_env: &Option<String>,
+    headers: &[Header],
+) -> Result<(), ConfigError> {
+    match (webhook, webhook_from_env) {
+        (Some(url), None) => {
+            crate::outbound::parse_webhook(trigger, url)?;
+        }
+        (None, Some(_)) => {}
+        _ => return Err(ConfigError::WebhookSource(trigger.to_string())),
+    }
+    for header in headers {
+        if header.value.is_some() == header.value_from_env.is_some() {
+            return Err(ConfigError::HeaderSource {
+                trigger: trigger.to_string(),
+                header: header.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The figures of a retry policy, each with the name it is configured by. A
+/// timeout of 0 fails every delivery; the others may be 0.
+pub(crate) fn check_seconds(
+    trigger: &str,
+    timeout: (&str, u64),
+    others: &[(&str, u64)],
+) -> Result<(), ConfigError> {
+    let refused = |reason: String| {
+        Err(ConfigError::InvalidRetry {
+            trigger: trigger.to_string(),
+            reason,
+        })
+    };
+    if timeout.1 == 0 {
+        return refused(format!("{} is 0, so every delivery would fail", timeout.0));
+    }
+    for (name, seconds) in std::iter::once(&timeout).chain(others) {
+        if *seconds > MAX_SECONDS {
+            return refused(format!("{name} must be at most a year"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_identifier(what: &'static str, value: &str) -> Result<(), ConfigError> {

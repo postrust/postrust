@@ -9,9 +9,14 @@
 //!
 //! Not implemented: nothing here stops a webhook that names, or resolves to,
 //! a loopback, private or link-local address (a cloud metadata service, say).
-//! Webhooks come from the operator's configuration and not from a request, and
-//! an internal one is a normal thing to configure, so a policy needs a setting
-//! before it can have a default. When one is added it takes both of these:
+//! A trigger's webhook comes from the operator's configuration, and an internal
+//! one is a normal thing to configure, so a policy needs a setting before it
+//! can have a default. A one-off scheduled event's webhook comes from a
+//! request, though only an administrator's, and only on a server that was told
+//! to take them: with
+//! [`EventTriggers::scheduled_events`](crate::EventTriggers::scheduled_events)
+//! an administrator can have this server post to any address it can reach, and
+//! read the start of the answer. When one is added it takes both of these:
 //!
 //! - [`client`], through `reqwest::ClientBuilder::dns_resolver`: a resolver
 //!   that drops the addresses not allowed. It has to be there and not a lookup

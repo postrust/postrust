@@ -376,3 +376,19 @@ fn a_command_that_is_not_applied_is_reported() {
     let at: Vec<_> = folded.warnings.iter().map(|w| w.at.as_str()).collect();
     assert_eq!(at, ["public.a untrack_table", "clear_metadata"]);
 }
+
+#[test]
+fn inherited_roles_are_added_replaced_and_dropped() {
+    let folded = commands(
+        "inherited",
+        "- {type: add_inherited_role, args: {role_name: a, role_set: [x]}}\n\
+         - {type: add_inherited_role, args: {role_name: b, role_set: [x]}}\n\
+         - {type: add_inherited_role, args: {role_name: a, role_set: [y]}}\n\
+         - {type: drop_inherited_role, args: {role_name: b}}\n",
+    );
+    assert_eq!(folded.warnings, []);
+    assert_eq!(
+        folded.metadata["inherited_roles"],
+        json!([{"role_name": "a", "role_set": ["y"]}])
+    );
+}

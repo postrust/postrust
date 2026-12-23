@@ -6,7 +6,9 @@
 //! crate loses a way of *writing* the document, not the layer that reads it.
 //!
 //! The reference for every rule here is `scripts/hasura-names.py`, which this
-//! crate replaces once it agrees with it on the same inputs.
+//! crate replaces once it agrees with it on the same inputs. Where the two
+//! differ on purpose is listed in [`source`]; the largest is inherited roles,
+//! which only this crate converts.
 //!
 //! Four places metadata comes from, one shape it is reduced to:
 //!
@@ -22,6 +24,7 @@
 
 pub mod convert;
 mod error;
+mod inherit;
 mod load;
 pub mod source;
 mod value;

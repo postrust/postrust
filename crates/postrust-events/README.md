@@ -1,6 +1,6 @@
 # postrust-events
 
-Event triggers for [Postrust](https://postrust.org/): a row is inserted, updated or deleted, and a webhook is told. The change is written to an outbox table in the same transaction as the row and delivered from there, so it survives a restart. The webhook receives Hasura's payload.
+Event triggers for [Postrust](https://postrust.org/): a row is inserted, updated or deleted, and a webhook is told. The change is written to an outbox table in the same transaction as the row and delivered from there, so it survives a restart. The webhook receives Hasura's payload. Webhooks can also be called on a schedule, or once at a given time: see [Cron triggers and scheduled events](#cron-triggers-and-scheduled-events).
 
 It is a plugin for [`postrust-server`](../postrust-server), added to a binary of your own. It is not published yet.
 
@@ -32,6 +32,8 @@ fn main() -> anyhow::Result<()> {
     println!("{}", sql::install_sql());
     // What the role in PGRST_DB_URI needs, unless it owns the outbox.
     println!("{}", sql::grant_sql("authenticator")?);
+    // Only for cron triggers and one-off scheduled events.
+    println!("{}", sql::grant_scheduled_sql("authenticator")?);
     // Only if old events are to be deleted. See "Retention".
     println!("{}", sql::grant_retention_sql("authenticator")?);
     // For each trigger.
@@ -72,9 +74,68 @@ async fn main() -> anyhow::Result<()> {
 
 The server does not start when the outbox is missing or its role may not use it, and the error names the SQL to apply. A capture trigger that is missing is a warning, so the migration may land after the binary. A host without background work (AWS Lambda) is refused.
 
+## Cron triggers and scheduled events
+
+```rust,no_run
+use postrust_events::{CronTrigger, EventTriggers};
+
+fn plugin() -> anyhow::Result<EventTriggers> {
+    // Weekdays at 22:00 UTC.
+    let mut report = CronTrigger::new("eod_reports", "0 22 * * 1-5", "https://example.com/eod");
+    report.payload = Some(serde_json::json!({"report": "sales"}));
+    report.retry_conf.num_retries = 3;
+
+    Ok(EventTriggers::new(vec![])?
+        .cron_triggers(vec![report])?
+        // One-off events, created at run time.
+        .scheduled_events())
+}
+```
+
+It is the same plugin, with or without event triggers. The server's role needs `sql::grant_scheduled_sql`, and an outbox from before this needs `sql::install_sql` applied again; the server says so and does not start otherwise. A server with neither cron triggers nor one-off events needs neither.
+
+**The schedule** is standard cron, `minute hour day-of-month month day-of-week`, in UTC: `*`, numbers, ranges, `/` steps, lists, `jan` to `dec`, `mon` to `sun`, and `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. With both day fields restricted, either one is a match. One that cannot be read, or never comes due, is refused when the plugin is made.
+
+**The webhook receives** what Hasura sends:
+
+```json
+{
+  "id": "...",
+  "name": "eod_reports",
+  "scheduled_time": "2026-01-02T22:00:00Z",
+  "payload": {"report": "sales"},
+  "comment": "only if there is one"
+}
+```
+
+A one-off event has no `name`, and has a `created_at`.
+
+**`retry_conf`** has Hasura's keys and defaults: `num_retries` (0), `retry_interval_seconds` (10), `timeout_seconds` (60) and `tolerance_seconds` (21600, 6 hours). A `Retry-After` header is not read, for event triggers neither; Hasura does.
+
+### One-off events
+
+From Rust, in a transaction of your own if you like, with `ScheduledEvent::new(at, webhook).create(&pool)` and `ScheduledEvent::cancel(id, &pool)`. Over HTTP, by an administrator, with the arguments of Hasura's `create_scheduled_event`:
+
+```console
+$ curl -H "x-hasura-admin-secret: $SECRET" -H 'content-type: application/json' \
+    -d '{"webhook": "https://example.com/remind", "schedule_at": "2026-06-18T18:45:00Z", "payload": {"order": 7}}' \
+    http://localhost:3000/_/events/scheduled
+{"event_id":"...","message":"success"}
+```
+
+They are off until `scheduled_events()` is called, because **they let an administrator have this server send a request to any address it can reach**, internal ones included, and read the start of the answer. The webhook and the headers are stored in `postrust.scheduled_event`, readable to whoever may read that table. An event may take them from the environment (`webhook_from_env`, `value_from_env`), but only from variables you name with `scheduled_event_variable("...")`.
+
+### What is promised
+
+- **Each slot of a cron trigger is delivered at least once, and is a delivery of its own.** Servers write the next 100 occurrences into `postrust.scheduled_event`, where a trigger has one row per time, so however many servers run a trigger, a slot fires once. Two slots are never merged into one. As for any event the webhook can see one twice, with the same `id`.
+- **One missed while every server was down is delivered late**, if it is no more than `tolerance_seconds` late. One later than that is dropped and marked `dead`, as is one whose retries go on past it. Only occurrences already written down can be made up for: the 100 next ones (within a year) when the last server stopped, which for `* * * * *` is an hour and forty minutes. Those beyond are skipped.
+- The time is the database's, so servers whose clocks differ agree. An occurrence is sent within about 5 seconds of its time, if its trigger has fewer than 10 deliveries in flight.
+- **A trigger taken out of the configuration does not fire.** A server delivers only for the triggers it has. The occurrences written down stay in the table until you apply `sql::drop_cron_trigger_sql("name")`. Do so before a trigger of the same name and schedule comes back, or those missed in between are delivered as if every server had been down. The server does not delete them itself, since it cannot tell a removed trigger from another server's.
+- **A schedule that was changed** drops the occurrences of the old one that were not attempted yet. While servers with the old and the new schedule run side by side, both schedules fire, a slot they share once.
+
 ## Triggers from Hasura metadata
 
-`EventTrigger::from_hasura_metadata` reads the event triggers out of an exported metadata document, versions 1 to 3, with or without the `{"metadata": ...}` around it:
+`EventTrigger::from_hasura_metadata` reads the event triggers and cron triggers out of an exported metadata document, versions 1 to 3, with or without the `{"metadata": ...}` around it:
 
 ```rust,no_run
 use postrust_events::{EventTrigger, EventTriggers};
@@ -88,7 +149,7 @@ fn main() -> anyhow::Result<()> {
     for ignored in &read.ignored {
         eprintln!("{ignored}");
     }
-    let _plugin = EventTriggers::new(read.triggers)?;
+    let _plugin = EventTriggers::new(read.triggers)?.cron_triggers(read.cron_triggers)?;
     Ok(())
 }
 ```
@@ -97,12 +158,12 @@ A trigger is loaded in full or not at all:
 
 | In the metadata | What happens |
 |---|---|
-| Not metadata, or two triggers of one name | The load fails |
-| `request_transform`, `response_transform`, a payload of selected columns, `trigger_on_replication: true`, a `{{...}}` template in the URL or a header, a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
+| Not metadata, or two event triggers or two cron triggers of one name | The load fails |
+| `request_transform`, `response_transform`, a payload of selected columns, `trigger_on_replication: true`, a `{{...}}` template in the URL or a header, a schedule that cannot be read, a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
 | A trigger on another source than the PostgreSQL one named `default` (or the only PostgreSQL one there is) | The same |
 | `cleanup_config` | The trigger is loaded, and the key is listed in `ignored`. Use retention instead |
 
-**Look at `skipped`**: nothing is delivered for a trigger in it. `read.complete()?` gives the triggers only if there are none. The capture triggers still have to be created, with `sql::create_trigger_sql` for each trigger loaded. Turn a trigger off in Hasura before it is created here, or both deliver.
+**Look at `skipped`**: nothing is delivered for a trigger in it. `read.complete_all()?` gives the triggers only if there are none. A webhook Hasura takes from the environment is exported as a template, so its trigger is skipped: write it with `webhook_from_env`. The capture triggers still have to be created, with `sql::create_trigger_sql` for each event trigger loaded. Turn a trigger off in Hasura before it is created here, or both deliver.
 
 ## Admin routes
 
@@ -111,6 +172,12 @@ A trigger is loaded in full or not at all:
 | `GET /_/events` | Events, newest first, without their rows |
 | `GET /_/events/{id}` | One event with its rows, session variables and latest 100 attempts |
 | `POST /_/events/{id}/redeliver` | Deliver it again. Answers 202 |
+| `GET /_/events/scheduled` | Occurrences of cron triggers and one-off events, latest scheduled first |
+| `GET /_/events/scheduled/{id}` | One of them with its payload and latest 100 attempts |
+| `POST /_/events/scheduled` | Create a one-off event. Answers 201 |
+| `POST /_/events/scheduled/{id}/cancel` | Have a one-off event not delivered. 409 if it is being delivered, or was settled before |
+
+Those under `scheduled` are there with cron triggers or one-off events, and the last two only with one-off events. Their list also takes `type` (`cron` or `one_off`) and the status `cancelled`. A scheduled delivery cannot be redelivered.
 
 The list takes `trigger`, `status`, `limit` (50 unless given, at most 200) and `before`, which is the `next` of the page before. The statuses are:
 
@@ -155,7 +222,7 @@ fn plugin(triggers: Vec<EventTrigger>) -> anyhow::Result<EventTriggers> {
 }
 ```
 
-The time counts from the delivery, or from the last attempt of a dead event, and the log of the attempts goes with the event. The plugin looks every ten minutes and deletes in batches of 1000, each its own transaction. The server's role needs `sql::grant_retention_sql`. Only events of configured triggers are deleted, since another server may share the outbox; those of a trigger you have taken out are yours to delete.
+The time counts from the delivery, or from the last attempt of a dead event, and the log of the attempts goes with the event. The plugin looks every ten minutes and deletes in batches of 1000, each its own transaction. The server's role needs `sql::grant_retention_sql`. Scheduled deliveries are deleted by the same limits, a cancelled one as a delivered one, and need no more than `sql::grant_scheduled_sql`. Only events of configured triggers are deleted, since another server may share the outbox; those of a trigger you have taken out are yours to delete.
 
 ## What is promised about delivery
 

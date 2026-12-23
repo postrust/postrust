@@ -306,7 +306,6 @@ fn what_the_document_has_no_place_for_is_reported() {
                 "remote_relationships": [{"name": "r"}]
             }]
         }],
-        "inherited_roles": [{"role_name": "manager", "role_set": ["user"]}],
         "actions": [{"name": "login"}],
         "remote_schemas": [],
     });
@@ -315,7 +314,6 @@ fn what_the_document_has_no_place_for_is_reported() {
     assert_eq!(
         at,
         [
-            "inherited_roles",
             "actions",
             "sources[main]",
             "public.a event_triggers",

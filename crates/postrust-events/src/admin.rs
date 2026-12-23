@@ -6,6 +6,9 @@
 //! | `GET /_/events/{id}` | one event with its rows and its attempts |
 //! | `POST /_/events/{id}/redeliver` | has it delivered again |
 //!
+//! Those for scheduled deliveries are under `/_/events/scheduled`, in
+//! [`scheduled`]: a plugin has one prefix.
+//!
 //! They show rows of every watched table and the claims of whoever wrote them,
 //! past every grant and policy those tables have. So each needs an
 //! administrator, [`Administrator`] is the first thing every handler asks for,
@@ -14,6 +17,8 @@
 //! No response holds a webhook's URL or a header's value. Neither is in the
 //! outbox to begin with, and a response that repeats one is masked before it
 //! is logged; see [`crate::worker`].
+
+mod scheduled;
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Extension, FromRequestParts, OptionalFromRequestParts, Path, Query, State};
@@ -27,6 +32,7 @@ use postrust_auth::hasura::{self, HasuraAuthConfig, SecretOutcome};
 use postrust_server::{AppState, User};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -48,13 +54,22 @@ pub(crate) struct Settings {
     pub(crate) admin_role: Option<String>,
     /// The triggers this server delivers for.
     pub(crate) triggers: Vec<String>,
+    /// Whether there are scheduled deliveries to show.
+    pub(crate) scheduled: bool,
+    /// The variables a one-off event may name, or `None` if none may be
+    /// created.
+    pub(crate) one_off: Option<BTreeSet<String>>,
 }
 
 pub(crate) fn router(settings: Settings) -> Router<Arc<AppState>> {
-    Router::new()
+    let mut router = Router::new()
         .route("/", get(list))
         .route("/{id}", get(show))
-        .route("/{id}/redeliver", post(redeliver))
+        .route("/{id}/redeliver", post(redeliver));
+    if settings.scheduled {
+        router = router.merge(scheduled::router(settings.one_off.is_some()));
+    }
+    router
         .layer(Extension(Arc::new(settings)))
         // Rows and claims, which no cache on the way should keep.
         .layer(axum::middleware::map_response(
@@ -238,19 +253,30 @@ enum Status {
     /// Attempted without success, and to be attempted again.
     Retrying,
     Delivered,
-    /// Out of retries.
+    /// Out of retries, or for a scheduled delivery too late.
     Dead,
+    /// Only a one-off scheduled event can be.
+    Cancelled,
 }
 
 impl Status {
+    /// Those a captured event can have.
+    const OF_EVENTS: &'static [Status] = &[
+        Status::Pending,
+        Status::Retrying,
+        Status::Delivered,
+        Status::Dead,
+    ];
+
     /// Each with what the routes call it and what the outbox does. The
     /// outbox's `error` does not say whether there will be another attempt,
     /// which is what somebody looking at it wants to know.
-    const ALL: [(Status, &'static str, &'static str); 4] = [
+    const ALL: [(Status, &'static str, &'static str); 5] = [
         (Status::Pending, "pending", "pending"),
         (Status::Retrying, "retrying", "error"),
         (Status::Delivered, "delivered", "delivered"),
         (Status::Dead, "dead", "dead"),
+        (Status::Cancelled, "cancelled", "cancelled"),
     ];
 
     fn from_name(name: &str) -> Option<Self> {
@@ -267,6 +293,7 @@ impl Status {
             Status::Retrying => "retrying",
             Status::Delivered => "delivered",
             Status::Dead => "dead",
+            Status::Cancelled => "cancelled",
         }
     }
 
@@ -278,7 +305,7 @@ impl Status {
     }
 
     fn settled(self) -> bool {
-        matches!(self, Status::Delivered | Status::Dead)
+        !matches!(self, Status::Pending | Status::Retrying)
     }
 }
 
@@ -302,10 +329,9 @@ struct Page {
     before: Option<Cursor>,
 }
 
-impl TryFrom<ListQuery> for Page {
-    type Error = String;
-
-    fn try_from(query: ListQuery) -> Result<Self, String> {
+impl Page {
+    /// `statuses` are those that can be asked for.
+    fn read(query: ListQuery, statuses: &[Status]) -> Result<Self, String> {
         // PostgreSQL has no text with a NUL in it.
         if query.trigger.as_ref().is_some_and(|t| t.contains('\0')) {
             return Err("trigger is not a trigger's name".to_string());
@@ -313,10 +339,12 @@ impl TryFrom<ListQuery> for Page {
         let status = query
             .status
             .map(|name| {
-                Status::from_name(&name).ok_or_else(|| {
-                    let names: Vec<&str> = Status::ALL.iter().map(|s| s.1).collect();
-                    format!("status must be one of {}", names.join(", "))
-                })
+                Status::from_name(&name)
+                    .filter(|status| statuses.contains(status))
+                    .ok_or_else(|| {
+                        let names: Vec<&str> = statuses.iter().map(|s| s.name()).collect();
+                        format!("status must be one of {}", names.join(", "))
+                    })
             })
             .transpose()?;
         let limit = match query.limit {
@@ -342,25 +370,37 @@ impl TryFrom<ListQuery> for Page {
     }
 }
 
+impl Page {
+    /// Cut `rows`, of which there is one more than asked for if there is another
+    /// page, to this one. Where the next starts, if it does.
+    fn next<T>(&self, rows: &mut Vec<T>, cursor: impl Fn(&T) -> Cursor) -> Option<String> {
+        let more = rows.len() > usize::from(self.limit);
+        rows.truncate(usize::from(self.limit));
+        rows.last().filter(|_| more).map(|last| cursor(last).text())
+    }
+}
+
 /// The last event of a page. The position itself and not only the event's id,
 /// so that it still works once cleanup has deleted the event. Unlike an
 /// offset, it neither repeats nor skips events when new ones arrive.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Cursor {
-    created_at: DateTime<Utc>,
+    /// What the list is in order of: when an event was captured, or when a
+    /// scheduled delivery is due.
+    at: DateTime<Utc>,
     id: Uuid,
 }
 
 impl Cursor {
     /// Microseconds are all the precision PostgreSQL has.
     fn text(&self) -> String {
-        format!("{}_{}", self.created_at.timestamp_micros(), self.id)
+        format!("{}_{}", self.at.timestamp_micros(), self.id)
     }
 
     fn parse(text: &str) -> Option<Self> {
         let (micros, id) = text.split_once('_')?;
         Some(Cursor {
-            created_at: DateTime::from_timestamp_micros(micros.parse().ok()?)?,
+            at: DateTime::from_timestamp_micros(micros.parse().ok()?)?,
             id: id.parse().ok()?,
         })
     }
@@ -437,7 +477,7 @@ async fn list(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Query(query) = query.map_err(|e| Refusal::invalid(e.body_text()))?;
-    let page = Page::try_from(query).map_err(Refusal::invalid)?;
+    let page = Page::read(query, Status::OF_EVENTS).map_err(Refusal::invalid)?;
 
     let mut events: Vec<Summary> = sqlx::query_as(
         "SELECT id, trigger_name, schema_name, table_name, op, status, tries, created_at,
@@ -451,21 +491,16 @@ async fn list(
     )
     .bind(&page.trigger)
     .bind(page.status.map(Status::column))
-    .bind(page.before.map(|cursor| cursor.created_at))
+    .bind(page.before.map(|cursor| cursor.at))
     .bind(page.before.map(|cursor| cursor.id))
     // One more than asked for, to know whether there is another page.
     .bind(i64::from(page.limit) + 1)
     .fetch_all(&state.pool)
     .await?;
 
-    let more = events.len() > usize::from(page.limit);
-    events.truncate(usize::from(page.limit));
-    let next = events.last().filter(|_| more).map(|last| {
-        Cursor {
-            created_at: last.created_at,
-            id: last.id,
-        }
-        .text()
+    let next = page.next(&mut events, |event| Cursor {
+        at: event.created_at,
+        id: event.id,
     });
     Ok(Json(json!({
         "events": events.iter().map(Summary::json).collect::<Vec<_>>(),
@@ -485,6 +520,25 @@ struct Contents {
 
 type Invocation = (i32, Option<i32>, Value, Option<String>, DateTime<Utc>);
 
+/// Add an event's latest attempts to what is shown of it. `rows` are latest
+/// first, one more than are shown if there is one.
+fn with_invocations(body: &mut Value, mut rows: Vec<Invocation>) {
+    body["invocations_truncated"] = json!(rows.len() > MAX_INVOCATIONS);
+    rows.truncate(MAX_INVOCATIONS);
+    body["invocations"] = rows
+        .into_iter()
+        .map(|(attempt, status_code, request, response, created_at)| {
+            json!({
+                "attempt": attempt,
+                "status_code": status_code,
+                "request": request,
+                "response": response,
+                "created_at": created_at,
+            })
+        })
+        .collect();
+}
+
 async fn show(
     _: Administrator,
     State(state): State<Arc<AppState>>,
@@ -503,7 +557,7 @@ async fn show(
     .await?
     .ok_or_else(Refusal::not_found)?;
 
-    let mut invocations: Vec<Invocation> = sqlx::query_as(
+    let invocations: Vec<Invocation> = sqlx::query_as(
         "SELECT attempt, status_code, request, response, created_at
          FROM postrust.event_invocation_log
          WHERE event_id = $1
@@ -514,25 +568,11 @@ async fn show(
     .bind(MAX_INVOCATIONS as i64 + 1)
     .fetch_all(&state.pool)
     .await?;
-    let truncated = invocations.len() > MAX_INVOCATIONS;
-    invocations.truncate(MAX_INVOCATIONS);
 
     let mut body = event.summary.json();
     body["data"] = json!({"old": event.old, "new": event.new});
     body["session_variables"] = json!(event.session_variables);
-    body["invocations"] = invocations
-        .into_iter()
-        .map(|(attempt, status_code, request, response, created_at)| {
-            json!({
-                "attempt": attempt,
-                "status_code": status_code,
-                "request": request,
-                "response": response,
-                "created_at": created_at,
-            })
-        })
-        .collect();
-    body["invocations_truncated"] = json!(truncated);
+    with_invocations(&mut body, invocations);
     Ok(Json(body))
 }
 
@@ -638,7 +678,7 @@ mod tests {
     }
 
     fn page(query: ListQuery) -> Result<Page, String> {
-        Page::try_from(query)
+        Page::read(query, Status::OF_EVENTS)
     }
 
     #[test]
@@ -684,7 +724,7 @@ mod tests {
     #[test]
     fn a_cursor_round_trips_and_nothing_else_is_one() {
         let cursor = Cursor {
-            created_at: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
+            at: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
             id: Uuid::from_u128(7),
         };
         assert_eq!(Cursor::parse(&cursor.text()), Some(cursor));

@@ -230,9 +230,69 @@ async fn reloaded(database_url: &str, pool: &sqlx::PgPool) {
     let first = as_user(&app).await;
     assert!(readable(&first), "{first}");
 
+    // A subscription opened while `user` may read.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, served).await });
+    let mut ws = WebSocket::open(address).await;
+    ws.send(
+        serde_json::json!({"type": "connection_init", "payload": {"headers": {
+        "x-hasura-admin-secret": SECRET, "x-hasura-role": "user"}}}),
+    )
+    .await;
+    let ack = ws.next_text().await.expect("an answer to connection_init");
+    assert_eq!(ack["type"], "connection_ack", "{ack}");
+    ws.send(
+        serde_json::json!({"id": "1", "type": "subscribe", "payload": {
+        "query": format!("subscription {{ {PROBE} {{ id }} }}")}}),
+    )
+    .await;
+    let rows = ws
+        .next_text()
+        .await
+        .expect("the subscription's first answer");
+    assert_eq!(
+        rows["payload"]["data"][PROBE],
+        serde_json::json!([{ "id": 1 }]),
+        "{rows}"
+    );
+
     // Taken away.
     std::fs::write(&file, metadata(false)).unwrap();
     until(&app, pool, refused).await;
+
+    // The open subscription is told, and is not answered again under the
+    // permission it started with: a row written now must not reach it.
+    let told = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next_text())
+        .await
+        .expect("the subscription was not ended when its permission was taken away")
+        .expect("a last message");
+    let said = told.to_string();
+    assert!(said.contains("permissions"), "{told}");
+    assert!(told["payload"]["data"].is_null(), "{told}");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO public.{PROBE} VALUES (2)"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut after = Vec::new();
+    while let Ok(Some(message)) =
+        tokio::time::timeout(std::time::Duration::from_millis(1500), ws.next_text()).await
+    {
+        after.push(message);
+    }
+    assert!(
+        after.iter().all(|message| message["type"] != "next"),
+        "rows were sent after the permission was taken away: {after:?}"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM public.{PROBE} WHERE id = 2"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
 
     // Unreadable: the last one read stays, so `user` is still refused. Given
     // back afterwards, which also shows the reloads in between were heard.
@@ -256,4 +316,64 @@ async fn reloaded(database_url: &str, pool: &sqlx::PgPool) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+/// Just enough of a WebSocket client, spoken by hand as `graphql_tokens.rs`
+/// and `security_assessment.rs` do.
+struct WebSocket(tokio::net::TcpStream);
+
+impl WebSocket {
+    async fn open(address: std::net::SocketAddr) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let handshake = format!(
+            "GET /v1/graphql/ws HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: graphql-transport-ws\r\n\r\n"
+        );
+        stream.write_all(handshake.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        Self(stream)
+    }
+
+    async fn send(&mut self, message: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let payload = message.to_string();
+        let mut frame = vec![0x81];
+        match payload.len() {
+            n if n < 126 => frame.push(0x80 | n as u8),
+            n => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(payload.as_bytes());
+        self.0.write_all(&frame).await.unwrap();
+    }
+
+    /// The next text frame, or `None` once the server closes.
+    async fn next_text(&mut self) -> Option<serde_json::Value> {
+        use tokio::io::AsyncReadExt;
+        loop {
+            let opcode = self.0.read_u8().await.ok()? & 0x0f;
+            let length = match self.0.read_u8().await.ok()? & 0x7f {
+                126 => u64::from(self.0.read_u16().await.ok()?),
+                127 => self.0.read_u64().await.ok()?,
+                n => u64::from(n),
+            };
+            let mut body = vec![0; length as usize];
+            self.0.read_exact(&mut body).await.ok()?;
+            match opcode {
+                0x1 => return Some(serde_json::from_slice(&body).unwrap()),
+                0x8 => return None,
+                _ => continue,
+            }
+        }
+    }
 }

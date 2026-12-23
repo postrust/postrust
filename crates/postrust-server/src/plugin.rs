@@ -197,6 +197,21 @@ pub trait Plugin: Send + Sync + 'static {
         None
     }
 
+    /// Root fields this plugin adds to the GraphQL schema: the hook a remote
+    /// schema or an action is built on.
+    ///
+    /// Asked once, after every plugin's [`init`](Plugin::init), so what the
+    /// extension needs can be read there. The extension itself is then called
+    /// for every schema built, at start-up and on each reload, once for the
+    /// unrestricted schema and once per role -- and which roles get a field is
+    /// for it to decide, since the permission document knows only tables.
+    /// [`postrust_graphql::extension`] says what it may not do. Ignored where
+    /// GraphQL is not served.
+    #[cfg(feature = "graphql")]
+    fn graphql(&self) -> Option<Arc<dyn postrust_graphql::SchemaExtension>> {
+        None
+    }
+
     /// Called after each successful reload of the schema cache.
     ///
     /// On the reloader's side of things, one plugin after another, so it

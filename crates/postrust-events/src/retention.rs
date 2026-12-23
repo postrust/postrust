@@ -9,6 +9,7 @@
 //! takes, and none waits for a row somebody else has: an event being
 //! redelivered at that moment is passed over.
 
+use crate::delivery::Statements;
 use sqlx::PgPool;
 use std::time::Duration;
 use tracing::{debug, error, info};
@@ -48,15 +49,24 @@ impl Retention {
 }
 
 /// Clean up now and then until the pool is closed or the future is dropped.
-pub(crate) async fn run(pool: PgPool, triggers: Vec<String>, retention: Retention) {
-    let limits = retention.limits();
-    if limits.is_empty() {
+///
+/// Each queue is a trigger and the table its rows are in. An event that was
+/// cancelled counts as one delivered: there is nothing left to do about it.
+pub(crate) async fn run(
+    pool: PgPool,
+    queues: Vec<(&'static Statements, String)>,
+    retention: Retention,
+) {
+    let mut limits = retention.limits();
+    if limits.is_empty() || queues.is_empty() {
         return;
     }
+    let delivered = limits.iter().find(|limit| limit.0 == "delivered").copied();
+    limits.extend(delivered.map(|(_, keep)| ("cancelled", keep)));
     loop {
-        for trigger in &triggers {
+        for (statements, trigger) in &queues {
             for &(status, keep) in &limits {
-                match pass(&pool, trigger, status, keep).await {
+                match pass(&pool, statements, trigger, status, keep).await {
                     Ok(0) => debug!(%trigger, status, deleted = 0, "No old events to delete"),
                     Ok(deleted) => info!(%trigger, status, deleted, "Deleted old events"),
                     Err(sqlx::Error::PoolClosed) => return,
@@ -69,31 +79,23 @@ pub(crate) async fn run(pool: PgPool, triggers: Vec<String>, retention: Retentio
 }
 
 /// Delete everything due of one trigger and status, a batch at a time.
-async fn pass(pool: &PgPool, trigger: &str, status: &str, keep: f64) -> Result<u64, sqlx::Error> {
+async fn pass(
+    pool: &PgPool,
+    statements: &Statements,
+    trigger: &str,
+    status: &str,
+    keep: f64,
+) -> Result<u64, sqlx::Error> {
     let mut total = 0;
     loop {
-        let deleted = sqlx::query(
-            "WITH old AS MATERIALIZED (
-                 SELECT id
-                 FROM postrust.event_log
-                 WHERE trigger_name = $1
-                   AND status = $2
-                   AND settled_at < now() - make_interval(secs => $3)
-                 ORDER BY settled_at
-                 LIMIT $4
-                 FOR UPDATE SKIP LOCKED
-             )
-             DELETE FROM postrust.event_log AS e
-             USING old
-             WHERE e.id = old.id",
-        )
-        .bind(trigger)
-        .bind(status)
-        .bind(keep)
-        .bind(BATCH)
-        .execute(pool)
-        .await?
-        .rows_affected();
+        let deleted = sqlx::query(statements.clean)
+            .bind(trigger)
+            .bind(status)
+            .bind(keep)
+            .bind(BATCH)
+            .execute(pool)
+            .await?
+            .rows_affected();
         total += deleted;
         if deleted < BATCH as u64 {
             return Ok(total);

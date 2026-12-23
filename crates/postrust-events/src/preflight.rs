@@ -33,11 +33,22 @@ use tracing::warn;
 /// With a limit in `retention`, not being allowed to delete is an error too:
 /// the log would grow for as long as nobody looked, on a server that was told
 /// to keep it short.
+///
+/// `scheduled` is whether there are cron triggers or one-off events. An outbox
+/// from before their tables is an error only then.
 pub(crate) async fn check(
     pool: &PgPool,
     triggers: &[EventTrigger],
     retention: &Retention,
+    scheduled: bool,
 ) -> anyhow::Result<()> {
+    // Its own question: a server with one kind of trigger needs nothing the
+    // other would.
+    if scheduled {
+        if let Some(problem) = scheduled_tables(pool).await?.problem() {
+            anyhow::bail!(problem);
+        }
+    }
     // As the worker, which has nothing to do then and reads no table.
     if triggers.is_empty() {
         return Ok(());
@@ -171,6 +182,64 @@ impl Outbox {
     }
 }
 
+/// The tables of scheduled deliveries as the server's role finds them.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+struct ScheduledTables {
+    role: String,
+    missing: Vec<String>,
+    lacking: Vec<String>,
+}
+
+async fn scheduled_tables(pool: &PgPool) -> Result<ScheduledTables, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT current_user::text AS role,
+                coalesce(array_agg(DISTINCT $1 || '.' || needed.name)
+                    FILTER (WHERE c.oid IS NULL), '{}') AS missing,
+                coalesce(array_agg(needed.privilege || ' on ' || $1 || '.' || needed.name
+                                   ORDER BY needed.name, needed.privilege)
+                    FILTER (WHERE has_table_privilege(c.oid, needed.privilege) IS NOT TRUE
+                               OR has_schema_privilege(n.oid, 'USAGE') IS NOT TRUE),
+                    '{}') AS lacking
+         FROM (VALUES
+                 ('scheduled_event', 'SELECT'),
+                 ('scheduled_event', 'INSERT'),
+                 ('scheduled_event', 'UPDATE'),
+                 ('scheduled_event', 'DELETE'),
+                 ('scheduled_event_invocation_log', 'SELECT'),
+                 ('scheduled_event_invocation_log', 'INSERT')
+              ) AS needed(name, privilege)
+         LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = $1
+         LEFT JOIN pg_catalog.pg_class c
+             ON c.relnamespace = n.oid AND c.relname = needed.name",
+    )
+    .bind(crate::SCHEMA)
+    .fetch_one(pool)
+    .await
+}
+
+impl ScheduledTables {
+    fn problem(&self) -> Option<String> {
+        let role = &self.role;
+        if !self.missing.is_empty() {
+            return Some(format!(
+                "the tables for scheduled deliveries are not in this database, or the event \
+                 outbox is from an earlier version of postrust-events (missing: {}). Apply the \
+                 SQL from postrust_events::sql::install_sql() (again), then \
+                 postrust_events::sql::grant_scheduled_sql({role:?}) unless that role owns them",
+                self.missing.join(", ")
+            ));
+        }
+        (!self.lacking.is_empty()).then(|| {
+            format!(
+                "role {role:?} may not run cron triggers and scheduled events (lacking: {}, or \
+                 USAGE on schema postrust). Apply the SQL from \
+                 postrust_events::sql::grant_scheduled_sql({role:?})",
+                self.lacking.join(", ")
+            )
+        })
+    }
+}
+
 /// The database triggers `trigger` should have and does not.
 ///
 /// One that is disabled counts as missing, since it captures as little.
@@ -290,6 +359,29 @@ mod tests {
             "{problem}"
         );
         assert!(problem.contains(r#"sql::grant_sql("server")"#), "{problem}");
+        assert!(!problem.contains("install_sql"), "{problem}");
+    }
+
+    #[test]
+    fn what_scheduled_deliveries_lack_points_at_its_sql() {
+        let tables = |missing: &[&str], lacking: &[&str]| ScheduledTables {
+            role: "server".into(),
+            missing: missing.iter().map(ToString::to_string).collect(),
+            lacking: lacking.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(tables(&[], &[]).problem(), None);
+        let problem = tables(&["postrust.scheduled_event"], &["SELECT on it"])
+            .problem()
+            .unwrap();
+        assert!(problem.contains("sql::install_sql()"), "{problem}");
+        assert!(problem.contains("postrust.scheduled_event"), "{problem}");
+        let problem = tables(&[], &["DELETE on postrust.scheduled_event"])
+            .problem()
+            .unwrap();
+        assert!(
+            problem.contains(r#"sql::grant_scheduled_sql("server")"#),
+            "{problem}"
+        );
         assert!(!problem.contains("install_sql"), "{problem}");
     }
 

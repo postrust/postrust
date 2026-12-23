@@ -21,6 +21,10 @@ pub enum Error {
     /// carrying on would produce a weaker permission than the one written.
     #[error("{0}")]
     Unsupported(String),
+    /// Inherited roles that inherit from each other, as `a -> b -> a`. Hasura
+    /// refuses these as well.
+    #[error("inherited roles form a cycle: {0}")]
+    InheritedRoleCycle(String),
     /// The database has no `hdb_catalog.hdb_metadata`.
     #[cfg(feature = "database")]
     #[error(

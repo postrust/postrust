@@ -1,4 +1,5 @@
-//! The body a webhook receives.
+//! The body a webhook receives: [`Event`] for a change to a row, and
+//! [`Occurrence`] for a scheduled delivery.
 //!
 //! Hasura's shape, so a handler written for Hasura needs no change:
 //!
@@ -58,6 +59,55 @@ impl Event {
     }
 }
 
+/// One delivery made because its time had come: an occurrence of a cron trigger,
+/// or a one-off event.
+///
+/// ```json
+/// {"id": "...", "name": "...", "scheduled_time": "2026-01-02T03:00:00Z",
+///  "payload": {}, "comment": "..."}
+/// ```
+///
+/// As Hasura sends it, which leaves out what there is not: `name` for a one-off
+/// event, `comment` where there is none, and `created_at` for a cron trigger.
+/// `payload` is always there, and null when none was given. There is no
+/// `delivery_info`.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Occurrence {
+    /// The same on every attempt at this delivery.
+    pub id: uuid::Uuid,
+    /// The cron trigger, or `None` for a one-off event.
+    pub name: Option<String>,
+    /// When it was due, which is not when it is sent.
+    pub scheduled_time: chrono::DateTime<chrono::Utc>,
+    pub payload: Option<Value>,
+    pub comment: Option<String>,
+    /// When a one-off event was created. Not known to a cron trigger's webhook:
+    /// its occurrences are written down in advance, when is nobody's business.
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Occurrence {
+    /// The JSON body.
+    pub fn body(&self) -> Value {
+        let mut body = json!({
+            "id": self.id,
+            "scheduled_time": self.scheduled_time,
+            "payload": self.payload,
+        });
+        if let Some(name) = &self.name {
+            body["name"] = json!(name);
+        }
+        if let Some(comment) = &self.comment {
+            body["comment"] = json!(comment);
+        }
+        if let Some(created_at) = &self.created_at {
+            body["created_at"] = json!(created_at);
+        }
+        body
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +140,45 @@ mod tests {
                     "session_variables": {"x-hasura-role": "user"}
                 },
                 "delivery_info": {"current_retry": 2, "max_retries": 5}
+            })
+        );
+    }
+
+    #[test]
+    fn the_scheduled_body_is_hasuras() {
+        let cron = Occurrence {
+            id: uuid::Uuid::nil(),
+            name: Some("eod_reports".into()),
+            scheduled_time: "2026-01-02T22:00:00Z".parse().unwrap(),
+            payload: Some(json!({"a": [1, null]})),
+            comment: Some("nightly".into()),
+            created_at: None,
+        };
+        assert_eq!(
+            cron.body(),
+            json!({
+                "id": "00000000-0000-0000-0000-000000000000",
+                "name": "eod_reports",
+                "scheduled_time": "2026-01-02T22:00:00Z",
+                "payload": {"a": [1, null]},
+                "comment": "nightly"
+            })
+        );
+
+        let once = Occurrence {
+            name: None,
+            payload: None,
+            comment: None,
+            created_at: Some("2026-01-01T00:00:00.5Z".parse().unwrap()),
+            ..cron
+        };
+        assert_eq!(
+            once.body(),
+            json!({
+                "id": "00000000-0000-0000-0000-000000000000",
+                "scheduled_time": "2026-01-02T22:00:00Z",
+                "payload": null,
+                "created_at": "2026-01-01T00:00:00.500Z"
             })
         );
     }

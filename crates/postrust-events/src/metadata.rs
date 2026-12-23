@@ -1,4 +1,4 @@
-//! Reading the event triggers out of exported Hasura metadata.
+//! Reading the event triggers and cron triggers out of exported Hasura metadata.
 //!
 //! [`EventTrigger::from_hasura_metadata`] walks the whole document. What it
 //! does with something it cannot honour follows one rule: nothing is made
@@ -7,7 +7,7 @@
 //! | what is found | what happens |
 //! |---|---|
 //! | a document that is not metadata, or whose lists are not lists | the load fails |
-//! | two triggers of one name | the load fails |
+//! | two event triggers, or two cron triggers, of one name | the load fails |
 //! | a setting that changes what is captured or what the webhook receives (`request_transform`, `response_transform`, a payload of selected columns, a `{{...}}` template) | that trigger is left out, and listed in [`HasuraTriggers::skipped`] |
 //! | a key that is not known | the same: what it would have changed is not known either |
 //! | a trigger on another source | the same |
@@ -18,11 +18,17 @@
 //! [`EventTriggers::keep_delivered_for`](crate::EventTriggers::keep_delivered_for)
 //! settles for all triggers at once.
 //!
+//! `cron_triggers` are read by the same rules, and a schedule that cannot be read
+//! is one more reason to leave a trigger out. Hasura exports a webhook taken from
+//! the environment as a template, `{{HOOK}}`, which is one too: write it as
+//! `webhook_from_env` instead. One-off scheduled events are not in metadata.
+//!
 //! One trigger that cannot be honoured does not stop the others from loading,
 //! since a document has many and they are independent. A caller that would
 //! rather have all or nothing asks for it with [`HasuraTriggers::complete`].
 
 use crate::config::{self, ConfigError, Definition, Document, EventTrigger, Table};
+use crate::schedule::{self, CronTrigger};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::fmt;
@@ -39,6 +45,19 @@ const KNOWN: [&str; 7] = [
     "trigger_on_replication",
 ];
 
+/// The same of an entry of `cron_triggers`.
+const KNOWN_CRON: [&str; 9] = [
+    "name",
+    "webhook",
+    "webhook_from_env",
+    "schedule",
+    "payload",
+    "headers",
+    "retry_conf",
+    "include_in_metadata",
+    "comment",
+];
+
 /// A key that says nothing about delivery, and so costs no trigger.
 const CLEANUP: &str = "cleanup_config";
 
@@ -50,7 +69,11 @@ pub struct HasuraTriggers {
     /// The triggers that can be honoured in full, in the document's order.
     /// Each has been validated, and no two share a name.
     pub triggers: Vec<EventTrigger>,
-    /// Those left out. Their events are neither captured nor delivered.
+    /// The same of the cron triggers, for
+    /// [`EventTriggers::cron_triggers`](crate::EventTriggers::cron_triggers).
+    pub cron_triggers: Vec<CronTrigger>,
+    /// Those left out, of both kinds. Their events are neither captured nor
+    /// delivered.
     pub skipped: Vec<SkippedTrigger>,
     /// Settings of loaded triggers that have no effect here and change nothing
     /// about delivery.
@@ -60,23 +83,51 @@ pub struct HasuraTriggers {
 impl HasuraTriggers {
     /// The triggers, or an error if any was left out. For a caller that would
     /// rather not start than start with some of them.
+    ///
+    /// Only the event triggers, so cron triggers in the document are an error
+    /// too rather than lost here: use [`Self::complete_all`] where there may be
+    /// some.
     pub fn complete(self) -> Result<Vec<EventTrigger>, MetadataError> {
+        let (triggers, cron) = self.complete_all()?;
+        if cron.is_empty() {
+            Ok(triggers)
+        } else {
+            Err(MetadataError::CronTriggers(
+                cron.into_iter().map(|trigger| trigger.name).collect(),
+            ))
+        }
+    }
+
+    /// The event triggers and the cron triggers, or an error if any was left
+    /// out.
+    pub fn complete_all(self) -> Result<(Vec<EventTrigger>, Vec<CronTrigger>), MetadataError> {
         if self.skipped.is_empty() {
-            Ok(self.triggers)
+            Ok((self.triggers, self.cron_triggers))
         } else {
             Err(MetadataError::Incomplete(self.skipped))
         }
     }
 }
 
+/// What kind of trigger something is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TriggerKind {
+    /// Fires on a change to a table.
+    Event,
+    /// Fires on a schedule.
+    Cron,
+}
+
 /// A trigger in the metadata that was not loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SkippedTrigger {
+    pub kind: TriggerKind,
     /// The source it is under, or `None` in version 2 metadata, which has one
-    /// database and does not name it.
+    /// database and does not name it, and for a cron trigger, which has none.
     pub source: Option<String>,
-    /// The table it is under, as `schema.table`.
+    /// The table it is under, as `schema.table`. Empty for a cron trigger.
     pub table: String,
     /// Its name, or `None` if the entry has none.
     pub name: Option<String>,
@@ -87,7 +138,10 @@ pub struct SkippedTrigger {
 impl fmt::Display for SkippedTrigger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = self.name.as_deref().unwrap_or("(unnamed)");
-        write!(f, "{name} on {}: {}", self.table, self.reason)
+        match self.kind {
+            TriggerKind::Event => write!(f, "{name} on {}: {}", self.table, self.reason),
+            TriggerKind::Cron => write!(f, "cron trigger {name}: {}", self.reason),
+        }
     }
 }
 
@@ -141,8 +195,11 @@ pub enum MetadataError {
     #[error(transparent)]
     Invalid(#[from] ConfigError),
     /// From [`HasuraTriggers::complete`].
-    #[error("event triggers that cannot be loaded: {}", list_of(.0))]
+    #[error("triggers that cannot be loaded: {}", list_of(.0))]
     Incomplete(Vec<SkippedTrigger>),
+    /// From [`HasuraTriggers::complete`], with their names.
+    #[error("the metadata has cron triggers, which only `complete_all` returns: {}", .0.join(", "))]
+    CronTriggers(Vec<String>),
 }
 
 fn list_of(skipped: &[SkippedTrigger]) -> String {
@@ -152,7 +209,7 @@ fn list_of(skipped: &[SkippedTrigger]) -> String {
 
 impl EventTrigger {
     /// The event triggers in exported Hasura metadata, each with the schema
-    /// and table of the entry it sits under.
+    /// and table of the entry it sits under, and the cron triggers.
     ///
     /// Reads version 3 (`sources[].tables[].event_triggers[]`), versions 1 and
     /// 2 (`tables[]` at the top level), and either inside the
@@ -214,6 +271,7 @@ impl EventTrigger {
 
         let mut read = HasuraTriggers {
             triggers: Vec::new(),
+            cron_triggers: Vec::new(),
             skipped: Vec::new(),
             ignored: Vec::new(),
         };
@@ -224,7 +282,21 @@ impl EventTrigger {
             read.tables(Some(name), served == Some(at), &objects(source, "tables")?)?;
         }
 
+        for entry in objects(map, "cron_triggers")? {
+            match read_cron(entry) {
+                Ok(trigger) => read.cron_triggers.push(trigger),
+                Err(reason) => read.skipped.push(SkippedTrigger {
+                    kind: TriggerKind::Cron,
+                    source: None,
+                    table: String::new(),
+                    name: name_of(entry),
+                    reason,
+                }),
+            }
+        }
+
         config::validate(&read.triggers)?;
+        schedule::validate(&read.cron_triggers)?;
         Ok(read)
     }
 }
@@ -272,6 +344,7 @@ impl HasuraTriggers {
                 });
                 self.skipped
                     .extend(triggers.iter().map(|entry| SkippedTrigger {
+                        kind: TriggerKind::Event,
                         source: source.map(str::to_string),
                         table: table.clone(),
                         name: name_of(entry),
@@ -297,6 +370,7 @@ impl HasuraTriggers {
                         self.triggers.push(trigger);
                     }
                     Err(reason) => self.skipped.push(SkippedTrigger {
+                        kind: TriggerKind::Event,
                         source: source.map(str::to_string),
                         table: format!("{schema}.{table}"),
                         name: name_of(entry),
@@ -311,12 +385,7 @@ impl HasuraTriggers {
 
 /// One entry of `event_triggers`, in full or not at all.
 fn read(entry: &Map<String, Value>, schema: &str, table: &str) -> Result<EventTrigger, SkipReason> {
-    // A null is how an export may write a setting that was never given.
-    for (key, _) in entry.iter().filter(|(_, value)| !value.is_null()) {
-        if !KNOWN.contains(&key.as_str()) && key != CLEANUP {
-            return Err(SkipReason::Unsupported(key.clone()));
-        }
-    }
+    known(entry, |key| KNOWN.contains(&key) || key == CLEANUP)?;
     match entry.get("trigger_on_replication") {
         None | Some(Value::Null | Value::Bool(false)) => {}
         // A capture trigger does not fire for a row that replication wrote.
@@ -329,28 +398,7 @@ fn read(entry: &Map<String, Value>, schema: &str, table: &str) -> Result<EventTr
         "retry_conf",
         &["num_retries", "interval_sec", "timeout_sec"],
     )?;
-    for header in entry
-        .get("headers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        only(
-            Some(header),
-            "headers",
-            &["name", "value", "value_from_env"],
-        )?;
-        // Hasura fills it in; sent as it is, it would be a wrong credential.
-        if header
-            .get("value")
-            .and_then(Value::as_str)
-            .is_some_and(|value| value.contains("{{"))
-        {
-            return Err(SkipReason::Unsupported(
-                "a {{...}} template in a header".into(),
-            ));
-        }
-    }
+    check_headers(entry)?;
 
     let trigger = EventTrigger::try_from(Document {
         name: field(entry, "name")?.ok_or_else(|| SkipReason::Malformed("name".into()))?,
@@ -373,6 +421,79 @@ fn read(entry: &Map<String, Value>, schema: &str, table: &str) -> Result<EventTr
     })?;
     trigger.validate()?;
     Ok(trigger)
+}
+
+/// One entry of `cron_triggers`, in full or not at all.
+fn read_cron(entry: &Map<String, Value>) -> Result<CronTrigger, SkipReason> {
+    known(entry, |key| KNOWN_CRON.contains(&key))?;
+    only(
+        entry.get("retry_conf"),
+        "retry_conf",
+        &[
+            "num_retries",
+            "retry_interval_seconds",
+            "timeout_seconds",
+            "tolerance_seconds",
+        ],
+    )?;
+    check_headers(entry)?;
+
+    let required = |key: &str| {
+        field::<String>(entry, key)?.ok_or_else(|| SkipReason::Malformed(key.to_string()))
+    };
+    let mut trigger = CronTrigger::new(required("name")?, required("schedule")?, "");
+    trigger.webhook = field(entry, "webhook")?;
+    trigger.webhook_from_env = field(entry, "webhook_from_env")?;
+    // As it is, nulls in it included: it is the webhook's and not ours.
+    trigger.payload = entry
+        .get("payload")
+        .filter(|payload| !payload.is_null())
+        .cloned();
+    trigger.headers = field(entry, "headers")?.unwrap_or_default();
+    trigger.retry_conf = field(entry, "retry_conf")?.unwrap_or_default();
+    trigger.include_in_metadata = field(entry, "include_in_metadata")?.unwrap_or(true);
+    trigger.comment = field(entry, "comment")?;
+    trigger.validate()?;
+    Ok(trigger)
+}
+
+/// Refuse a key of `entry` that is not `known`. A null is how an export may
+/// write a setting that was never given.
+fn known(entry: &Map<String, Value>, known: impl Fn(&str) -> bool) -> Result<(), SkipReason> {
+    match entry
+        .iter()
+        .find(|(key, value)| !value.is_null() && !known(key))
+    {
+        Some((key, _)) => Err(SkipReason::Unsupported(key.clone())),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a header with a key or a value this crate would misread.
+fn check_headers(entry: &Map<String, Value>) -> Result<(), SkipReason> {
+    for header in entry
+        .get("headers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        only(
+            Some(header),
+            "headers",
+            &["name", "value", "value_from_env"],
+        )?;
+        // Hasura fills it in; sent as it is, it would be a wrong credential.
+        if header
+            .get("value")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.contains("{{"))
+        {
+            return Err(SkipReason::Unsupported(
+                "a {{...}} template in a header".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a key of `value` that is not in `known`.
@@ -719,5 +840,129 @@ mod tests {
                 "a".into()
             )))
         );
+    }
+
+    fn cron(extra: Value) -> Value {
+        let mut entry = json!({
+            "name": "eod reports",
+            "webhook": "https://example.com/eod",
+            "schedule": "0 22 * * 1-5",
+            "include_in_metadata": true
+        });
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        entry
+    }
+
+    #[test]
+    fn cron_triggers_are_read() {
+        let read = load(json!({"version": 3, "sources": [], "cron_triggers": [
+            cron(json!({})),
+            cron(json!({
+                "name": "b",
+                "payload": {"a": null},
+                "headers": [{"name": "x", "value_from_env": "TOKEN"}],
+                "retry_conf": {
+                    "num_retries": 3, "timeout_seconds": 120,
+                    "tolerance_seconds": 21675, "retry_interval_seconds": 12
+                },
+                "comment": "This is a comment",
+                "request_transform": null
+            })),
+        ]}));
+        assert_eq!(read.skipped, []);
+        let mut full = CronTrigger::new("b", "0 22 * * 1-5", "https://example.com/eod");
+        full.payload = Some(json!({"a": null}));
+        full.headers = vec![config::Header::from_env("x", "TOKEN")];
+        full.retry_conf.num_retries = 3;
+        full.retry_conf.timeout_seconds = 120;
+        full.retry_conf.tolerance_seconds = 21675;
+        full.retry_conf.retry_interval_seconds = 12;
+        full.comment = Some("This is a comment".into());
+        let expected = [
+            CronTrigger::new("eod reports", "0 22 * * 1-5", "https://example.com/eod"),
+            full,
+        ];
+        assert_eq!(read.cron_triggers, expected);
+
+        // Neither way of asking for everything loses them quietly.
+        assert_eq!(
+            read.clone().complete(),
+            Err(MetadataError::CronTriggers(vec![
+                "eod reports".into(),
+                "b".into()
+            ]))
+        );
+        assert_eq!(read.complete_all().unwrap().1, expected);
+    }
+
+    #[test]
+    fn a_cron_trigger_that_cannot_be_honoured_is_skipped_with_the_reason() {
+        for (extra, says) in [
+            (json!({"request_transform": {"a": 1}}), "request_transform"),
+            (json!({"response_transform": {}}), "response_transform"),
+            (json!({"new_in_v9": 1}), "new_in_v9"),
+            (json!({"webhook": "{{SECRET}}/eod"}), "templates"),
+            (json!({"webhook": {"from_env": "SECRET"}}), "webhook"),
+            (json!({"webhook": null}), "exactly one of webhook"),
+            (json!({"schedule": "0 0 30 2 *"}), "never comes due"),
+            (json!({"schedule": "0 * * * * *"}), "6 fields"),
+            (json!({"schedule": null}), "schedule"),
+            (json!({"name": null}), "name"),
+            (
+                json!({"retry_conf": {"interval_sec": 1}}),
+                "retry_conf.interval_sec",
+            ),
+            (json!({"retry_conf": {"num_retries": -1}}), "retry_conf"),
+            (
+                json!({"retry_conf": {"timeout_seconds": 0}}),
+                "timeout_seconds is 0",
+            ),
+            (
+                json!({"headers": [{"name": "a", "value": "{{SECRET}}"}]}),
+                "template in a header",
+            ),
+            (
+                json!({"headers": [{"name": "a", "value": "SECRET", "z": 1}]}),
+                "headers.z",
+            ),
+        ] {
+            let read = load(json!({"version": 3, "sources": [], "cron_triggers": [
+                cron(extra.clone()), cron(json!({"name": "good"}))
+            ]}));
+            assert_eq!(read.cron_triggers.len(), 1, "{extra}");
+            assert_eq!(read.skipped.len(), 1, "{extra}");
+            assert_eq!(read.skipped[0].kind, TriggerKind::Cron);
+            let reason = read.skipped[0].to_string();
+            assert!(reason.contains(says), "{extra}: {reason}");
+            assert!(!reason.contains("SECRET"), "{reason}");
+            assert!(read.complete_all().is_err());
+        }
+    }
+
+    #[test]
+    fn cron_triggers_that_cannot_be_walked_or_told_apart_fail() {
+        for bad in [json!({}), json!(["a"])] {
+            let metadata = json!({"version": 3, "sources": [], "cron_triggers": bad});
+            assert!(matches!(
+                EventTrigger::from_hasura_metadata(&metadata),
+                Err(MetadataError::Shape(_))
+            ));
+        }
+        let twice = json!({"version": 3, "sources": [],
+                           "cron_triggers": [cron(json!({})), cron(json!({}))]});
+        assert_eq!(
+            EventTrigger::from_hasura_metadata(&twice),
+            Err(MetadataError::Invalid(ConfigError::DuplicateName(
+                "eod reports".into()
+            )))
+        );
+        // One of each kind may share a name, as in Hasura.
+        let mut both = v3(vec![source("default", "postgres", vec![entry("a")])]);
+        both["cron_triggers"] = json!([cron(json!({"name": "a"}))]);
+        let read = load(both);
+        assert_eq!((read.triggers.len(), read.cron_triggers.len()), (1, 1));
     }
 }

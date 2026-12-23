@@ -15,6 +15,10 @@
 //!     $F/commands/2_changes.yaml > $F/expected/commands.json
 //! ```
 //!
+//! None of these inputs has an inherited role: the script does not convert them
+//! and this crate does, so the two are not meant to agree. Those are in
+//! `inherited_roles.rs`.
+//!
 //! `the_expected_files_are_what_the_script_prints` runs those and compares. It
 //! is ignored by default because a Rust build need not have Python:
 //! `cargo test -p postrust-hasura-metadata -- --ignored`.
@@ -125,7 +129,7 @@ fn a_metadata_directory() {
     // Nothing in it is stale, which is when the two are to agree.
     assert_eq!(reading.warnings, []);
     let converted = agrees(&reading.metadata, "directory");
-    assert_eq!(places(&converted), ["inherited_roles"]);
+    assert_eq!(converted.warnings, []);
 }
 
 #[test]

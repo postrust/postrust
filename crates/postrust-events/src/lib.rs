@@ -13,9 +13,19 @@
 //!                                          └── postrust.event_invocation_log
 //! ```
 //!
+//! Webhooks are also called on a schedule ([`CronTrigger`]) or once at a given
+//! time ([`ScheduledEvent`]), from a table of their own and by the same
+//! machinery:
+//!
+//! ```text
+//! cron trigger ──next 100 slots──▶ postrust.scheduled_event ──worker──▶ webhook
+//! one-off event ─────────────────────────▲
+//! ```
+//!
 //! | module | what it holds |
 //! |---|---|
 //! | [`config`] | what a trigger is: table, operations, webhook, retries |
+//! | [`schedule`] | what a cron trigger and a one-off event are, and what a schedule may be |
 //! | [`sql`] | the DDL an operator applies: the outbox tables and the triggers |
 //! | [`payload`] | the body a webhook receives, in Hasura's shape |
 //! | [`worker`] | claiming, delivering, retrying |
@@ -40,6 +50,20 @@
 //! stops between the answer and the record of it, say. The `id` in the body is
 //! the same on every delivery of one event, and is what to deduplicate on.
 //! Events are not delivered in order.
+//!
+//! # Scheduled deliveries
+//!
+//! At least once per slot of a cron trigger, and never two slots as one. Every
+//! server writes the coming slots down, in a table where a trigger has one row
+//! per time, so however many servers there are a slot is delivered by one of
+//! them; the row's `id` is what to deduplicate on, as above.
+//!
+//! A slot that passed while every server was down is delivered late if it is
+//! within the trigger's `tolerance_seconds`, and dropped as `dead` if not. That
+//! goes for those already written down, the 100 next ones; later ones are
+//! skipped. A trigger that is no longer configured does not fire, and one whose
+//! schedule changed drops what it had not attempted yet. [`EventTriggers`] and
+//! [`sql::drop_cron_trigger_sql`] have the rest.
 //!
 //! # What is kept
 //!
@@ -82,18 +106,25 @@
 
 mod admin;
 pub mod config;
+mod delivery;
 pub mod metadata;
 mod outbound;
 pub mod payload;
 mod plugin;
 mod preflight;
 mod retention;
+pub mod schedule;
+mod scheduler;
 pub mod sql;
 pub mod worker;
 
 pub use config::{ConfigError, EventTrigger, Header, Operation, RetryPolicy};
-pub use metadata::{HasuraTriggers, IgnoredSetting, MetadataError, SkipReason, SkippedTrigger};
+pub use metadata::{
+    HasuraTriggers, IgnoredSetting, MetadataError, SkipReason, SkippedTrigger, TriggerKind,
+};
 pub use plugin::EventTriggers;
+pub use schedule::{CronTrigger, ScheduleRetryPolicy, ScheduledEvent};
+pub use scheduler::{Cancellation, ScheduleError};
 pub use worker::Worker;
 
 /// The schema the outbox tables live in.

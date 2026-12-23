@@ -182,6 +182,7 @@ fn build_role_schemas(
                 Arc::new(role_config.names.clone()),
                 role_config.subscription_refresh(),
                 Some(role),
+                &role_config.extensions.0,
             );
 
             match built {
@@ -241,6 +242,8 @@ fn build_ungranted_schema(
         Arc::new(role_config.names.clone()),
         role_config.subscription_refresh(),
         Some(NOBODY),
+        // Nothing: a role nobody named was granted nothing, by anyone.
+        &[],
     )
     .map_err(|e| {
         tracing::error!(
@@ -276,6 +279,7 @@ impl GraphQLState {
             Arc::new(config.names.clone()),
             config.subscription_refresh(),
             None,
+            &config.extensions.0,
         )?;
 
         let role_schemas = build_role_schemas(&schema_cache, &config)?;
@@ -352,6 +356,7 @@ impl GraphQLState {
             Arc::new(self.config.names.clone()),
             self.config.subscription_refresh(),
             None,
+            &self.config.extensions.0,
         )?;
         Ok(())
     }
@@ -586,7 +591,48 @@ fn leaf_scalar_name(graphql_type: &crate::types::GraphQLType) -> String {
     }
 }
 
+/// The root fields and the type names a built schema has, read from its SDL.
+fn taken_names(schema: &Schema, federation: bool) -> Result<crate::extension::Taken, GraphQLError> {
+    use async_graphql::parser::types::{TypeKind, TypeSystemDefinition};
+
+    let (query_root, mutation_root) = match federation {
+        true => ("Query", "Mutation"),
+        false => ("query_root", "mutation_root"),
+    };
+    let document = async_graphql::parser::parse_schema(schema.sdl())
+        .map_err(|e| GraphQLError::SchemaError(format!("the schema's own SDL: {e}")))?;
+    let mut taken = crate::extension::Taken {
+        query: HashSet::new(),
+        mutation: HashSet::new(),
+        types: HashSet::new(),
+    };
+    for definition in document.definitions {
+        let TypeSystemDefinition::Type(definition) = definition else {
+            continue;
+        };
+        let definition = definition.node;
+        let name = definition.name.node.to_string();
+        if let TypeKind::Object(object) = &definition.kind {
+            let fields = object.fields.iter().map(|f| f.node.name.node.to_string());
+            if name == query_root {
+                taken.query.extend(fields);
+            } else if name == mutation_root {
+                taken.mutation.extend(fields);
+            }
+        }
+        taken.types.insert(name);
+    }
+    // Built in, so not in the SDL, and not anybody's to register again.
+    for scalar in ["Int", "Float", "String", "Boolean", "ID"] {
+        taken.types.insert(scalar.to_string());
+    }
+    Ok(taken)
+}
+
 /// Build the dynamic async-graphql schema from our generated schema.
+// One more argument than clippy likes: each is a different thing the schema is
+// made from, and a struct for one call shape would only move the list.
+#[allow(clippy::too_many_arguments)]
 fn build_dynamic_schema(
     generated: &GeneratedSchema,
     _schema_cache: &SchemaCache,
@@ -599,7 +645,35 @@ fn build_dynamic_schema(
     // columns may be read -- Hasura grants the two separately, and a role that
     // may set a column it cannot read is ordinary rather than exotic.
     role: Option<&str>,
+    // Root fields from outside the database, for this role. Empty for the
+    // schema of a role nobody named: see `crate::extension`.
+    extensions: &[Arc<dyn crate::extension::SchemaExtension>],
 ) -> Result<Schema, GraphQLError> {
+    // What the schema has before anything is added to it, so that nothing
+    // added can take the name of something there. Read from the schema as it
+    // is built without extensions rather than worked out beside it: the names
+    // of the roots come from a dozen places, and a second list of them would
+    // be wrong the day one is added. It costs building the schema twice, at
+    // start-up and on a reload, and only where there are extensions.
+    let extra = if extensions.is_empty() {
+        crate::extension::SchemaExtender::default()
+    } else {
+        let plain = build_dynamic_schema(
+            generated,
+            _schema_cache,
+            subscription_fields,
+            max_rows,
+            Arc::clone(&names),
+            subscription_refresh,
+            role,
+            &[],
+        )?;
+        let taken = taken_names(&plain, generated.enable_federation)?;
+        crate::extension::gather(extensions, crate::extension::Scope { role }, taken)
+            .map_err(GraphQLError::SchemaGeneration)?
+    };
+    let (extra_query, extra_mutation, extra_types) = extra.into_parts();
+
     // Create object types for each table
     let mut object_types: HashMap<String, Object> = HashMap::new();
 
@@ -765,6 +839,18 @@ fn build_dynamic_schema(
         None
     };
 
+    // What the extensions add, already checked against what is there.
+    let query = extra_query
+        .into_iter()
+        .fold(query, |query, field| query.field(field));
+    let mutation = match (mutation, extra_mutation.is_empty()) {
+        (mutation, true) => mutation,
+        (mutation, false) => Some(extra_mutation.into_iter().fold(
+            mutation.unwrap_or_else(|| Object::new(mutation_root)),
+            |mutation, field| mutation.field(field),
+        )),
+    };
+
     // Create subscription type if enabled
     let subscription = subscription_fields.map(|_| {
         create_subscription_type(
@@ -806,6 +892,9 @@ fn build_dynamic_schema(
 
     // Register query type
     builder = builder.register(query);
+    for ty in extra_types {
+        builder = builder.register(ty);
+    }
 
     // Register mutation type if present
     if let Some(mutation) = mutation {
@@ -7224,8 +7313,16 @@ fn build_condition(
                 conditions.push(format!("({})", parts.join(joiner)));
             }
             "_not" => {
-                if let Some(sql) = build_condition(val, scope, param_idx, values, alias_counter)? {
-                    conditions.push(format!("NOT ({})", sql));
+                match build_condition(val, scope, param_idx, values, alias_counter)? {
+                    Some(sql) => conditions.push(format!("NOT ({})", sql)),
+                    // An expression that constrains nothing is true of every
+                    // row, and its negation is true of none. Leaving it out,
+                    // as for the others, would read `{"_not": {}}` as every
+                    // row where Hasura reads it as no row -- and in a
+                    // permission's filter that is the whole table. A null is
+                    // not an expression and is still left out.
+                    None if val.is_object() => conditions.push("false".to_string()),
+                    None => {}
                 }
             }
             // A permission's own predicate, which is the server's rather
@@ -10489,6 +10586,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         );
         if let Err(ref e) = result {
             eprintln!("Schema build error: {:?}", e);
@@ -10516,6 +10614,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("schema with an ID override should build");
         let sdl = schema.sdl();
@@ -10566,6 +10665,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("a prefixed schema should build");
         let sdl = schema.sdl();
@@ -10593,6 +10693,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("a non-federated schema should build");
         let sdl = schema.sdl();
@@ -10694,6 +10795,7 @@ mod tests {
                 Arc::new(config.names.clone()),
                 std::time::Duration::from_secs(30),
                 None,
+                &[],
             )
             .expect("schema should build")
             .sdl()
@@ -10756,6 +10858,7 @@ mod tests {
                 Arc::new(names),
                 std::time::Duration::from_secs(30),
                 None,
+                &[],
             )
             .expect("federated schema should build")
             .sdl_with_options(async_graphql::SDLExportOptions::new().federation())
@@ -10811,6 +10914,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("a federated schema should build");
         let sdl = schema.sdl();
@@ -10940,6 +11044,40 @@ mod tests {
         assert_eq!(values, vec![serde_json::json!("Ann")]);
     }
 
+    /// The identities a permission's filter may lean on: nothing to OR is no
+    /// row, and the negation of what constrains nothing is no row either --
+    /// while the negation of no row is every row, which is how a role
+    /// inheriting "every row" from one parent is written down.
+    #[test]
+    fn not_and_or_of_nothing() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        let sql = |expression: serde_json::Value| {
+            build_condition(&expression, &scope, &mut 1, &mut Vec::new(), &mut 0).expect("compiles")
+        };
+        assert_eq!(
+            sql(serde_json::json!({"_or": []})).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {}})).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_and": []}})).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_or": []}})).as_deref(),
+            Some("NOT (false)")
+        );
+        assert_eq!(sql(serde_json::json!({"_not": null})), None);
+        assert_eq!(sql(serde_json::json!({"_and": []})), None);
+    }
+
     /// A `_table` nobody has is refused rather than written into the query.
     #[test]
     fn exists_names_a_table_the_server_has() {
@@ -10995,6 +11133,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             Some("counter"),
+            &[],
         )
         .expect("a role that may only count still has a buildable schema");
         let sdl = schema.sdl();
@@ -11051,6 +11190,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             Some("writer"),
+            &[],
         )
         .expect("a role that may only write still has a buildable schema");
         let sdl = schema.sdl();
@@ -11116,6 +11256,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             Some("reader"),
+            &[],
         )
         .expect("the schema builds")
     }
@@ -11391,6 +11532,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             role,
+            &[],
         )
         .expect("the schema builds")
     }
@@ -11634,6 +11776,7 @@ mod tests {
                 Arc::new(names.clone()),
                 std::time::Duration::from_secs(30),
                 Some("reader"),
+                &[],
             )
             .expect("schema builds")
             .sdl()
@@ -11726,6 +11869,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             Some("user"),
+            &[],
         )
         .expect("schema builds");
         let sdl = schema.sdl();
@@ -11768,6 +11912,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("schema builds");
         let sdl = schema.sdl();
@@ -11923,6 +12068,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         );
         assert!(schema.is_ok(), "{:?}", schema.err());
 
@@ -11961,6 +12107,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         );
         assert!(result.is_ok(), "Schema with subscriptions should build");
     }
@@ -11995,6 +12142,208 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
         );
+    }
+
+    // ============================================================================
+    // Schema extensions
+    // ============================================================================
+
+    /// Adds what it is told to, to the roles it is told to.
+    struct Adds {
+        query: &'static [&'static str],
+        mutation: &'static [&'static str],
+        types: &'static [&'static str],
+        /// `None`: every schema. Otherwise only that role's.
+        only: Option<&'static str>,
+    }
+
+    impl Adds {
+        fn query(names: &'static [&'static str]) -> Self {
+            Adds {
+                query: names,
+                mutation: &[],
+                types: &[],
+                only: None,
+            }
+        }
+    }
+
+    impl crate::extension::SchemaExtension for Adds {
+        fn name(&self) -> &str {
+            "adds"
+        }
+
+        fn extend(
+            &self,
+            scope: crate::extension::Scope<'_>,
+            schema: &mut crate::extension::SchemaExtender,
+        ) -> Result<(), String> {
+            if self.only.is_some() && self.only != scope.role {
+                return Ok(());
+            }
+            let constant = |name: &'static str| {
+                crate::extension::RootField::new(name, TypeRef::named_nn(TypeRef::STRING), |_| {
+                    FieldFuture::new(async { Ok(Some(async_graphql::Value::from("added"))) })
+                })
+            };
+            for name in self.query {
+                schema.query_field(constant(name));
+            }
+            for name in self.mutation {
+                schema.mutation_field(constant(name));
+            }
+            for name in self.types {
+                schema.register(async_graphql::dynamic::Scalar::new(*name));
+            }
+            Ok(())
+        }
+    }
+
+    /// A configuration where `reader` may read `users` and write nothing.
+    fn config_extended_by(extension: Adds) -> SchemaConfig {
+        let mut config = SchemaConfig {
+            names: crate::names::NameOverrides::parse(
+                r#"{"tables": {"public.users": {"permissions": {"reader": {"select":
+                    {"columns": "*", "filter": {}}}}}}}"#,
+            )
+            .expect("the document parses"),
+            ..SchemaConfig::default()
+        };
+        config.extensions.push(Arc::new(extension));
+        config
+    }
+
+    /// The unrestricted schema with one extension.
+    fn extended(extension: Adds) -> Result<Schema, GraphQLError> {
+        let cache = create_test_schema_cache();
+        let config = SchemaConfig::default();
+        let generated = build_schema(&cache, &config);
+        let extensions: Vec<Arc<dyn crate::extension::SchemaExtension>> = vec![Arc::new(extension)];
+        build_dynamic_schema(
+            &generated,
+            &cache,
+            None,
+            None,
+            Arc::new(config.names.clone()),
+            std::time::Duration::from_secs(30),
+            None,
+            &extensions,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_extension_adds_a_query_field_that_answers() {
+        let schema = extended(Adds::query(&["hello"])).expect("the schema builds");
+        let answer = schema.execute("{ hello }").await;
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        assert_eq!(
+            answer.data.into_json().unwrap(),
+            serde_json::json!({"hello": "added"})
+        );
+        // And what was there is still there.
+        assert!(schema.sdl().contains("users("), "{}", schema.sdl());
+    }
+
+    /// The point of the check: a table's root cannot be replaced by a field
+    /// that answers without the table's permissions.
+    #[test]
+    fn an_extension_cannot_replace_a_root_field() {
+        for taken in ["users", "users_by_pk", "users_aggregate"] {
+            let leaked: &'static [&'static str] = Box::leak(Box::new([taken]));
+            let refused = extended(Adds::query(leaked)).err();
+            let said = refused.map(|e| e.to_string()).unwrap_or_default();
+            assert!(
+                said.contains(taken) && said.contains("already has"),
+                "{taken}: {said}"
+            );
+        }
+        let refused = extended(Adds {
+            mutation: &["insert_users"],
+            ..Adds::query(&[])
+        })
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(refused.contains("insert_users"), "{refused}");
+    }
+
+    #[test]
+    fn an_extension_cannot_replace_a_type() {
+        for taken in ["users", "users_bool_exp", "query_root", "String"] {
+            let leaked: &'static [&'static str] = Box::leak(Box::new([taken]));
+            let refused = extended(Adds {
+                types: leaked,
+                ..Adds::query(&[])
+            })
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(refused.contains("already has"), "{taken}: {refused}");
+        }
+    }
+
+    #[test]
+    fn two_additions_of_one_name_are_refused() {
+        let refused = extended(Adds::query(&["hello", "hello"]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(refused.contains("hello"), "{refused}");
+    }
+
+    /// A role that may write nothing has no mutation root until an extension
+    /// gives it a field to put there.
+    #[tokio::test]
+    async fn a_mutation_field_makes_the_root_it_needs() {
+        let cache = Arc::new(create_test_schema_cache());
+        let config = config_extended_by(Adds {
+            mutation: &["send"],
+            ..Adds::query(&[])
+        });
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let schema = &schemas[&("reader".to_string(), false)];
+        let answer = schema.execute("mutation { send }").await;
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        // Nothing of the table's came with it.
+        assert!(!schema.sdl().contains("insert_users"), "{}", schema.sdl());
+    }
+
+    /// What an extension adds for one role, only that role has -- and a role
+    /// nobody named has nothing, whatever an extension would add for it.
+    #[tokio::test]
+    async fn an_extension_decides_per_role_and_never_for_an_unnamed_one() {
+        let cache = Arc::new(create_test_schema_cache());
+
+        let config = config_extended_by(Adds {
+            only: Some("reader"),
+            ..Adds::query(&["hello"])
+        });
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        assert!(reader.execute("{ hello }").await.errors.is_empty());
+
+        let config = config_extended_by(Adds {
+            only: Some("somebody_else"),
+            ..Adds::query(&["hello"])
+        });
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        assert!(!reader.execute("{ hello }").await.errors.is_empty());
+
+        // Added for every scope, and still not for a role nobody named.
+        let config = config_extended_by(Adds::query(&["hello"]));
+        let ungranted = build_ungranted_schema(&cache, &config).expect("it builds");
+        assert!(!ungranted.execute("{ hello }").await.errors.is_empty());
+    }
+
+    /// A clash in one role's schema leaves that role with nothing rather than
+    /// with the schema minus the check.
+    #[test]
+    fn a_clash_leaves_the_role_without_a_schema() {
+        let cache = Arc::new(create_test_schema_cache());
+        let config = config_extended_by(Adds::query(&["users"]));
+        let schemas = build_role_schemas(&cache, &config).expect("the others still build");
+        assert!(!schemas.contains_key(&("reader".to_string(), false)));
     }
 }
 

@@ -889,8 +889,8 @@ server refuses to start rather than pick one.
 Four things to know:
 
 - **What does not carry over is logged, once, at start-up.** A permission key
-  this server does not read (`validate_input`), inherited roles, actions,
-  remote schemas and triggers each produce a warning naming where it was. A
+  this server does not read (`validate_input`), actions, remote schemas and
+  triggers each produce a warning naming where it was. A
   role may be allowed more here than in Hasura for exactly those reasons, so
   read the warnings before serving traffic.
 - **Or refused.** `PGRST_GRAPHQL_HASURA_METADATA_STRICT=true` makes any such
@@ -902,15 +902,29 @@ Four things to know:
   host that runs background work, as a schema reload does. The same goes for
   `PGRST_GRAPHQL_METADATA` when it names a file. Metadata that can no longer
   be read, or that now tracks nothing, is logged and leaves the last readable
-  one in force: a reload never ends with no permission layer. A subscription
-  already open is not known to be re-checked against the new permissions;
-  close connections after taking a permission away.
+  one in force: a reload never ends with no permission layer. When the
+  metadata did change, every operation still running over a WebSocket ends
+  with one last `access-denied` message saying the permissions changed. A
+  subscription is a query read again from the schema it started on, so it is
+  ended rather than left answering under a permission that was taken away;
+  a client that subscribes again is answered under the new ones.
 - **A build without the feature refuses the variable** instead of ignoring it.
   Ignoring it would start a server with no permission layer.
 
 In a metadata directory, only the files `tables.yaml` includes are read. A
 table file left behind after its include was removed is reported and skipped,
 where the script reads it.
+
+Inherited roles are resolved into ordinary permissions, which the script does
+not do. A role gets the rows of all its parents, a write only where the parents
+that have one have the same one, and its own permission in place of an
+inherited one, all as in Hasura. One thing is stricter: where Hasura shows a
+column in the rows of one parent and answers null in those of another, the
+document cannot say so, and the column is left out of every row. That, and a
+write whose parents' permissions are written differently but may mean the same,
+is logged with the table, the role and what is missing, and so stops a server
+in strict mode; give the inherited role a permission of its own to settle it.
+Roles that inherit from each other in a cycle are an error.
 
 ## Example Configurations
 

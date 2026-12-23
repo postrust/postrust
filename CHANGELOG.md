@@ -22,18 +22,30 @@ releases are described by their tags and the pull requests behind them.
   `allow_aggregations: true`. Ordering by a relationship's aggregate stays
   available without it, as in Hasura.
 
+- **`{"_not": {}}` matches no row.** The negation of an expression that
+  constrains nothing was left out of the query, so it matched every row, in a
+  `where` and in a permission's filter alike. Hasura reads it as no row, and
+  so does this now.
+
 ### Added
 
 - **Plugins.** `postrust_server::Plugin`, added with `Builder::plugin`: routes,
   a layer around the whole application, a start-up check, background work and
-  a schema reload hook, compiled into a binary of your own. See
+  a schema reload hook and GraphQL root fields of its own (never in place of
+  a table's, and never for a role the metadata does not name), compiled into
+  a binary of your own. See
   [docs/plugins.md](docs/plugins.md) and `examples/plugin-rate-limit`.
 - **Hasura metadata read directly.** With the server's `hasura-metadata`
   feature, `PGRST_GRAPHQL_HASURA_METADATA` reads an export, a metadata
   directory or `hdb_catalog.hdb_metadata` at start-up, in place of converting
   it with `scripts/hasura-names.py` first.
   `PGRST_GRAPHQL_HASURA_METADATA_STRICT` refuses metadata that asks for
-  something this server does not enforce.
+  something this server does not enforce. Inherited roles are resolved into
+  ordinary per-role permissions when the metadata is read. Where Hasura would
+  show a column in some rows and null in others, the role is given the
+  columns every parent grants and a warning says what was withheld: the
+  result is never looser than Hasura's. The Python converter still only warns
+  about inherited roles.
 - **`query_root_fields` and `subscription_root_fields`** on a select
   permission are honoured: a root field left out is absent from that role's
   schema. With federation on, a role without `select_by_pk` on the query root
@@ -43,13 +55,20 @@ releases are described by their tags and the pull requests behind them.
   changes delivered to webhooks at least once from an outbox table, in
   Hasura's payload shape, with retries, administrator-only routes to inspect
   and redeliver, and optional retention. Needs PostgreSQL 13 or later.
+  Cron triggers fire once per slot across any number of servers, with
+  Hasura's five-field schedules, payload and tolerance. One-off scheduled
+  events are off unless asked for, since they let an administrator have the
+  server call any address it can reach; an event may name only the
+  environment variables the operator offered.
 
 ### Changed
 
 - **The GraphQL metadata document is read again on a schema reload**, so a
   permission changed in a file `PGRST_GRAPHQL_METADATA` names takes a
   `NOTIFY` and not a restart. A document that can no longer be read leaves the
-  previous one in force.
+  previous one in force. When it changed, subscriptions already open are
+  ended with a last `access-denied` message, so none goes on being answered
+  under a permission that was taken away; the client subscribes again.
 - **A role with no update permission sees `_PLACEHOLDER` as the only member of
   `<table>_update_column`**, as in Hasura. An upsert naming a real column was
   refused before with `permission-error` and is now a validation error;
