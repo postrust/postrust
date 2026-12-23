@@ -1,0 +1,678 @@
+//! What a trigger is.
+//!
+//! A trigger can be written in this crate's own flat form, which is what
+//! serializing an [`EventTrigger`] gives:
+//!
+//! ```json
+//! {"name": "order_paid", "table": "orders", "operations": ["update"],
+//!  "update_columns": ["paid_at"], "webhook": "https://example.com/hook"}
+//! ```
+//!
+//! or as Hasura writes it: the arguments of `create_event_trigger`, or an entry
+//! of a table's `event_triggers` in exported metadata. An exported entry does
+//! not name its table, since it sits under it, so whoever reads the metadata
+//! adds a `table` key first.
+//!
+//! A key that is not understood is an error rather than ignored. Hasura's
+//! `request_transform` changes the body a handler receives, for one, and
+//! dropping it silently would deliver something the handler cannot read.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// The longest a trigger's name may be: Hasura's own limit, and short enough
+/// that the database trigger's name, prefix included, fits in the 63 bytes
+/// PostgreSQL keeps of an identifier. A longer one would be cut without an
+/// error, and two triggers could end up as one.
+pub const MAX_NAME_LEN: usize = 42;
+
+/// The longest interval or timeout accepted, in seconds: a year. Only there
+/// so that a typo is an error here and not an overflow in date arithmetic.
+const MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+/// One trigger: which changes to which table go to which webhook.
+///
+/// Build one with [`EventTrigger::new`] and assign the fields that should
+/// differ, or deserialize it. Neither checks it: [`EventTrigger::validate`]
+/// does, and everything here that uses a trigger calls it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Document")]
+#[non_exhaustive]
+pub struct EventTrigger {
+    /// Unique among triggers. Part of the database trigger's name, so limited
+    /// to what an identifier can hold: a letter, then letters, digits, `_` and
+    /// `-`, up to [`MAX_NAME_LEN`].
+    pub name: String,
+    /// The schema of the table watched.
+    pub schema: String,
+    /// The table watched.
+    pub table: String,
+    /// Which operations fire it.
+    pub operations: Vec<Operation>,
+    /// For `Operation::Update`: fire only when one of these columns changed.
+    /// Empty means any column. An update that changed nothing never fires; for
+    /// what counts as a change, see [`crate::sql::create_trigger_sql`].
+    pub update_columns: Vec<String>,
+    /// Where the event is delivered. Either this or `webhook_from_env`.
+    pub webhook: Option<String>,
+    /// The name of an environment variable holding the URL, so it need not be
+    /// written into a document that is checked in.
+    pub webhook_from_env: Option<String>,
+    /// Headers sent with every delivery.
+    pub headers: Vec<Header>,
+    /// How failure is handled.
+    pub retry_conf: RetryPolicy,
+}
+
+fn default_schema() -> String {
+    "public".to_string()
+}
+
+/// A change to a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Operation {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// A header sent with a delivery: a literal value, or one read from the
+/// environment when the worker is made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Header {
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub value_from_env: Option<String>,
+}
+
+impl Header {
+    /// A header with a literal value.
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Header {
+            name: name.into(),
+            value: Some(value.into()),
+            value_from_env: None,
+        }
+    }
+
+    /// A header whose value is in the environment variable `variable`.
+    pub fn from_env(name: impl Into<String>, variable: impl Into<String>) -> Self {
+        Header {
+            name: name.into(),
+            value: None,
+            value_from_env: Some(variable.into()),
+        }
+    }
+}
+
+/// How many times a delivery is tried again, how long apart, and how long one
+/// attempt may take. Hasura's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RetryPolicy {
+    /// Attempts after the first one.
+    #[serde(default)]
+    pub num_retries: u32,
+    /// The least time between two attempts. The next one can be a few seconds
+    /// later than this, since due events are found by polling.
+    #[serde(default = "default_interval")]
+    pub interval_sec: u64,
+    #[serde(default = "default_timeout")]
+    pub timeout_sec: u64,
+}
+
+fn default_interval() -> u64 {
+    10
+}
+
+fn default_timeout() -> u64 {
+    60
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            num_retries: 0,
+            interval_sec: default_interval(),
+            timeout_sec: default_timeout(),
+        }
+    }
+}
+
+/// Why a trigger was refused.
+///
+/// No message repeats a webhook URL or a header's value: either may hold a
+/// credential, and these end up in logs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    #[error(
+        "event trigger name {0:?} is not valid: it must start with a letter, hold only \
+         letters, digits, '_' and '-', and be at most {MAX_NAME_LEN} characters"
+    )]
+    InvalidName(String),
+
+    #[error("two event triggers are named {0:?}")]
+    DuplicateName(String),
+
+    /// An empty identifier, or one with a NUL in it, which PostgreSQL has no
+    /// way to spell.
+    #[error("{what} {value:?} is not a valid identifier")]
+    InvalidIdentifier { what: &'static str, value: String },
+
+    #[error("event trigger {0:?} has no operations, so it would never fire")]
+    NoOperations(String),
+
+    #[error("event trigger {0:?} lists update columns but does not fire on update")]
+    UpdateColumnsWithoutUpdate(String),
+
+    #[error("event trigger {0:?} must have exactly one of webhook and webhook_from_env")]
+    WebhookSource(String),
+
+    #[error("the webhook of event trigger {trigger:?} is not usable: {reason}")]
+    InvalidWebhook { trigger: String, reason: String },
+
+    #[error(
+        "header {header:?} of event trigger {trigger:?} must have exactly one of value and \
+         value_from_env"
+    )]
+    HeaderSource { trigger: String, header: String },
+
+    #[error("header {header:?} of event trigger {trigger:?} is not a valid HTTP header")]
+    InvalidHeader { trigger: String, header: String },
+
+    #[error("retry_conf of event trigger {trigger:?}: {reason}")]
+    InvalidRetry { trigger: String, reason: String },
+
+    #[error(
+        "event trigger {trigger:?} needs the environment variable {variable}, which is not \
+         set or is not valid Unicode"
+    )]
+    MissingVariable { trigger: String, variable: String },
+
+    /// Hasura metadata asking for something this crate does not do.
+    #[error("event trigger {trigger:?}: {reason}")]
+    Unsupported { trigger: String, reason: String },
+
+    #[error("could not set up the HTTP client for webhooks: {0}")]
+    HttpClient(String),
+}
+
+impl EventTrigger {
+    /// A trigger on `public.<table>`, with no headers and no retries.
+    pub fn new(
+        name: impl Into<String>,
+        table: impl Into<String>,
+        operations: Vec<Operation>,
+        webhook: impl Into<String>,
+    ) -> Self {
+        EventTrigger {
+            name: name.into(),
+            schema: default_schema(),
+            table: table.into(),
+            operations,
+            update_columns: Vec::new(),
+            webhook: Some(webhook.into()),
+            webhook_from_env: None,
+            headers: Vec::new(),
+            retry_conf: RetryPolicy::default(),
+        }
+    }
+
+    /// Check everything that can be checked without reading the environment.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_capture()?;
+
+        match (&self.webhook, &self.webhook_from_env) {
+            (Some(url), None) => {
+                crate::outbound::parse_webhook(&self.name, url)?;
+            }
+            (None, Some(_)) => {}
+            _ => return Err(ConfigError::WebhookSource(self.name.clone())),
+        }
+        for header in &self.headers {
+            if header.value.is_some() == header.value_from_env.is_some() {
+                return Err(ConfigError::HeaderSource {
+                    trigger: self.name.clone(),
+                    header: header.name.clone(),
+                });
+            }
+        }
+
+        let retry = &self.retry_conf;
+        let refused = |reason: &str| {
+            Err(ConfigError::InvalidRetry {
+                trigger: self.name.clone(),
+                reason: reason.to_string(),
+            })
+        };
+        if retry.timeout_sec == 0 {
+            return refused("timeout_sec is 0, so every delivery would fail");
+        }
+        if retry.timeout_sec > MAX_SECONDS || retry.interval_sec > MAX_SECONDS {
+            return refused("timeout_sec and interval_sec must be at most a year");
+        }
+        Ok(())
+    }
+
+    /// The half of [`Self::validate`] the database side depends on. Generating
+    /// DDL needs no webhook, and must not fail for want of one.
+    pub(crate) fn validate_capture(&self) -> Result<(), ConfigError> {
+        self.validate_names()?;
+        if self.operations.is_empty() {
+            return Err(ConfigError::NoOperations(self.name.clone()));
+        }
+        if !self.update_columns.is_empty() && !self.operations.contains(&Operation::Update) {
+            return Err(ConfigError::UpdateColumnsWithoutUpdate(self.name.clone()));
+        }
+        for column in &self.update_columns {
+            check_identifier("column", column)?;
+        }
+        Ok(())
+    }
+
+    /// What dropping a trigger needs to be right: its name and its table.
+    pub(crate) fn validate_names(&self) -> Result<(), ConfigError> {
+        let valid = self.name.len() <= MAX_NAME_LEN
+            && self.name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid {
+            return Err(ConfigError::InvalidName(self.name.clone()));
+        }
+        check_identifier("schema", &self.schema)?;
+        check_identifier("table", &self.table)
+    }
+}
+
+pub(crate) fn check_identifier(what: &'static str, value: &str) -> Result<(), ConfigError> {
+    if value.is_empty() || value.contains('\0') {
+        return Err(ConfigError::InvalidIdentifier {
+            what,
+            value: value.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Check each trigger, and that no two share a name.
+pub fn validate(triggers: &[EventTrigger]) -> Result<(), ConfigError> {
+    let mut seen = HashSet::with_capacity(triggers.len());
+    for trigger in triggers {
+        trigger.validate()?;
+        if !seen.insert(trigger.name.as_str()) {
+            return Err(ConfigError::DuplicateName(trigger.name.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Every spelling of a trigger that is read. See the module documentation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    name: String,
+    schema: Option<String>,
+    table: Table,
+
+    // This crate's form.
+    operations: Option<Vec<Operation>>,
+    update_columns: Option<Vec<String>>,
+
+    // Exported metadata.
+    definition: Option<Definition>,
+
+    // `create_event_trigger`, which has the definition's keys beside the rest.
+    insert: Option<Changes>,
+    update: Option<Changes>,
+    delete: Option<Changes>,
+    enable_manual: Option<bool>,
+
+    webhook: Option<String>,
+    webhook_from_env: Option<String>,
+    headers: Option<Vec<Header>>,
+    retry_conf: Option<RetryPolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Table {
+    Name(String),
+    Qualified {
+        #[serde(default = "default_schema")]
+        schema: String,
+        name: String,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    insert: Option<Changes>,
+    update: Option<Changes>,
+    delete: Option<Changes>,
+    /// Whether Hasura's console may fire the trigger by hand. Read and not
+    /// used: there is no such button here, so either answer means the same.
+    #[serde(rename = "enable_manual")]
+    _enable_manual: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Changes {
+    columns: Option<Columns>,
+    payload: Option<Columns>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Columns {
+    Named(Vec<String>),
+    /// `"*"`.
+    All(String),
+}
+
+impl Columns {
+    fn is_all(columns: &Option<Columns>) -> bool {
+        match columns {
+            None => true,
+            Some(Columns::All(star)) => star == "*",
+            Some(Columns::Named(_)) => false,
+        }
+    }
+}
+
+impl TryFrom<Document> for EventTrigger {
+    type Error = ConfigError;
+
+    fn try_from(document: Document) -> Result<Self, ConfigError> {
+        let trigger = document.name.clone();
+        let unsupported = |reason: &str| ConfigError::Unsupported {
+            trigger: trigger.clone(),
+            reason: reason.to_string(),
+        };
+
+        let (schema, table) = match (document.schema, document.table) {
+            (schema, Table::Name(table)) => (schema.unwrap_or_else(default_schema), table),
+            (None, Table::Qualified { schema, name }) => (schema, name),
+            (Some(_), Table::Qualified { .. }) => {
+                return Err(unsupported("the table's schema is given twice"))
+            }
+        };
+
+        let beside = Definition {
+            insert: document.insert,
+            update: document.update,
+            delete: document.delete,
+            _enable_manual: document.enable_manual,
+        };
+        let has_beside =
+            beside.insert.is_some() || beside.update.is_some() || beside.delete.is_some();
+        let definition = match (document.definition, has_beside) {
+            (Some(_), true) => {
+                return Err(unsupported(
+                    "operations are given both in definition and beside it",
+                ))
+            }
+            (Some(definition), false) => Some(definition),
+            (None, true) => Some(beside),
+            (None, false) => None,
+        };
+
+        let (operations, update_columns) = match definition {
+            None => (
+                document.operations.unwrap_or_default(),
+                document.update_columns.unwrap_or_default(),
+            ),
+            Some(_) if document.operations.is_some() || document.update_columns.is_some() => {
+                return Err(unsupported(
+                    "operations are given both as a list and in Hasura's form",
+                ))
+            }
+            Some(definition) => {
+                let mut operations = Vec::new();
+                let mut update_columns = Vec::new();
+                let whole_row = "a payload of selected columns is not supported, only \"*\"";
+
+                // For an insert or a delete, `columns` is what the payload
+                // holds. For an update it is what has to change, and the
+                // payload has a key of its own.
+                for (operation, changes) in [
+                    (Operation::Insert, definition.insert),
+                    (Operation::Delete, definition.delete),
+                ] {
+                    let Some(changes) = changes else { continue };
+                    if !Columns::is_all(&changes.columns) || !Columns::is_all(&changes.payload) {
+                        return Err(unsupported(whole_row));
+                    }
+                    operations.push(operation);
+                }
+                if let Some(changes) = definition.update {
+                    if !Columns::is_all(&changes.payload) {
+                        return Err(unsupported(whole_row));
+                    }
+                    match changes.columns {
+                        Some(Columns::Named(columns)) if columns.is_empty() => {
+                            return Err(unsupported("update lists no columns"))
+                        }
+                        Some(Columns::Named(columns)) => update_columns = columns,
+                        ref all if Columns::is_all(all) => {}
+                        _ => return Err(unsupported("columns must be a list or \"*\"")),
+                    }
+                    operations.push(Operation::Update);
+                }
+                (operations, update_columns)
+            }
+        };
+
+        Ok(EventTrigger {
+            name: document.name,
+            schema,
+            table,
+            operations,
+            update_columns,
+            webhook: document.webhook,
+            webhook_from_env: document.webhook_from_env,
+            headers: document.headers.unwrap_or_default(),
+            retry_conf: document.retry_conf.unwrap_or_default(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    fn trigger(name: &str) -> EventTrigger {
+        EventTrigger::new(
+            name,
+            "orders",
+            vec![Operation::Insert],
+            "https://example.com/hook",
+        )
+    }
+
+    fn read(value: serde_json::Value) -> Result<EventTrigger, String> {
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn an_exported_metadata_entry_is_read() {
+        let read = read(json!({
+            "name": "order_paid",
+            // Added by whoever read the entry from under its table.
+            "table": {"schema": "shop", "name": "orders"},
+            "definition": {
+                "enable_manual": true,
+                "insert": {"columns": "*"},
+                "update": {"columns": ["paid_at", "total"]}
+            },
+            "retry_conf": {"num_retries": 3, "interval_sec": 15, "timeout_sec": 30},
+            "webhook_from_env": "ORDER_HOOK",
+            "headers": [
+                {"name": "x-source", "value": "shop"},
+                {"name": "authorization", "value_from_env": "ORDER_TOKEN"}
+            ]
+        }))
+        .unwrap();
+
+        let mut expected = trigger("order_paid");
+        expected.schema = "shop".into();
+        expected.operations = vec![Operation::Insert, Operation::Update];
+        expected.update_columns = vec!["paid_at".into(), "total".into()];
+        expected.webhook = None;
+        expected.webhook_from_env = Some("ORDER_HOOK".into());
+        expected.headers = vec![
+            Header::new("x-source", "shop"),
+            Header::from_env("authorization", "ORDER_TOKEN"),
+        ];
+        expected.retry_conf = RetryPolicy {
+            num_retries: 3,
+            interval_sec: 15,
+            timeout_sec: 30,
+        };
+        assert_eq!(read, expected);
+        read.validate().unwrap();
+    }
+
+    #[test]
+    fn create_event_trigger_arguments_are_read() {
+        let read = read(json!({
+            "name": "gone",
+            "table": {"name": "orders"},
+            "webhook": "https://example.com/hook",
+            "delete": {"columns": "*"},
+            "update": {"columns": "*"}
+        }))
+        .unwrap();
+        assert_eq!(read.schema, "public");
+        assert_eq!(read.operations, [Operation::Delete, Operation::Update]);
+        assert!(read.update_columns.is_empty());
+        assert_eq!(read.retry_conf, RetryPolicy::default());
+    }
+
+    #[test]
+    fn the_flat_form_round_trips() {
+        let mut given = trigger("a");
+        given.operations = vec![Operation::Update];
+        given.update_columns = vec!["x".into()];
+        given.headers = vec![Header::new("a", "b")];
+        assert_eq!(read(serde_json::to_value(&given).unwrap()).unwrap(), given);
+    }
+
+    #[test]
+    fn metadata_that_cannot_be_honoured_is_refused() {
+        let base = json!({"name": "a", "table": "t", "webhook": "https://example.com"});
+        for (extra, says) in [
+            (json!({"request_transform": {}}), "request_transform"),
+            (
+                json!({"definition": {"insert": {"columns": ["id"]}}}),
+                "payload of selected columns",
+            ),
+            (
+                json!({"definition": {"update": {"columns": "*", "payload": ["id"]}}}),
+                "payload of selected columns",
+            ),
+            (
+                json!({"definition": {"update": {"columns": []}}}),
+                "no columns",
+            ),
+            (
+                json!({"definition": {}, "operations": ["insert"]}),
+                "both as a list",
+            ),
+        ] {
+            let mut document = base.clone();
+            document
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let refused = read(document).unwrap_err();
+            assert!(refused.contains(says), "{extra}: {refused}");
+        }
+    }
+
+    #[test]
+    fn names_are_checked() {
+        for good in ["a", "Order-paid_2", &"a".repeat(42)] {
+            trigger(good).validate().unwrap();
+        }
+        let long = "a".repeat(43);
+        for bad in ["", "1a", "_a", "a b", "a\"b", "a'b", "a;b", "é", &long] {
+            assert_eq!(
+                trigger(bad).validate(),
+                Err(ConfigError::InvalidName(bad.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_names_are_refused() {
+        validate(&[trigger("a"), trigger("b")]).unwrap();
+        assert_eq!(
+            validate(&[trigger("a"), trigger("b"), trigger("a")]),
+            Err(ConfigError::DuplicateName("a".into()))
+        );
+    }
+
+    #[test]
+    fn a_trigger_has_exactly_one_webhook() {
+        let mut neither = trigger("a");
+        neither.webhook = None;
+        let mut both = trigger("a");
+        both.webhook_from_env = Some("HOOK".into());
+        for bad in [neither, both] {
+            assert_eq!(bad.validate(), Err(ConfigError::WebhookSource("a".into())));
+        }
+    }
+
+    #[test]
+    fn a_header_has_exactly_one_value() {
+        let mut bad = trigger("a");
+        bad.headers = vec![Header {
+            name: "x".into(),
+            value: None,
+            value_from_env: None,
+        }];
+        assert!(matches!(
+            bad.validate(),
+            Err(ConfigError::HeaderSource { .. })
+        ));
+    }
+
+    #[test]
+    fn operations_are_required_and_agree_with_the_columns() {
+        let mut bad = trigger("a");
+        bad.operations.clear();
+        assert_eq!(bad.validate(), Err(ConfigError::NoOperations("a".into())));
+
+        let mut bad = trigger("a");
+        bad.update_columns = vec!["x".into()];
+        assert_eq!(
+            bad.validate(),
+            Err(ConfigError::UpdateColumnsWithoutUpdate("a".into()))
+        );
+    }
+
+    #[test]
+    fn retry_figures_that_cannot_work_are_refused() {
+        for (interval_sec, timeout_sec) in [(1, 0), (u64::MAX, 1), (1, u64::MAX)] {
+            let mut bad = trigger("a");
+            bad.retry_conf.interval_sec = interval_sec;
+            bad.retry_conf.timeout_sec = timeout_sec;
+            assert!(matches!(
+                bad.validate(),
+                Err(ConfigError::InvalidRetry { .. })
+            ));
+        }
+    }
+}

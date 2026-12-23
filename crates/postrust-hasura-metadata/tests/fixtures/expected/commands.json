@@ -1,0 +1,67 @@
+{
+  "functions": {
+    "public.publish": {
+      "exposed_as": "mutation",
+      "roles": [
+        "editor"
+      ]
+    },
+    "public.withdrawn": {
+      "roles": []
+    }
+  },
+  "introspection_disabled_for": [
+    "anonymous",
+    "user"
+  ],
+  "tables": {
+    "public.article": {
+      "declared_relationships": [
+        {
+          "name": "writer",
+          "to_one": true,
+          "using": "author_id"
+        }
+      ],
+      "permissions": {
+        "user": {
+          "select": {
+            "columns": [
+              "id",
+              "title"
+            ],
+            "filter": {
+              "author_id": "X-Hasura-User-Id"
+            }
+          }
+        }
+      }
+    },
+    "public.author": {
+      "comments": {
+        "computed_fields": {
+          "author_upper_name": "Shouted"
+        }
+      },
+      "computed_fields": {
+        "author_upper_name": "upper_name"
+      },
+      "declared_relationships": [
+        {
+          "name": "posts",
+          "to_one": false,
+          "using": "article.author_id"
+        }
+      ],
+      "permissions": {},
+      "roots": {
+        "select": "writers"
+      }
+    },
+    "public.colour": {
+      "declared_relationships": [],
+      "enum": true,
+      "permissions": {}
+    }
+  }
+}

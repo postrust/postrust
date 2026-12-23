@@ -12,6 +12,7 @@ Welcome to the Postrust documentation. Postrust serves a PostgreSQL schema as a 
 - [Realtime Subscriptions](./realtime.md) - Table changes streamed over GraphQL subscriptions
 - [pgvector Integration](./pgvector.md) - Vector similarity search for AI applications
 - [Custom Routes](./custom-routes.md) - Add webhooks, health checks, and custom endpoints
+- [Plugins](./plugins.md) - Routes, layers, background work, start-up checks and schema reload hooks, compiled into your own binary
 - [Reverse Proxy](./proxy.md) - Routing, TLS, HTTP/2 and WebSocket at the front door
 - [SaaS Domain Management](./saas-domains.md) - Multi-tenant custom domains with automatic SSL (Beta)
 - [Deployment](./deployment.md) - Deploy to various platforms

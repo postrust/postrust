@@ -1,0 +1,134 @@
+//! The same metadata, read here and by `scripts/hasura-names.py`, gives the
+//! same document.
+//!
+//! The files under `fixtures/expected/` are the script's own output and are
+//! not to be edited by hand. From the repository's root, with Python 3 and
+//! PyYAML, and `F=crates/postrust-hasura-metadata/tests/fixtures`:
+//!
+//! ```sh
+//! python scripts/hasura-names.py --file $F/export/names.json > $F/expected/names.json
+//! python scripts/hasura-names.py --file $F/export/permissions.yaml > $F/expected/permissions.json
+//! python scripts/hasura-names.py --file $F/export/version2.json > $F/expected/version2.json
+//! python scripts/hasura-names.py --metadata-dir $F/directory > $F/expected/directory.json
+//! python scripts/hasura-names.py --commands $F/commands/1_schema.yaml \
+//!     $F/commands/2_changes.yaml > $F/expected/commands.json
+//! ```
+//!
+//! `the_expected_files_are_what_the_script_prints` runs those and compares. It
+//! is ignored by default because a Rust build need not have Python:
+//! `cargo test -p postrust-hasura-metadata -- --ignored`.
+
+use postrust_graphql::names::NameOverrides;
+use postrust_hasura_metadata::{convert, source, Converted};
+use pretty_assertions::assert_eq;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn fixture(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(path)
+}
+
+fn expected(name: &str) -> Value {
+    let text = std::fs::read_to_string(fixture(&format!("expected/{name}.json"))).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Agrees with the script, and is something the server can read with its
+/// permission layer on.
+fn agrees(metadata: &Value, name: &str) -> Converted {
+    let converted = convert(metadata, "public").unwrap();
+    assert_eq!(converted.document, expected(name));
+    NameOverrides::parse(&converted.document.to_string()).unwrap();
+    converted
+}
+
+fn places(converted: &Converted) -> Vec<&str> {
+    converted.warnings.iter().map(|w| w.at.as_str()).collect()
+}
+
+#[test]
+fn an_export_with_names() {
+    let metadata = source::from_export(&fixture("export/names.json")).unwrap();
+    let converted = agrees(&metadata, "names");
+    assert_eq!(
+        places(&converted),
+        [
+            "public.article object_relationships[author]",
+            "public.article object_relationships[lost]",
+            "public.article array_relationships[nowhere]",
+        ]
+    );
+}
+
+#[test]
+fn a_yaml_export_with_permissions() {
+    let metadata = source::from_export(&fixture("export/permissions.yaml")).unwrap();
+    let converted = agrees(&metadata, "permissions");
+    assert_eq!(
+        places(&converted),
+        [
+            "public.article select_permissions[user]",
+            "public.article insert_permissions[user]",
+        ]
+    );
+}
+
+#[test]
+fn a_version_2_export() {
+    let metadata = source::from_export(&fixture("export/version2.json")).unwrap();
+    agrees(&metadata, "version2");
+}
+
+#[test]
+fn a_metadata_directory() {
+    let reading = source::from_directory(&fixture("directory")).unwrap();
+    // Nothing in it is stale, which is when the two are to agree.
+    assert_eq!(reading.warnings, []);
+    let converted = agrees(&reading.metadata, "directory");
+    assert_eq!(places(&converted), ["inherited_roles"]);
+}
+
+#[test]
+fn commands_applied_in_order() {
+    let commands = source::from_commands(
+        &[
+            fixture("commands/1_schema.yaml"),
+            fixture("commands/2_changes.yaml"),
+        ],
+        "public",
+    )
+    .unwrap();
+    assert_eq!(commands.warnings, []);
+    let converted = agrees(&commands.metadata, "commands");
+    assert_eq!(converted.warnings, []);
+}
+
+#[test]
+#[ignore = "needs Python 3 with PyYAML"]
+fn the_expected_files_are_what_the_script_prints() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/hasura-names.py");
+    for (name, flag, inputs) in [
+        ("names", "--file", vec!["export/names.json"]),
+        ("permissions", "--file", vec!["export/permissions.yaml"]),
+        ("version2", "--file", vec!["export/version2.json"]),
+        ("directory", "--metadata-dir", vec!["directory"]),
+        (
+            "commands",
+            "--commands",
+            vec!["commands/1_schema.yaml", "commands/2_changes.yaml"],
+        ),
+    ] {
+        let output = Command::new("python")
+            .arg(&script)
+            .arg(flag)
+            .args(inputs.into_iter().map(fixture))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed, expected(name), "{name}");
+    }
+}

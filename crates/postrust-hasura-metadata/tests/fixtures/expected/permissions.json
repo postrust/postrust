@@ -1,0 +1,68 @@
+{
+  "public.article": {
+    "declared_relationships": [],
+    "permissions": {
+      "anonymous": {
+        "select": {
+          "columns": "*",
+          "filter": {
+            "is_published": true
+          }
+        }
+      },
+      "user": {
+        "delete": {
+          "filter": {
+            "is_published": false
+          }
+        },
+        "insert": {
+          "backend_only": false,
+          "check": {
+            "author_id": "X-Hasura-User-Id"
+          },
+          "columns": "*",
+          "set": {
+            "author_id": "X-Hasura-User-Id"
+          }
+        },
+        "select": {
+          "allow_aggregations": true,
+          "columns": [
+            "id",
+            "title"
+          ],
+          "computed_fields": [
+            "get_articles"
+          ],
+          "filter": {
+            "_or": [
+              {
+                "author_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              },
+              {
+                "is_published": {
+                  "_eq": true
+                }
+              }
+            ]
+          },
+          "limit": 10
+        },
+        "update": {
+          "check": null,
+          "columns": [
+            "title"
+          ],
+          "filter": {}
+        }
+      }
+    }
+  },
+  "public.secret": {
+    "declared_relationships": [],
+    "permissions": {}
+  }
+}

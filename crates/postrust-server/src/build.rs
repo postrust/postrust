@@ -119,6 +119,7 @@ pub struct Builder {
     host: Host,
     nests: Vec<(String, Router<Arc<AppState>>)>,
     layers: Vec<Wrap>,
+    plugins: crate::plugin::Plugins,
 }
 
 /// A layer given to [`Builder::layer`], held until there is a router for it.
@@ -135,7 +136,20 @@ impl Builder {
             host,
             nests: Vec::new(),
             layers: Vec::new(),
+            plugins: Vec::new(),
         }
+    }
+
+    /// Add a [`Plugin`](crate::plugin::Plugin). May be called more than once.
+    ///
+    /// Its routes are nested after the ones given to [`Builder::nest`], under
+    /// the same checks, and its background work starts once the database is
+    /// connected and the schema cache loaded. [`Builder::build`] refuses two
+    /// plugins of one name, and one that needs background work on a host that
+    /// runs none.
+    pub fn plugin(mut self, plugin: impl crate::plugin::Plugin) -> Self {
+        self.plugins.push(Arc::new(plugin));
+        self
     }
 
     /// Serve `router` under `prefix`. May be called more than once.
@@ -185,13 +199,28 @@ impl Builder {
     /// than as a panic from the router -- and without a database to find it.
     /// Otherwise as [`build`].
     pub async fn build(self) -> Result<App> {
-        let nests = mount_points(self.nests)?;
+        // The plugins first, and their routes with the caller's own, so a
+        // plugin that cannot run or a prefix it shares is reported the same
+        // way and as early.
+        crate::plugin::check(&self.plugins, self.host)?;
+        let mut nests = self.nests;
+        for plugin in &self.plugins {
+            if let Some((prefix, router)) = plugin.routes() {
+                nests.push((prefix, router));
+            }
+        }
+        let nests = mount_points(nests)?;
         // The JWT keys too, for the same reason: a key set that does not
         // parse, or a JWKS URL that would not be fetched, is a configuration
         // error, and is better reported before the database is connected to
         // than after. Made once, here, and handed to the state.
         let jwt = jwt_config(&self.config)?;
-        let mut app = assemble(self.config, self.host, nests, jwt).await?;
+        let mut app = assemble(self.config, self.host, nests, jwt, self.plugins.clone()).await?;
+        // The plugins' layers inside the caller's: a layer given to
+        // `Builder::layer` is the outermost, as it says it is.
+        for plugin in &self.plugins {
+            app.router = plugin.layer(app.router);
+        }
         for wrap in self.layers {
             app.router = wrap(app.router);
         }
@@ -344,6 +373,7 @@ async fn assemble(
     host: Host,
     nests: Nests,
     jwt: postrust_auth::JwtConfig,
+    plugins: crate::plugin::Plugins,
 ) -> Result<App> {
     info!("Database: {}", mask_db_uri(&config.db_uri));
 
@@ -408,6 +438,9 @@ async fn assemble(
     if config.db_channel_enabled && host.background_tasks {
         spawn_schema_reloader(state.clone(), config.db_channel.clone(), reloaded);
     }
+    // The plugins hear of a reload from a receiver of their own, so neither
+    // they nor the GraphQL rebuilder can miss one the other consumed.
+    crate::plugin::start(plugins, state.clone(), host, schema_reloads.clone()).await?;
     #[cfg(not(feature = "graphql"))]
     drop(schema_reloads);
 
@@ -486,9 +519,12 @@ async fn assemble(
         // Two spellings because the document outgrew the first one. `_NAMES`
         // is what it was called when names were all it held, and a deployment
         // already setting it should not have to change anything.
-        let names_var = ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
-            .into_iter()
-            .find_map(|name| std::env::var(name).ok().map(|value| (name, value)));
+        let names_var = match graphql_metadata_document(&state.pool).await? {
+            Some(found) => Some(found),
+            None => ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
+                .into_iter()
+                .find_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+        };
 
         let graphql_names = match names_var {
             Some((var, value)) => match postrust_graphql::names::NameOverrides::parse(&value) {
@@ -1607,6 +1643,97 @@ async fn assemble(
         .with_state(state.clone());
 
     Ok(App { router: app, state })
+}
+
+/// Hasura's own metadata, read where it is and translated into the document
+/// `PGRST_GRAPHQL_METADATA` would have held.
+#[cfg(feature = "graphql")]
+const HASURA_METADATA_VAR: &str = "PGRST_GRAPHQL_HASURA_METADATA";
+
+/// The document from `PGRST_GRAPHQL_HASURA_METADATA`, as the variable's name
+/// and the JSON it stands for, or `None` when the variable is not set.
+///
+/// The value is a path -- to an export, or to a metadata directory as the
+/// Hasura CLI lays one out -- or the word `database`, for the row Hasura keeps
+/// in `hdb_catalog.hdb_metadata` of the database this server is connected to.
+///
+/// Everything that could go wrong here stops the start rather than falling
+/// back to no document, because no document means no permission layer:
+/// metadata that cannot be read, a build without the feature that reads it,
+/// and the variable set beside `PGRST_GRAPHQL_METADATA`, where which of the
+/// two decides what a role may see would otherwise be an accident of order.
+#[cfg(feature = "graphql")]
+async fn graphql_metadata_document(pool: &sqlx::PgPool) -> Result<Option<(&'static str, String)>> {
+    let Ok(value) = std::env::var(HASURA_METADATA_VAR) else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Some(other) = ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
+        .into_iter()
+        .find(|name| std::env::var(name).is_ok())
+    {
+        anyhow::bail!(
+            "{HASURA_METADATA_VAR} and {other} are both set; each says what a role may \
+             see, so set one"
+        );
+    }
+
+    #[cfg(not(feature = "hasura-metadata"))]
+    {
+        let _ = pool;
+        anyhow::bail!(
+            "{HASURA_METADATA_VAR} is set, and this build cannot read Hasura metadata: \
+             it was compiled without the `hasura-metadata` feature. Convert the metadata \
+             with scripts/hasura-names.py and set PGRST_GRAPHQL_METADATA instead"
+        );
+    }
+
+    #[cfg(feature = "hasura-metadata")]
+    {
+        use postrust_hasura_metadata as hasura;
+
+        const DEFAULT_SCHEMA: &str = "public";
+        let converted = if value.eq_ignore_ascii_case("database") {
+            hasura::load_from_database(pool, DEFAULT_SCHEMA).await
+        } else {
+            hasura::load(&hasura::Source::from_path(value), DEFAULT_SCHEMA)
+        }
+        .map_err(|e| anyhow::anyhow!("{HASURA_METADATA_VAR}: {e}"))?;
+
+        // Each of these is something Hasura enforced that this server will
+        // not, so it is said once at start-up rather than left to be found.
+        for warning in &converted.warnings {
+            tracing::warn!("{HASURA_METADATA_VAR}: {}: {}", warning.at, warning.message);
+        }
+        info!(
+            "Hasura metadata read from {}",
+            if value.eq_ignore_ascii_case("database") {
+                "hdb_catalog.hdb_metadata"
+            } else {
+                value
+            }
+        );
+        let document = converted.document.to_string();
+        // Metadata that tracks nothing converts to a document with no
+        // permissions in it, and a document with no permissions is no
+        // permission layer: every role would be answered by its database
+        // grants alone. In Hasura the same metadata shows such a role nothing,
+        // so starting would turn "nothing" into "everything granted".
+        let declares = postrust_graphql::names::NameOverrides::parse(&document)
+            .map(|names| names.has_permissions())
+            .unwrap_or(true);
+        if !declares {
+            anyhow::bail!(
+                "{HASURA_METADATA_VAR}: the metadata tracks no tables, so it would be served \
+                 with no permission layer at all. Unset the variable to serve by database \
+                 grants alone, or point it at metadata that tracks the tables"
+            );
+        }
+        Ok(Some((HASURA_METADATA_VAR, document)))
+    }
 }
 
 /// Reload the REST schema cache on `NOTIFY <channel>`.

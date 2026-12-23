@@ -567,6 +567,7 @@ nothing depends on time. See [Realtime](./realtime.md).
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PGRST_GRAPHQL_METADATA` | Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; and Apollo Federation table metadata. A JSON document, or a path to a file holding one. Also read as `PGRST_GRAPHQL_NAMES`, which is what it was called when names were all it carried. | unset (every name derived, no permission layer) |
+| `PGRST_GRAPHQL_HASURA_METADATA` | Hasura's own metadata, translated at start-up into the document above: a path to an export or to a metadata directory, or `database` for `hdb_catalog.hdb_metadata`. Needs a build with the `hasura-metadata` feature, and cannot be set beside `PGRST_GRAPHQL_METADATA`. See [Reading Hasura metadata directly](#reading-hasura-metadata-directly). | unset |
 | `PGRST_GRAPHQL_FEDERATION` | Expose this GraphQL API as an Apollo Federation subgraph, adding `_service`, `_entities` and Federation SDL. | `false` |
 | `PGRST_GRAPHQL_TYPE_PREFIX` | Prefix generated table types and root fields, useful when several Postrust subgraphs are composed together. Shared Federation entities keep their unprefixed object type. | unset |
 
@@ -827,19 +828,56 @@ word is carried as `name`, because it names the generated *types* as well and a
 client reads those too; whatever the word cannot account for is written down
 root by root.
 
-It converts names, descriptions and function placement, and nothing else:
-permissions, tracked-table lists, actions, remote schemas and event triggers
-are the metadata model rather than names, and this server does not have one.
+It converts names, descriptions, function placement and
+[permissions](#what-each-role-may-do). Actions, remote schemas and event
+triggers are not converted, and neither is the tracked-table list as such: a
+tracked table is written down only as something that has permissions.
 
 Relationships can be keyed by constraint name, by the foreign key column, or by
 `table.column` on the far side. That is what lets the converter work from the
 metadata alone: Hasura names a relationship by its column, and turning a column
 into the constraint that carries it would otherwise need a database connection.
 
-This is a lookup table, not a metadata model. It grants no permissions and
-tracks no tables; what a client sees something called is all it can change. A document that cannot be read
-or parsed stops the server rather than being ignored — serving derived names
-instead would answer every request under a name the client does not send.
+A document that cannot be read or parsed stops the server rather than being
+ignored — serving derived names instead would answer every request under a
+name the client does not send, and serving without its permissions would answer
+with rows a rule was written to withhold.
+
+### Reading Hasura metadata directly
+
+A server built with the `hasura-metadata` feature can skip the conversion step
+and read Hasura's metadata where it already is:
+
+```bash
+# An export: `hasura metadata export -o json`, or an export_metadata reply
+PGRST_GRAPHQL_HASURA_METADATA=./metadata.json
+# A metadata directory, as the Hasura CLI lays it out
+PGRST_GRAPHQL_HASURA_METADATA=./metadata
+# The row Hasura keeps in hdb_catalog.hdb_metadata, in the connected database
+PGRST_GRAPHQL_HASURA_METADATA=database
+```
+
+It is translated at start-up into the same document, by the same rules as the
+script, and everything on this page about that document then applies. Set it
+or `PGRST_GRAPHQL_METADATA`, not both: each says what a role may see, and the
+server refuses to start rather than pick one.
+
+Three things to know:
+
+- **What does not carry over is logged, once, at start-up.** A permission key
+  this server does not read (`allow_upsert`, `query_root_fields`,
+  `subscription_root_fields`, `validate_input`), inherited roles, actions,
+  remote schemas and triggers each produce a warning naming where it was. A
+  role may be allowed more here than in Hasura for exactly those reasons, so
+  read the warnings before serving traffic.
+- **It is read once.** A change to the metadata takes a restart, as a change
+  to `PGRST_GRAPHQL_METADATA` does.
+- **A build without the feature refuses the variable** instead of ignoring it.
+  Ignoring it would start a server with no permission layer.
+
+In a metadata directory, only the files `tables.yaml` includes are read. A
+table file left behind after its include was removed is reported and skipped,
+where the script reads it.
 
 ## Example Configurations
 

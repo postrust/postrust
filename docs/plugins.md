@@ -1,0 +1,486 @@
+# Plugins
+
+A plugin is a Rust value linked into your binary and given to
+`postrust_server::Builder::plugin`. It can serve routes, as
+[`Builder::nest`](./custom-routes.md) does, and it can also do what a router
+cannot:
+
+- work while no request is being answered: deliver events, run a schedule,
+  tidy up;
+- check at start-up that it can work, and stop the server if it cannot;
+- hear that the schema cache was reloaded.
+
+And it can wrap the whole application in a layer, as `Builder::layer` does, so
+that something made of several of these is added in one call.
+
+You add one from a small binary crate of your own, set up as
+[Custom Routes](./custom-routes.md#quick-start) describes. A complete,
+compiling example is in
+[`examples/plugin-rate-limit`](../examples/plugin-rate-limit), and is walked
+through [below](#walkthrough-a-rate-limit).
+
+## Plugin, Nest or Layer
+
+| You want to | Use |
+|---|---|
+| Serve endpoints of your own | `Builder::nest` |
+| See or refuse every request, the API's included | `Builder::layer` |
+| Do background work, check something at start-up, or react to a schema reload | `Builder::plugin` |
+| Package any of these together as one thing | `Builder::plugin` |
+
+If all you have is a router, `nest` is less to write and serves it the same
+way, and the same goes for a layer on its own and `Builder::layer`. A plugin is
+for when there is more than one part, as the rate limit has: a single
+`.plugin(...)` adds all of them, and none can be forgotten.
+
+## A Small Plugin
+
+Every method but `name` has a default, so a plugin implements the hooks it
+uses:
+
+```rust
+use axum::{routing::get, Router};
+use postrust_server::plugin::{BackgroundTask, Plugin, PluginContext};
+use postrust_server::AppState;
+use std::sync::Arc;
+
+struct Heartbeat;
+
+impl Plugin for Heartbeat {
+    fn name(&self) -> &'static str {
+        "heartbeat"
+    }
+
+    fn routes(&self) -> Option<(String, Router<Arc<AppState>>)> {
+        let router = Router::new().route("/", get(|| async { "beating" }));
+        Some(("/heartbeat".to_string(), router))
+    }
+
+    fn background(&self, _ctx: PluginContext) -> Option<BackgroundTask> {
+        Some(Box::pin(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                tracing::info!("still here");
+            }
+        }))
+    }
+}
+```
+
+```rust
+let app = Builder::new(config, Host::SERVER)
+    .plugin(Heartbeat)
+    .build()
+    .await?;
+```
+
+`plugin` may be called as many times as you like.
+
+## The Hooks
+
+| Method | Default | What it is for |
+|---|---|---|
+| `name` | none, required | What logs and errors call the plugin |
+| `requires_background` | `false` | Refusing a host where it could not work |
+| `routes` | `None` | Routes beside the API |
+| `layer` | the router unchanged | Seeing, refusing or changing every request |
+| `init` | `Ok(())` | Refusing to start when something it needs is missing |
+| `background` | `None` | Work done for as long as the server runs |
+| `on_reload` | does nothing | Hearing that the schema cache was reloaded |
+
+`Builder::build` calls them in this order: `name`, `requires_background` and
+`routes` before it connects to anything; `init` for every plugin once the
+database is connected and the schema cache loaded; then `background`; and
+`layer` last, around the finished router. `on_reload` comes later, whenever
+there is a reload.
+
+### `name`
+
+Unique among the plugins of one application, and not empty. `build()` returns
+an error for two plugins of one name.
+
+### `routes`
+
+A prefix and a router. The prefix follows [the rules for
+`nest`](./custom-routes.md#prefixes), and is checked against the server's own
+paths, your nests and every other plugin's routes. The router is served as a
+nested one is: the same CORS policy, body limit, `OPTIONS` handling and shared
+`Arc<AppState>`.
+
+A plugin's handler is an ordinary handler, so it can take the caller as a
+[`User`](./custom-routes.md#running-as-the-caller) and run queries as them.
+
+### `layer`
+
+Given the whole application as a `Router`, and returns it wrapped. This is the
+rate limit's:
+
+```rust
+fn layer(&self, router: Router) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        Enforcer::new(self.limiter.clone()),
+        enforce,
+    ))
+}
+```
+
+It is outside everything the server serves and the server's own layers, so it
+sees each request as it arrived, before the CORS policy and before the token is
+verified. Of several plugins with a layer, the one added last is the outermost;
+a layer given to `Builder::layer` is outside all of them, wherever in the chain
+it was given.
+
+For something only the plugin's own routes need, put the layer on the router
+that `routes` returns instead.
+
+### `init`
+
+Called once, after the database is connected and the schema cache is loaded,
+and before anything is served. It is for what a constructor cannot know: that
+the tables the plugin needs are there, that the server may read them. An error
+stops `build()`, which returns it with the plugin's name in front:
+
+```rust
+use postrust_server::plugin::{Init, Plugin, PluginContext};
+
+struct Outbox;
+
+impl Plugin for Outbox {
+    fn name(&self) -> &'static str {
+        "outbox"
+    }
+
+    fn init<'a>(&'a self, ctx: &'a PluginContext) -> Init<'a> {
+        Box::pin(async move {
+            // No rows wanted: this fails if the table is missing, or may not
+            // be read by the role the server connects as.
+            sqlx::query("SELECT 1 FROM app.outbox LIMIT 0")
+                .execute(&ctx.state.pool)
+                .await?;
+            Ok(())
+        })
+    }
+}
+```
+
+It is called on every host, Lambda included, one plugin after another in the
+order they were added. No plugin's background task starts until every `init`
+has succeeded. The server does not listen until it returns, so check something
+and return; work that takes a while belongs in `background`.
+
+A setting that can be checked without the database is better refused by your
+own constructor, or in `main`, before there is a builder at all.
+
+### `background`
+
+Called once, after the database is connected and the schema cache is loaded.
+It returns a future, which the server spawns:
+
+- one that returns is finished, and is not started again;
+- one that panics is not restarted either, so handle errors inside your loop.
+  In a build that unwinds the panic takes down only the task; the published
+  binaries are built with `panic = "abort"`, where it takes the process;
+- either way of stopping is logged under the plugin's name;
+- nothing tells it that the server is stopping; see [Stopping](#stopping).
+
+It is given a `PluginContext`, whose `state` is the shared `AppState` (the
+pool, the schema cache, the configuration) and whose `host` is what you gave
+the builder. The pool connects as the authenticator role, and a background
+task has no caller: its queries run with every grant that role has.
+
+### `on_reload`
+
+See [Schema Reloads](#schema-reloads).
+
+## Hosts Without Background Work
+
+A server process (`Host::SERVER`) runs background tasks. AWS Lambda
+(`Host::LAMBDA`) freezes a function between invocations, so there they are not
+started. What that means for a plugin is its own to say:
+
+- `requires_background` returning `false`, the default: the plugin is accepted
+  on Lambda, its `init` is run, its routes and layer are served, and
+  `background` and `on_reload` are never called.
+- `requires_background` returning `true`: `build()` returns an error on Lambda,
+  naming the plugin, before connecting to anything.
+
+Return `true` when the plugin is wrong, and not merely less useful, without its
+task. A plugin that is accepted and never runs is found out from the events it
+did not deliver.
+
+## Stopping
+
+There is no shutdown hook. Nothing tells a plugin that the server is stopping,
+because nothing tells the server: it ends with its process, and a background
+task ends with it, at whatever `.await` it had reached.
+
+So a task must be one that can be cut off anywhere. Work that has to survive
+that belongs in the database, not in the task's memory:
+
+- keep each piece of work as a row, and mark it done only once it is done;
+- claim a row under a lease, a time after which the claim no longer counts,
+  rather than with a flag. A flag set by a process that has since died is never
+  cleared; a lease runs out, and another process takes the row;
+- expect a piece of work to be done twice now and then, when a process dies
+  between doing it and saying so, and make that harmless.
+
+This is no more than a crash or a lost machine asks for already. The rate limit
+needs none of it: its counters may be forgotten.
+
+## Schema Reloads
+
+The schema cache is reloaded on `NOTIFY` when `db_channel_enabled` is on. A
+plugin that keeps something derived from the cache can hear of it in two ways.
+
+`on_reload` is called after each successful reload, one plugin after another in
+the order they were added. It is not `async` and should not block: note that
+something changed, and return. A panic in it is logged and the other plugins
+still hear of the reload, in a build that unwinds; with `panic = "abort"`, as in
+the published binaries, it takes the process.
+
+```rust
+use postrust_server::plugin::{Plugin, PluginContext};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct TableList {
+    stale: AtomicBool,
+}
+
+impl Plugin for TableList {
+    fn name(&self) -> &'static str {
+        "table-list"
+    }
+
+    fn on_reload(&self, _ctx: &PluginContext) {
+        self.stale.store(true, Ordering::Release);
+    }
+}
+```
+
+A background task that is already a loop can wait for `ctx.reloaded()` beside
+whatever else it waits for:
+
+```rust
+use postrust_server::plugin::{BackgroundTask, Plugin, PluginContext};
+use std::time::Duration;
+
+struct TableCount;
+
+impl Plugin for TableCount {
+    fn name(&self) -> &'static str {
+        "table-count"
+    }
+
+    fn background(&self, mut ctx: PluginContext) -> Option<BackgroundTask> {
+        Some(Box::pin(async move {
+            let mut ticks = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = ticks.tick() => {}
+                    _ = ctx.reloaded() => tracing::info!("schema reloaded"),
+                }
+                let tables = ctx.state.schema_cache().await.tables.len();
+                tracing::info!("{tables} tables");
+            }
+        }))
+    }
+}
+```
+
+Reloads are counted, not queued: two in quick succession may be seen as one.
+That is right for "read the cache again" and wrong for anything that needs each
+one. With `db_channel_enabled` off, neither ever fires.
+
+## Walkthrough: a Rate Limit
+
+[`examples/plugin-rate-limit`](../examples/plugin-rate-limit) lets each client
+make so many requests in a window of time and answers the rest with 429. It is
+teaching material rather than a production limiter: the counters are in one
+process's memory, so a restart forgets them, and three replicas allow three
+times the limit.
+
+```
+src/
+├── main.rs      → Configuration, and the Builder
+├── plugin.rs    → The plugin: its layer, status route and background task
+├── layer.rs     → The middleware: sees every request, answers 429
+└── limiter.rs   → The counting, with no HTTP in it
+```
+
+Try it with a small limit:
+
+```bash
+export PGRST_DB_URI=postgres://...
+export RATE_LIMIT_REQUESTS=5 RATE_LIMIT_WINDOW_SECS=30
+cargo run --manifest-path examples/plugin-rate-limit/Cargo.toml
+
+curl localhost:3000/_/rate-limit
+for i in 1 2 3 4 5 6; do curl -i localhost:3000/api; done
+```
+
+The status request is counted like any other, so the fifth request of the loop
+is the first one refused, with a `Retry-After` header saying how many seconds
+are left of the window.
+
+### One plugin, three parts
+
+Counting has to happen in front of the whole API, which is a layer's place.
+The totals are read from a route, and old counters are evicted by a background
+task. All three use the same counters, so the plugin owns them:
+
+```rust
+pub struct RateLimit {
+    limiter: Arc<Limiter>,
+}
+
+impl RateLimit {
+    pub fn new(limit: u32, window: Duration) -> Self {
+        RateLimit {
+            limiter: Arc::new(Limiter::new(limit, window, MAX_CLIENTS)),
+        }
+    }
+}
+```
+
+and `main` adds the whole of it with one call:
+
+```rust
+let app = Builder::new(config, Host::SERVER)
+    .plugin(RateLimit::new(limit, window))
+    .build()
+    .await?;
+```
+
+There is no way to add the status route without the limit it reports on, or the
+limit without its housekeeping. It has no `init`: it needs nothing of the
+database, and `main` has already refused a limit that is not a whole number
+above zero.
+
+### The layer
+
+`Plugin::layer`, shown [above](#layer), wraps the application in this
+middleware:
+
+```rust
+pub async fn enforce(State(enforcer): State<Enforcer>, request: Request, next: Next) -> Response {
+    if PROBES.contains(&request.uri().path()) {
+        return next.run(request).await;
+    }
+    let key = enforcer.key(&request);
+    match enforcer.limiter.check(key, Instant::now()) {
+        Decision::Allowed => next.run(request).await,
+        Decision::Refused { retry_after } => too_many_requests(retry_after),
+    }
+}
+```
+
+A plugin's layer is outside everything the server does, which has
+consequences the example deals with or points out:
+
+- **It sees health checks.** They are let through uncounted: an orchestrator
+  refused its probe restarts a server that is only busy.
+- **It is outside the CORS policy.** A 429 carries no CORS headers, so a
+  browser on another origin reports a network error, and preflight requests are
+  counted too.
+- **It runs before the token is verified.** The role and claims are not
+  available, so a client is told apart by a hash of its `Authorization` header,
+  or by its address when it sends none.
+
+That last one limits what the example protects against. A client that sends a
+different made-up token each time gets a new window each time. The number of
+windows is capped, so this cannot exhaust memory, and once the cap is reached
+every newcomer shares one window -- which also means such a client can use up
+the share of honest newcomers. Behind a reverse proxy, the address is the
+proxy's, so everybody without a token is one client.
+
+The address is there only because `main` serves the router with it:
+
+```rust
+let service = app
+    .router
+    .into_make_service_with_connect_info::<SocketAddr>();
+axum::serve(listener, service).await?;
+```
+
+### The status route and the eviction
+
+`routes` serves the totals at `/_/rate-limit`, beside the built-in
+`/_/health`:
+
+```rust
+fn routes(&self) -> Option<(String, Router<Arc<AppState>>)> {
+    let limiter = self.limiter.clone();
+    let status = move || async move { Json(status(&limiter)) };
+    Some((
+        "/_/rate-limit".to_string(),
+        Router::new().route("/", get(status)),
+    ))
+}
+```
+
+From a run with a limit of 3 every 5 seconds:
+
+```json
+{"allowed":4,"clients":2,"limit":3,"refused":2,"window_seconds":5}
+```
+
+Anybody who can reach the API can read it, so it reports totals and nothing
+about any one client.
+
+`background` evicts the windows that have ended:
+
+```rust
+fn background(&self, _ctx: PluginContext) -> Option<BackgroundTask> {
+    let limiter = self.limiter.clone();
+    Some(Box::pin(async move {
+        let mut ticks = tokio::time::interval(limiter.window());
+        loop {
+            ticks.tick().await;
+            let evicted = limiter.evict_stale(Instant::now());
+            tracing::debug!("Rate limit: evicted {evicted} stale client(s)");
+        }
+    }))
+}
+```
+
+Without it the limiter would reach its cap and stay there, with every new
+client sharing one window. So `requires_background` returns `true`, and the
+plugin is refused on a host that would never run the task.
+
+### Testing it
+
+`Limiter::check` and `Limiter::evict_stale` are given the time rather than
+reading the clock, so the tests move it forward by adding to an `Instant` and
+nothing sleeps. The layer's tests give a bare `Router` to the plugin's own
+`layer`, send it requests with `tower::ServiceExt::oneshot`, and need no
+database.
+
+## What a Plugin Is Not
+
+**Not loaded at run time.** There is no plugin directory and no setting that
+turns one on. Adding a plugin means building a binary, and the stock `postrust`
+binary takes none.
+
+**Not where access to tables is decided.** What a role may see is settled by
+the database and where the GraphQL schema is built, from a cache already
+reduced to that role. A plugin runs beside that rather than inside it. A binary
+built without some plugin must not be one that serves more than it should.
+
+**Not sandboxed.** A plugin holds the pool, as the authenticator. Treat one as
+code of your own: written or reviewed by you.
+
+## Not There Yet
+
+- There is no hook for extending the GraphQL schema: a plugin cannot add a
+  field, a type or a remote schema.
+- There is no hook for reading a verified request's claims. A plugin's own
+  routes can take a `User`, but neither a plugin nor a layer is told who the
+  caller of a REST or GraphQL request turned out to be: a layer runs before the
+  token is verified. That is why the rate limit is not per role.
+- There is no shutdown signal, by design for now. See [Stopping](#stopping).
+
+## Next Steps
+
+- See [Custom Routes](./custom-routes.md) for handlers, `User` and `begin_as`
+- See [Deployment](./deployment.md) for building and deploying your own binary
+- See [Configuration](./configuration.md) for all available options

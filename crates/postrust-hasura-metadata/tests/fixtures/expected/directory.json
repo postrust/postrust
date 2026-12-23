@@ -1,0 +1,48 @@
+{
+  "functions": {
+    "public.publish": {
+      "exposed_as": "mutation",
+      "roles": [
+        "editor"
+      ]
+    }
+  },
+  "tables": {
+    "public.article": {
+      "declared_relationships": [
+        {
+          "name": "writer",
+          "to_one": true,
+          "using": "author_id"
+        }
+      ],
+      "permissions": {
+        "user": {
+          "select": {
+            "columns": [
+              "id",
+              "title"
+            ],
+            "filter": {
+              "author_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        }
+      }
+    },
+    "public.author": {
+      "columns": {
+        "id": "authorId"
+      },
+      "declared_relationships": [],
+      "name": "Authors",
+      "permissions": {}
+    },
+    "public.inline": {
+      "declared_relationships": [],
+      "permissions": {}
+    }
+  }
+}

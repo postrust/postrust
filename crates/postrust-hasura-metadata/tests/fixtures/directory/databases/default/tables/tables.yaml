@@ -1,0 +1,5 @@
+- "!include public_article.yaml"
+- "!include public_author.yaml"
+- table:
+    name: inline
+    schema: public

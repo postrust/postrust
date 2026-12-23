@@ -29,6 +29,7 @@ mod jwks;
 pub mod lenient_uri;
 #[cfg(feature = "otel")]
 pub mod otel;
+pub mod plugin;
 pub mod state;
 pub mod telemetry;
 mod user;
@@ -39,6 +40,7 @@ pub mod admin;
 pub use app::handle_request;
 pub use build::{build, App, Builder, Host, RESERVED_PREFIXES};
 pub use error::Error;
+pub use plugin::{Plugin, PluginContext};
 pub use state::{AppState, TxOptions};
 pub use user::User;
 

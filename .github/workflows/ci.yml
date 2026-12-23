@@ -61,6 +61,16 @@ jobs:
           cargo clippy --manifest-path examples/custom-routes/Cargo.toml --target-dir target \
             --all-targets -- -D warnings
 
+      # Outside the workspace too, and the documented way to write a plugin.
+      # Its tests are run as well: they send requests to a bare router, so
+      # they need no database, and nothing else would run them.
+      - name: Format, clippy and test (examples/plugin-rate-limit)
+        run: |
+          cargo fmt --manifest-path examples/plugin-rate-limit/Cargo.toml -- --check
+          cargo clippy --manifest-path examples/plugin-rate-limit/Cargo.toml --target-dir target \
+            --all-targets -- -D warnings
+          cargo test --manifest-path examples/plugin-rate-limit/Cargo.toml --target-dir target
+
   msrv:
     name: MSRV (1.94)
     runs-on: ubuntu-latest

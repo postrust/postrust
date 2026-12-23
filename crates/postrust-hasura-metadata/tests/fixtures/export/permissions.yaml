@@ -1,0 +1,46 @@
+version: 3
+sources:
+  - name: default
+    kind: postgres
+    tables:
+      - table:
+          schema: public
+          name: article
+        select_permissions:
+          - role: user
+            permission:
+              columns: [id, title]
+              filter:
+                _or:
+                  - author_id: {_eq: X-Hasura-User-Id}
+                  - is_published: {_eq: true}
+              limit: 10
+              allow_aggregations: true
+              computed_fields: [get_articles]
+              query_root_fields: [select]
+              subscription_root_fields: []
+          - role: anonymous
+            permission:
+              columns: "*"
+              filter: {is_published: true}
+        insert_permissions:
+          - role: user
+            permission:
+              check: {author_id: X-Hasura-User-Id}
+              set: {author_id: X-Hasura-User-Id}
+              backend_only: false
+              allow_upsert: true
+              validate_input: {type: http}
+        update_permissions:
+          - role: user
+            permission:
+              columns: [title]
+              filter: {}
+              check: null
+        delete_permissions:
+          - role: user
+            permission:
+              filter: {is_published: false}
+      - table:
+          schema: public
+          name: secret
