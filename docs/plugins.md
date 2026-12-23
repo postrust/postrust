@@ -537,8 +537,11 @@ code of your own: written or reviewed by you.
 ## Not There Yet
 
 - A plugin can add GraphQL root fields ([`graphql`](#graphql)), and that is
-  the hook remote schemas will be built on, but there is no remote schema
-  plugin yet, and no way to add a field to a table's type or a subscription.
+  what `crates/postrust-remote-schema` is built on (see its README), but
+  there is no way to add a field to a table's type or a subscription.
+- A resolver a plugin adds cannot read the client's request headers, a plugin
+  cannot ask for the GraphQL schema to be rebuilt, and a clash between an
+  extension and the schema is logged and not a reason to refuse start-up.
 - There is no hook for reading a verified request's claims. A plugin's own
   routes can take a `User`, but neither a plugin nor a layer is told who the
   caller of a REST or GraphQL request turned out to be: a layer runs before the

@@ -58,6 +58,11 @@ pub struct SchemaConfig {
     pub enable_federation: bool,
     /// Namespace applied to generated table types and root fields.
     pub type_prefix: Option<String>,
+    /// Whether the schema nobody's permissions narrow is reduced to the
+    /// tables [`names`](Self::names) mentions, as Hasura serves only what it
+    /// tracks. Off by default: every table of the exposed schemas is served
+    /// to an administrator. See [`crate::role::tracked`].
+    pub tracked_only: bool,
     /// Root fields added by something other than the database. Empty by
     /// default. See [`crate::extension`] for what one may and may not do.
     pub extensions: crate::extension::Extensions,
@@ -83,6 +88,7 @@ impl Default for SchemaConfig {
             max_rows: None,
             enable_federation: false,
             type_prefix: None,
+            tracked_only: false,
             extensions: crate::extension::Extensions::default(),
             role: None,
         }

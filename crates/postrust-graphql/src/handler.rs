@@ -254,6 +254,18 @@ fn build_ungranted_schema(
     .ok()
 }
 
+/// The cache the unrestricted schema is built from: all of it, or only the
+/// tables the document names where the configuration asks for that.
+fn unrestricted_view<'a>(
+    cache: &'a SchemaCache,
+    config: &SchemaConfig,
+) -> std::borrow::Cow<'a, SchemaCache> {
+    match config.tracked_only {
+        true => std::borrow::Cow::Owned(crate::role::tracked(cache, &config.names)),
+        false => std::borrow::Cow::Borrowed(cache),
+    }
+}
+
 impl GraphQLState {
     /// Create new GraphQL state from schema cache.
     pub fn new(
@@ -261,15 +273,16 @@ impl GraphQLState {
         schema_cache: Arc<SchemaCache>,
         config: SchemaConfig,
     ) -> Result<Self, GraphQLError> {
-        let generated_schema = build_schema(&schema_cache, &config);
+        let unrestricted = unrestricted_view(&schema_cache, &config);
+        let generated_schema = build_schema(&unrestricted, &config);
         let subscription_fields = if config.enable_subscriptions {
-            generate_subscription_fields(&schema_cache, &generated_schema)
+            generate_subscription_fields(&unrestricted, &generated_schema)
         } else {
             Vec::new()
         };
         let schema = build_dynamic_schema(
             &generated_schema,
-            &schema_cache,
+            &unrestricted,
             if config.enable_subscriptions {
                 Some(subscription_fields.as_slice())
             } else {
@@ -338,15 +351,16 @@ impl GraphQLState {
     pub fn rebuild(&mut self) -> Result<(), GraphQLError> {
         self.role_schemas = build_role_schemas(&self.schema_cache, &self.config)?;
         self.ungranted_schema = build_ungranted_schema(&self.schema_cache, &self.config);
-        self.generated_schema = build_schema(&self.schema_cache, &self.config);
+        let unrestricted = unrestricted_view(&self.schema_cache, &self.config);
+        self.generated_schema = build_schema(&unrestricted, &self.config);
         self.subscription_fields = if self.config.enable_subscriptions {
-            generate_subscription_fields(&self.schema_cache, &self.generated_schema)
+            generate_subscription_fields(&unrestricted, &self.generated_schema)
         } else {
             Vec::new()
         };
         self.schema = build_dynamic_schema(
             &self.generated_schema,
-            &self.schema_cache,
+            &unrestricted,
             if self.config.enable_subscriptions {
                 Some(self.subscription_fields.as_slice())
             } else {
@@ -12142,6 +12156,43 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
         );
+    }
+
+    /// With `tracked_only`, the schema nobody's permissions narrow has only
+    /// the tables the document names, and no relationship to one it does not.
+    #[tokio::test]
+    async fn tracked_only_leaves_out_what_the_document_does_not_name() {
+        let mut cache = create_test_schema_cache();
+        add_test_table(&mut cache, "posts");
+        add_test_posts_relationship(&mut cache);
+        let cache = Arc::new(cache);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/nowhere")
+            .unwrap();
+        let state = |tracked_only| {
+            let config = SchemaConfig {
+                names: crate::names::NameOverrides::parse(r#"{"tables": {"public.users": {}}}"#)
+                    .expect("the document parses"),
+                tracked_only,
+                ..SchemaConfig::default()
+            };
+            GraphQLState::new(pool.clone(), cache.clone(), config).expect("the state builds")
+        };
+
+        let sdl = state(false).schema.sdl();
+        assert!(
+            sdl.contains("type posts") && sdl.contains("posts("),
+            "{sdl}"
+        );
+
+        let tracked = state(true);
+        let sdl = tracked.schema.sdl();
+        assert!(sdl.contains("type users"), "{sdl}");
+        assert!(!sdl.contains("posts"), "{sdl}");
+        // An administrator is answered from this schema like anyone else.
+        let schema = tracked.schema_for(Some("admin"), false).expect("a schema");
+        assert!(!schema.execute("{ posts { id } }").await.errors.is_empty());
+        assert!(schema.execute("{ __typename }").await.errors.is_empty());
     }
 
     // ============================================================================

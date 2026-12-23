@@ -568,6 +568,7 @@ nothing depends on time. See [Realtime](./realtime.md).
 |----------|-------------|---------|
 | `PGRST_GRAPHQL_METADATA` | Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; and Apollo Federation table metadata. A JSON document, or a path to a file holding one. Also read as `PGRST_GRAPHQL_NAMES`, which is what it was called when names were all it carried. | unset (every name derived, no permission layer) |
 | `PGRST_GRAPHQL_HASURA_METADATA` | Hasura's own metadata, translated at start-up into the document above: a path to an export or to a metadata directory, or `database` for `hdb_catalog.hdb_metadata`. Needs a build with the `hasura-metadata` feature, and cannot be set beside `PGRST_GRAPHQL_METADATA`. See [Reading Hasura metadata directly](#reading-hasura-metadata-directly). | unset |
+| `PGRST_GRAPHQL_TRACKED_ONLY` | Serve an administrator only the tables the GraphQL metadata names, as Hasura serves only tracked tables. Needs a metadata document. | `false` |
 | `PGRST_GRAPHQL_HASURA_METADATA_STRICT` | Refuse to start, or to accept a reload, when the Hasura metadata asks for something this server does not enforce. | `false` |
 | `PGRST_GRAPHQL_FEDERATION` | Expose this GraphQL API as an Apollo Federation subgraph, adding `_service`, `_entities` and Federation SDL. | `false` |
 | `PGRST_GRAPHQL_TYPE_PREFIX` | Prefix generated table types and root fields, useful when several Postrust subgraphs are composed together. Shared Federation entities keep their unprefixed object type. | unset |
@@ -896,6 +897,14 @@ Four things to know:
 - **Or refused.** `PGRST_GRAPHQL_HASURA_METADATA_STRICT=true` makes any such
   warning a reason not to start, and lists them. For a deployment that would
   rather not serve than serve more than Hasura did.
+- **An administrator still sees every table**, tracked or not, unless
+  `PGRST_GRAPHQL_TRACKED_ONLY=true`. With it, the schema an administrator is
+  answered from (and everyone, where the metadata has no permissions) holds
+  only the tables the metadata names, with whichever document it came from.
+  A relationship to a table left out goes with it, and so does a function
+  returning its rows. It is about GraphQL only: REST serves what the
+  database's grants allow. The server does not start with the setting on and
+  no table named.
 - **It is read again on a reload.** `NOTIFY pgrst, 'reload schema'` re-reads
   the metadata along with the schema, so a permission changed in it takes a
   notification and not a restart; that needs `PGRST_DB_CHANNEL_ENABLED`, and a

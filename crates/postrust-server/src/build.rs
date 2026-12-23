@@ -554,6 +554,10 @@ async fn assemble(
         graphql_config.exposed_schemas = config.db_schemas.clone();
         graphql_config.enum_values = graphql_enum_values;
         graphql_config.names = graphql_names;
+        graphql_config.tracked_only = graphql_tracked_only();
+        if graphql_config.tracked_only {
+            info!("GraphQL serves only the tables the metadata names ({TRACKED_ONLY_VAR})");
+        }
         // After `init`, which `start` above ran: an extension is asked for
         // what it read there.
         for plugin in &graphql_plugins {
@@ -1680,10 +1684,22 @@ async fn load_graphql_names(
             .find_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     };
     let Some((var, value)) = found else {
+        if graphql_tracked_only() {
+            anyhow::bail!(
+                "{TRACKED_ONLY_VAR} is set and there is no metadata to say which tables                  are tracked; set PGRST_GRAPHQL_METADATA or {HASURA_METADATA_VAR}"
+            );
+        }
         return Ok(postrust_graphql::names::NameOverrides::default());
     };
     let names = postrust_graphql::names::NameOverrides::parse(&value)
         .map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
+    // A document that names no table would serve nothing to anyone, which is
+    // more likely a document that was emptied by mistake than one meant.
+    if graphql_tracked_only() && names.tracks_nothing() {
+        anyhow::bail!(
+            "{var}: {TRACKED_ONLY_VAR} is set and the document names no table, so nothing              would be served"
+        );
+    }
     if !announce {
         return Ok(names);
     }
@@ -1712,6 +1728,20 @@ async fn load_graphql_names(
         }
     }
     Ok(names)
+}
+
+/// Serve an administrator only the tables the metadata names, as Hasura
+/// serves only what it tracks.
+#[cfg(feature = "graphql")]
+const TRACKED_ONLY_VAR: &str = "PGRST_GRAPHQL_TRACKED_ONLY";
+
+/// Whether `PGRST_GRAPHQL_TRACKED_ONLY` asks for that. Anything but a plain
+/// yes is no, as for the other boolean settings.
+#[cfg(feature = "graphql")]
+fn graphql_tracked_only() -> bool {
+    std::env::var(TRACKED_ONLY_VAR)
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false)
 }
 
 /// Hasura's own metadata, read where it is and translated into the document

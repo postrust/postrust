@@ -718,6 +718,11 @@ impl NameOverrides {
         self.tables.is_empty() && self.functions.is_empty()
     }
 
+    /// Whether the document names no table, whatever it says of functions.
+    pub fn tracks_nothing(&self) -> bool {
+        self.tables.is_empty()
+    }
+
     /// Which root a function was placed on, if metadata said.
     ///
     /// `query` or `mutation`. Reflection places a function by its volatility,
@@ -759,6 +764,13 @@ impl NameOverrides {
     /// How many functions were placed, for the same line.
     pub fn placed_functions(&self) -> usize {
         self.functions.len()
+    }
+
+    /// Whether the document names this table at all: what Hasura calls a
+    /// tracked table. Naming it grants nothing; it says the table is part of
+    /// the API.
+    pub fn tracks(&self, schema: &str, table: &str) -> bool {
+        self.table(schema, table).is_some()
     }
 
     fn table(&self, schema: &str, table: &str) -> Option<&TableNames> {

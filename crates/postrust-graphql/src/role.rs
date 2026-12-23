@@ -229,6 +229,32 @@ pub fn cache_for_role(
     view
 }
 
+/// Reduce a schema cache to the tables the document names.
+///
+/// For the schema nobody's permissions narrow -- an administrator's, and
+/// everyone's where the document has no permissions. Hasura serves only the
+/// tables it tracks, to an administrator as to anyone, and a project moved
+/// from it can have tables in the same schema that were never meant to be
+/// served. A role's own schema needs none of this: a role is granted nothing
+/// on a table the document does not name.
+///
+/// Tables only. A function is kept, and one that returns the rows of a table
+/// that has gone has no type to answer with, so its field goes with the
+/// table.
+pub fn tracked(cache: &SchemaCache, names: &NameOverrides) -> SchemaCache {
+    let mut view = cache.clone();
+    view.tables
+        .retain(|_, table| names.tracks(&table.schema, &table.name));
+    view.relationships.retain(|(source, _), links| {
+        if !view.tables.contains_key(source) {
+            return false;
+        }
+        links.retain(|link| view.tables.contains_key(link.foreign_table()));
+        !links.is_empty()
+    });
+    view
+}
+
 /// Whether this role can read anything of this table at all.
 ///
 /// The question a relationship target has to answer, and the question that

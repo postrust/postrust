@@ -46,6 +46,16 @@ releases are described by their tags and the pull requests behind them.
   columns every parent grants and a warning says what was withheld: the
   result is never looser than Hasura's. The Python converter still only warns
   about inherited roles.
+- **Remote schemas**, in the new unpublished `postrust-remote-schema` crate,
+  a plugin: another GraphQL server's query and mutation fields appear in this
+  server's schema and are forwarded to it, with an optional type prefix,
+  suffix and namespace. For an administrator only unless roles are listed.
+  No client header and no session variable is forwarded; redirects are not
+  followed; answers are bounded in time and size. No subscriptions, remote
+  relationships or per-role subsets of the remote's schema.
+- **`PGRST_GRAPHQL_TRACKED_ONLY`** serves an administrator only the tables
+  the GraphQL metadata names, as Hasura serves only what it tracks. Off by
+  default.
 - **`query_root_fields` and `subscription_root_fields`** on a select
   permission are honoured: a root field left out is absent from that role's
   schema. With federation on, a role without `select_by_pk` on the query root

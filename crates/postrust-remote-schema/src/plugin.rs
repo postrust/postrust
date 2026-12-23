@@ -1,0 +1,321 @@
+//! The plugin a binary adds.
+
+use crate::client::{self, Endpoint, Failure};
+use crate::config::{ConfigError, RemoteSchema};
+use crate::introspection::{self, Model};
+use crate::types;
+use postrust_server::graphql::{SchemaExtender, SchemaExtension, Scope};
+use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// How long to wait before asking a remote that was not there again: at
+/// first, and at most.
+const RETRY: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(5 * 60));
+
+/// Why a remote's fields could not be added.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RemoteSchemaError {
+    /// The introspection query was not answered.
+    #[error("remote schema {remote:?} could not be introspected: it {reason}")]
+    Introspection {
+        /// The remote.
+        remote: String,
+        /// What happened.
+        reason: String,
+    },
+
+    /// It was answered with a schema that cannot be served.
+    #[error("remote schema {remote:?} cannot be served: {reason}")]
+    Schema {
+        /// The remote.
+        remote: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// Two remotes have a name in common.
+    #[error(
+        "remote schemas {first:?} and {second:?} both have {name}; give one of them a type \
+         prefix and a namespace"
+    )]
+    Clash {
+        /// The one that has it already.
+        first: String,
+        /// The one that would add it again.
+        second: String,
+        /// What they share.
+        name: String,
+    },
+}
+
+/// One remote: how it is configured, how it is reached, and what it has.
+pub(crate) struct Remote {
+    pub(crate) config: RemoteSchema,
+    pub(crate) endpoint: Endpoint,
+    /// Empty until the remote has been introspected.
+    model: OnceLock<Arc<Model>>,
+}
+
+impl Remote {
+    pub(crate) fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    /// Ask the remote for its schema and check it, without keeping it.
+    async fn introspect(self: &Arc<Self>) -> Result<Arc<Model>, RemoteSchemaError> {
+        let unusable = |reason| RemoteSchemaError::Schema {
+            remote: self.name().to_string(),
+            reason,
+        };
+        let data = self
+            .endpoint
+            .execute(introspection::QUERY, Map::new())
+            .await
+            .map_err(|failure: Failure| {
+                let detail = failure.detail();
+                RemoteSchemaError::Introspection {
+                    remote: self.name().to_string(),
+                    reason: match detail.is_empty() {
+                        true => failure.to_string(),
+                        false => format!("{failure}: {detail}"),
+                    },
+                }
+            })?;
+        let model = Model::read(Value::Object(data), &self.config).map_err(unusable)?;
+        let model = Arc::new(model);
+        types::check(self, &model).map_err(unusable)?;
+        Ok(model)
+    }
+}
+
+/// Remote schemas, as a [`Plugin`].
+///
+/// ```no_run
+/// # async fn run() -> anyhow::Result<()> {
+/// use postrust_remote_schema::{RemoteSchema, RemoteSchemas};
+/// use postrust_server::{Builder, Host};
+///
+/// let config = postrust_core::AppConfig::try_from_env()?;
+/// let remotes = RemoteSchemas::new([
+///     RemoteSchema::new("countries", "https://countries.example.com/graphql")
+///         .type_prefix("Countries_")
+///         .roles(["user"]),
+/// ])?;
+/// let app = Builder::new(config, Host::SERVER)
+///     .plugin(remotes)
+///     .build()
+///     .await?;
+/// # let _ = app;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Each remote is introspected once, when the application is built, which
+/// fails if one cannot be, unless it was configured with
+/// [`RemoteSchema::start_without_it`]. A change to a remote's schema is seen
+/// on a restart.
+///
+/// # Who may use a remote
+///
+/// An administrator, and the roles given to [`RemoteSchema::roles`]. Nobody
+/// else, unless [`RemoteSchema::public`] says so.
+///
+/// On a server **with no permission document** everybody is answered from one
+/// schema, so everybody can *see* a remote's fields there. Using one still
+/// takes a caller the server knows as an administrator or as one of the roles
+/// given: anyone else is refused before the remote is asked.
+pub struct RemoteSchemas {
+    remotes: Remotes,
+}
+
+impl RemoteSchemas {
+    /// Serve these remotes' fields.
+    ///
+    /// Fails on a remote that is not configured correctly, and on one naming
+    /// an environment variable that is not set. Nothing is sent yet.
+    pub fn new(remotes: impl IntoIterator<Item = RemoteSchema>) -> Result<Self, ConfigError> {
+        let client = client::http_client()?;
+        let mut seen = HashSet::new();
+        let remotes = remotes
+            .into_iter()
+            .map(|config| {
+                let endpoint = Endpoint::new(client.clone(), &config)?;
+                if !seen.insert(config.name.clone()) {
+                    return Err(ConfigError::DuplicateName(config.name));
+                }
+                Ok(Arc::new(Remote {
+                    config,
+                    endpoint,
+                    model: OnceLock::new(),
+                }))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // The server puts this in front of a clash it finds, and is the only
+        // one to find a clash with a table. So it says which remotes, and
+        // what to do.
+        let names: Vec<&str> = remotes.iter().map(|remote| remote.name()).collect();
+        let label = format!(
+            "remote schema {} (where a name is taken, give the remote a type_prefix or a \
+             namespace)",
+            names.join(", ")
+        );
+        Ok(RemoteSchemas {
+            remotes: Remotes {
+                all: remotes.into(),
+                label: label.into(),
+                adding: Arc::default(),
+            },
+        })
+    }
+
+    /// Introspect every remote.
+    pub(crate) async fn load(&self) -> Result<(), RemoteSchemaError> {
+        let remotes = &self.remotes;
+        let asked = remotes.all.iter().map(|remote| remote.introspect());
+        let answers = futures::future::join_all(asked).await;
+        for (remote, answer) in remotes.all.iter().zip(answers) {
+            match answer {
+                Ok(model) => remotes.add(remote, model)?,
+                Err(e) if remote.config.optional => {
+                    tracing::warn!("{e}. Starting without it");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extension(&self) -> Arc<dyn SchemaExtension> {
+        Arc::new(self.remotes.clone())
+    }
+
+    /// Ask the remotes that are missing until each has answered.
+    pub(crate) async fn retry(remotes: Remotes, (first, most): (Duration, Duration)) {
+        let mut wait = first;
+        loop {
+            let missing = remotes.missing();
+            if missing.is_empty() {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(most);
+            for remote in missing {
+                let added = match remote.introspect().await {
+                    Ok(model) => remotes.add(&remote, model),
+                    Err(e) => Err(e),
+                };
+                match added {
+                    Ok(()) => tracing::info!(
+                        "Remote schema {:?} has answered. Its fields are served from the next \
+                         schema reload on",
+                        remote.name()
+                    ),
+                    Err(e) => tracing::warn!("{e}. Trying again"),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remotes(&self) -> Remotes {
+        self.remotes.clone()
+    }
+}
+
+/// The remotes, shared by the plugin, its background task and the schema.
+#[derive(Clone)]
+pub(crate) struct Remotes {
+    all: Arc<[Arc<Remote>]>,
+    label: Arc<str>,
+    /// Held while one is compared with the others and added.
+    adding: Arc<Mutex<()>>,
+}
+
+impl Remotes {
+    pub(crate) fn missing(&self) -> Vec<Arc<Remote>> {
+        self.all
+            .iter()
+            .filter(|remote| remote.model.get().is_none())
+            .cloned()
+            .collect()
+    }
+
+    /// Keep what a remote answered, if it shares no name with another.
+    ///
+    /// Compared here because an administrator's schema has every remote in it,
+    /// so two that clash would leave the server with no GraphQL at all.
+    fn add(&self, remote: &Arc<Remote>, model: Arc<Model>) -> Result<(), RemoteSchemaError> {
+        let _adding = self.adding.lock().unwrap_or_else(|e| e.into_inner());
+        let names: HashSet<String> = types::taken(remote, &model).into_iter().collect();
+        for other in self.all.iter() {
+            let Some(theirs) = other.model.get() else {
+                continue;
+            };
+            if let Some(name) = types::taken(other, theirs)
+                .into_iter()
+                .find(|name| names.contains(name))
+            {
+                return Err(RemoteSchemaError::Clash {
+                    first: other.name().to_string(),
+                    second: remote.name().to_string(),
+                    name,
+                });
+            }
+        }
+        if model.has_subscriptions {
+            tracing::info!(
+                "Remote schema {:?} has subscriptions, which are not served",
+                remote.name()
+            );
+        }
+        let _ = remote.model.set(model);
+        Ok(())
+    }
+}
+
+impl SchemaExtension for Remotes {
+    fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn extend(&self, scope: Scope<'_>, schema: &mut SchemaExtender) -> Result<(), String> {
+        for remote in self.all.iter() {
+            if let (true, Some(model)) = (remote.config.in_scope(scope.role), remote.model.get()) {
+                types::extend(remote, model, schema);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Plugin for RemoteSchemas {
+    fn name(&self) -> &'static str {
+        "remote-schemas"
+    }
+
+    fn init<'a>(&'a self, _ctx: &'a PluginContext) -> Init<'a> {
+        Box::pin(async move { Ok(self.load().await?) })
+    }
+
+    fn background(&self, _ctx: PluginContext) -> Option<BackgroundTask> {
+        if self.remotes.missing().is_empty() {
+            return None;
+        }
+        let remotes = self.remotes.clone();
+        Some(Box::pin(async move {
+            RemoteSchemas::retry(remotes, RETRY).await;
+            // The server warns of a background task that ends, as one that
+            // should not have. This one has done what it was for.
+            std::future::pending::<()>().await;
+        }))
+    }
+
+    fn graphql(&self) -> Option<Arc<dyn SchemaExtension>> {
+        Some(self.extension())
+    }
+}

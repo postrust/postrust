@@ -120,7 +120,82 @@ async fn metadata_is_read_or_the_server_does_not_start() {
         .unwrap();
 
     reloaded(&database_url, &pool).await;
+    tracked_only(&database_url, &pool).await;
     std::env::remove_var(VAR);
+
+    // Tracked-only with nothing to say what is tracked is refused.
+    std::env::set_var("PGRST_GRAPHQL_TRACKED_ONLY", "true");
+    let refused = start(&database_url).await.unwrap_err();
+    assert!(refused.contains("PGRST_GRAPHQL_TRACKED_ONLY"), "{refused}");
+    std::env::remove_var("PGRST_GRAPHQL_TRACKED_ONLY");
+}
+
+/// With `PGRST_GRAPHQL_TRACKED_ONLY`, an administrator is served the tables
+/// the metadata names and no others. Run after `reloaded`, which makes the role.
+async fn tracked_only(database_url: &str, pool: &sqlx::PgPool) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS public.{PROBE}, public.{PROBE}_untracked;
+         CREATE TABLE public.{PROBE} (id int PRIMARY KEY);
+         CREATE TABLE public.{PROBE}_untracked (id int PRIMARY KEY);
+         GRANT SELECT ON public.{PROBE}, public.{PROBE}_untracked TO {ROLE};"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let file = std::env::temp_dir().join(format!("{PROBE}-tracked-{}.json", std::process::id()));
+    std::fs::write(&file, metadata(true)).unwrap();
+    std::env::set_var(VAR, &file);
+
+    let as_admin = |tracked: bool| async move {
+        use tower::ServiceExt;
+        match tracked {
+            true => std::env::set_var("PGRST_GRAPHQL_TRACKED_ONLY", "true"),
+            false => std::env::remove_var("PGRST_GRAPHQL_TRACKED_ONLY"),
+        }
+        let mut config = AppConfig::default();
+        config.db_uri = database_url.to_string();
+        config.db_pool_size = 2;
+        config.hasura_admin_secret = Some(SECRET.to_string());
+        config.db_anon_role = Some(ROLE.to_string());
+        let app = Builder::new(config, Host::LAMBDA)
+            .build()
+            .await
+            .expect("build")
+            .router;
+        let mut answers = Vec::new();
+        for table in [PROBE.to_string(), format!("{PROBE}_untracked")] {
+            let body = serde_json::json!({"query": format!("{{ {table} {{ id }} }}")});
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/v1/graphql")
+                        .header("content-type", "application/json")
+                        .header("x-hasura-admin-secret", SECRET)
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            answers.push(answer.get("errors").is_none());
+        }
+        answers
+    };
+
+    assert_eq!(as_admin(false).await, [true, true]);
+    assert_eq!(as_admin(true).await, [true, false]);
+    let _ = std::fs::remove_file(&file);
+    std::env::remove_var("PGRST_GRAPHQL_TRACKED_ONLY");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE public.{PROBE}, public.{PROBE}_untracked"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// A table `user` may read, or may not.
