@@ -8,6 +8,7 @@
 //! ```sh
 //! python scripts/hasura-names.py --file $F/export/names.json > $F/expected/names.json
 //! python scripts/hasura-names.py --file $F/export/permissions.yaml > $F/expected/permissions.json
+//! python scripts/hasura-names.py --file $F/export/root_fields.yaml > $F/expected/root_fields.json
 //! python scripts/hasura-names.py --file $F/export/version2.json > $F/expected/version2.json
 //! python scripts/hasura-names.py --metadata-dir $F/directory > $F/expected/directory.json
 //! python scripts/hasura-names.py --commands $F/commands/1_schema.yaml \
@@ -69,10 +70,46 @@ fn a_yaml_export_with_permissions() {
     let converted = agrees(&metadata, "permissions");
     assert_eq!(
         places(&converted),
-        [
-            "public.article select_permissions[user]",
-            "public.article insert_permissions[user]",
-        ]
+        ["public.article insert_permissions[user]"]
+    );
+    // Of the two keys that insert carries and the document does not, only the
+    // one Hasura acts on is worth a warning.
+    let message = &converted.warnings[0].message;
+    assert!(message.contains("validate_input"), "{message}");
+    assert!(!message.contains("allow_upsert"), "{message}");
+}
+
+/// Absent, null, empty and listed each mean something, and have to arrive as
+/// they were written.
+#[test]
+fn an_export_with_root_fields_withheld() {
+    let metadata = source::from_export(&fixture("export/root_fields.yaml")).unwrap();
+    let converted = agrees(&metadata, "root_fields");
+    assert_eq!(converted.warnings, []);
+
+    let names = NameOverrides::parse(&converted.document.to_string()).unwrap();
+    let select = |role| {
+        let granted = names.permissions("public", "article", role).unwrap();
+        granted.select.as_ref().unwrap()
+    };
+    use postrust_graphql::names::{QueryRootField, SubscriptionRootField};
+    assert_eq!(select("everything").query_root_fields, None);
+    assert_eq!(select("null").query_root_fields, None);
+    assert_eq!(select("related_only").query_root_fields, Some(vec![]));
+    assert_eq!(
+        select("related_only").subscription_root_fields,
+        Some(vec![])
+    );
+    assert_eq!(
+        select("by_key").query_root_fields,
+        Some(vec![QueryRootField::SelectByPk])
+    );
+    assert_eq!(
+        select("by_key").subscription_root_fields,
+        Some(vec![
+            SubscriptionRootField::Select,
+            SubscriptionRootField::SelectStream
+        ])
     );
 }
 
@@ -113,6 +150,7 @@ fn the_expected_files_are_what_the_script_prints() {
     for (name, flag, inputs) in [
         ("names", "--file", vec!["export/names.json"]),
         ("permissions", "--file", vec!["export/permissions.yaml"]),
+        ("root_fields", "--file", vec!["export/root_fields.yaml"]),
         ("version2", "--file", vec!["export/version2.json"]),
         ("directory", "--metadata-dir", vec!["directory"]),
         (

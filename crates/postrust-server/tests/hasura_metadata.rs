@@ -105,9 +105,155 @@ async fn metadata_is_read_or_the_server_does_not_start() {
         .await
         .expect("metadata from the database");
 
-    std::env::remove_var(VAR);
+    // Strict: metadata asking for something this server does not enforce
+    // (here `validate_input`) is refused, and what it was is said.
+    std::env::set_var(VAR, fixture("export/permissions.yaml"));
+    std::env::set_var("PGRST_GRAPHQL_HASURA_METADATA_STRICT", "true");
+    let refused = start(&database_url).await.unwrap_err();
+    assert!(refused.contains("would not be enforced"), "{refused}");
+    assert!(refused.contains("validate_input"), "{refused}");
+    std::env::remove_var("PGRST_GRAPHQL_HASURA_METADATA_STRICT");
+
     sqlx::query("DROP SCHEMA hdb_catalog CASCADE")
         .execute(&pool)
+        .await
+        .unwrap();
+
+    reloaded(&database_url, &pool).await;
+    std::env::remove_var(VAR);
+}
+
+/// A table `user` may read, or may not.
+fn metadata(readable: bool) -> String {
+    let select = if readable {
+        r#""select_permissions": [{"role": "user", "permission": {"columns": "*", "filter": {}}}]"#
+    } else {
+        r#""select_permissions": []"#
+    };
+    format!(
+        r#"{{"version": 3, "sources": [{{"name": "default", "kind": "postgres", "tables": [
+            {{"table": {{"schema": "public", "name": "{PROBE}"}}, {select}}}
+        ]}}]}}"#
+    )
+}
+
+const PROBE: &str = "hasura_metadata_probe";
+const CHANNEL: &str = "hasura_metadata_test";
+/// The database role requests run as. The Hasura role `user` is not one: it
+/// decides which permissions apply, not who the transaction is.
+const ROLE: &str = "hasura_metadata_anon";
+const SECRET: &str = "hasura-metadata-test-secret";
+
+async fn as_user(app: &axum::Router) -> serde_json::Value {
+    use tower::ServiceExt;
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/v1/graphql")
+                .header("content-type", "application/json")
+                .header("x-hasura-admin-secret", SECRET)
+                .header("x-hasura-role", "user")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "query": format!("{{ {PROBE} {{ id }} }}") }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Notify until `user` is answered the way `wanted` says, or give up.
+async fn until(app: &axum::Router, pool: &sqlx::PgPool, wanted: fn(&serde_json::Value) -> bool) {
+    let mut last = serde_json::Value::Null;
+    for _ in 0..50 {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "NOTIFY {CHANNEL}, 'reload schema'"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        last = as_user(app).await;
+        if wanted(&last) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("never answered as wanted; last answer: {last}");
+}
+
+fn readable(answer: &serde_json::Value) -> bool {
+    answer["data"][PROBE] == serde_json::json!([{ "id": 1 }])
+}
+
+fn refused(answer: &serde_json::Value) -> bool {
+    answer["data"].is_null() && answer["errors"].is_array()
+}
+
+/// The metadata is read again when the schema is: a permission taken away is
+/// gone after a notification, and metadata that can no longer be read leaves
+/// the last readable one in force rather than none.
+async fn reloaded(database_url: &str, pool: &sqlx::PgPool) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS public.{PROBE};
+         CREATE TABLE public.{PROBE} (id int PRIMARY KEY);
+         INSERT INTO public.{PROBE} VALUES (1);
+         DO $$ BEGIN
+             CREATE ROLE {ROLE} NOLOGIN;
+         EXCEPTION WHEN duplicate_object THEN NULL;
+         END $$;
+         GRANT SELECT ON public.{PROBE} TO {ROLE};"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let file = std::env::temp_dir().join(format!("{PROBE}-{}.json", std::process::id()));
+    std::fs::write(&file, metadata(true)).unwrap();
+    std::env::set_var(VAR, &file);
+
+    let mut config = AppConfig::default();
+    config.db_uri = database_url.to_string();
+    config.db_pool_size = 4;
+    config.db_channel_enabled = true;
+    config.db_channel = CHANNEL.to_string();
+    config.hasura_admin_secret = Some(SECRET.to_string());
+    config.db_anon_role = Some(ROLE.to_string());
+    let app = Builder::new(config, Host::SERVER)
+        .build()
+        .await
+        .expect("build")
+        .router;
+    let first = as_user(&app).await;
+    assert!(readable(&first), "{first}");
+
+    // Taken away.
+    std::fs::write(&file, metadata(false)).unwrap();
+    until(&app, pool, refused).await;
+
+    // Unreadable: the last one read stays, so `user` is still refused. Given
+    // back afterwards, which also shows the reloads in between were heard.
+    std::fs::write(&file, "{ not metadata").unwrap();
+    for _ in 0..5 {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "NOTIFY {CHANNEL}, 'reload schema'"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let answer = as_user(&app).await;
+        assert!(refused(&answer), "{answer}");
+    }
+    std::fs::write(&file, metadata(true)).unwrap();
+    until(&app, pool, readable).await;
+
+    let _ = std::fs::remove_file(&file);
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE public.{PROBE}")))
+        .execute(pool)
         .await
         .unwrap();
 }

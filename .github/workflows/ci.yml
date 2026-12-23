@@ -50,6 +50,14 @@ jobs:
       - name: Clippy (server, admin-ui feature)
         run: cargo clippy -p postrust-server --features admin-ui --all-targets -- -D warnings
 
+      # Off by default, so the workspace step above never compiles what it
+      # gates: reading Hasura metadata at start-up, and the crate's own
+      # `database` feature behind it.
+      - name: Clippy (server, hasura-metadata feature)
+        run: |
+          cargo clippy -p postrust-server --features hasura-metadata --all-targets -- -D warnings
+          cargo clippy -p postrust-hasura-metadata --all-features --all-targets -- -D warnings
+
       # Outside the workspace (see `exclude` in Cargo.toml), so neither step
       # above reaches it. It is the documented way to add routes, and an
       # example that no longer compiles against the crate is worse than none.
@@ -229,6 +237,16 @@ jobs:
             fi
           done
 
+      # crates/postrust-hasura-metadata/tests/agreement.rs runs
+      # scripts/hasura-names.py and compares what it prints with what the Rust
+      # port produces. It is `#[ignore]`d for needing this, and the step below
+      # runs ignored tests.
+      - name: Python with PyYAML, for the converter agreement test
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+
       - name: Integration tests (database-backed)
         # --lib/--bins/--tests keeps doctests out of this pass: `-- --ignored`
         # would otherwise also run doc examples marked `ignore`, which are
@@ -257,6 +275,19 @@ jobs:
         run: |
           cargo test -p postrust-server --features pg-socket \
             --lib --bins --tests -- --ignored
+
+      # `PGRST_GRAPHQL_HASURA_METADATA`: that metadata is read from a file, a
+      # directory and `hdb_catalog.hdb_metadata`, that it is read again on a
+      # reload, and that every way of not being able to read it stops the
+      # server rather than starting it with no permission layer. One test
+      # binary, named, because the feature changes nothing else the suite
+      # above has not already run. The crate's own database tests are behind
+      # its `database` feature, which only this turns on.
+      - name: Integration tests (hasura-metadata)
+        run: |
+          cargo test -p postrust-server --features hasura-metadata \
+            --test hasura_metadata -- --ignored
+          cargo test -p postrust-hasura-metadata --all-features --test database -- --ignored
 
   # Supabase Auth (GoTrue) signs users up and Postrust serves them, under RLS
   # written the way Supabase writes it. Two jobs: a project on asymmetric

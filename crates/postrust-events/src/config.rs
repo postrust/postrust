@@ -10,8 +10,8 @@
 //!
 //! or as Hasura writes it: the arguments of `create_event_trigger`, or an entry
 //! of a table's `event_triggers` in exported metadata. An exported entry does
-//! not name its table, since it sits under it, so whoever reads the metadata
-//! adds a `table` key first.
+//! not name its table, since it sits under it;
+//! [`EventTrigger::from_hasura_metadata`] reads a whole document and fills it in.
 //!
 //! A key that is not understood is an error rather than ignored. Hasura's
 //! `request_transform` changes the body a handler receives, for one, and
@@ -64,7 +64,7 @@ pub struct EventTrigger {
     pub retry_conf: RetryPolicy,
 }
 
-fn default_schema() -> String {
+pub(crate) fn default_schema() -> String {
     "public".to_string()
 }
 
@@ -317,33 +317,33 @@ pub fn validate(triggers: &[EventTrigger]) -> Result<(), ConfigError> {
 /// Every spelling of a trigger that is read. See the module documentation.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
-    name: String,
-    schema: Option<String>,
-    table: Table,
+pub(crate) struct Document {
+    pub(crate) name: String,
+    pub(crate) schema: Option<String>,
+    pub(crate) table: Table,
 
     // This crate's form.
-    operations: Option<Vec<Operation>>,
-    update_columns: Option<Vec<String>>,
+    pub(crate) operations: Option<Vec<Operation>>,
+    pub(crate) update_columns: Option<Vec<String>>,
 
     // Exported metadata.
-    definition: Option<Definition>,
+    pub(crate) definition: Option<Definition>,
 
     // `create_event_trigger`, which has the definition's keys beside the rest.
-    insert: Option<Changes>,
-    update: Option<Changes>,
-    delete: Option<Changes>,
-    enable_manual: Option<bool>,
+    pub(crate) insert: Option<Changes>,
+    pub(crate) update: Option<Changes>,
+    pub(crate) delete: Option<Changes>,
+    pub(crate) enable_manual: Option<bool>,
 
-    webhook: Option<String>,
-    webhook_from_env: Option<String>,
-    headers: Option<Vec<Header>>,
-    retry_conf: Option<RetryPolicy>,
+    pub(crate) webhook: Option<String>,
+    pub(crate) webhook_from_env: Option<String>,
+    pub(crate) headers: Option<Vec<Header>>,
+    pub(crate) retry_conf: Option<RetryPolicy>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Table {
+pub(crate) enum Table {
     Name(String),
     Qualified {
         #[serde(default = "default_schema")]
@@ -352,9 +352,15 @@ enum Table {
     },
 }
 
+impl Table {
+    pub(crate) fn deserialize_value(value: &serde_json::Value) -> Option<Self> {
+        Table::deserialize(value).ok()
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Definition {
+pub(crate) struct Definition {
     insert: Option<Changes>,
     update: Option<Changes>,
     delete: Option<Changes>,
@@ -366,14 +372,14 @@ struct Definition {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Changes {
+pub(crate) struct Changes {
     columns: Option<Columns>,
     payload: Option<Columns>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Columns {
+pub(crate) enum Columns {
     Named(Vec<String>),
     /// `"*"`.
     All(String),

@@ -3,6 +3,63 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Security
+
+- **`allow_aggregations` is enforced on every route to an aggregate.** A
+  GraphQL role whose select permission on a table does not set
+  `allow_aggregations` could still aggregate that table's rows through a
+  relationship's `<name>_aggregate` field, an aggregate predicate in `where`,
+  or the `<function>_aggregate` field of a function returning its rows; only
+  the table's own `<table>_aggregate` root was withheld. It affected servers
+  with a permission document (`PGRST_GRAPHQL_METADATA` or
+  `PGRST_GRAPHQL_NAMES`) in which a role could select from such a table and
+  reach it by a to-many relationship or such a function, in every release
+  that has the permission layer, up to 4.0.0. The aggregates covered only rows
+  and columns the role could already read. Those fields are now absent from
+  the role's schema: a client that relied on them needs
+  `allow_aggregations: true`. Ordering by a relationship's aggregate stays
+  available without it, as in Hasura.
+
+### Added
+
+- **Plugins.** `postrust_server::Plugin`, added with `Builder::plugin`: routes,
+  a layer around the whole application, a start-up check, background work and
+  a schema reload hook, compiled into a binary of your own. See
+  [docs/plugins.md](docs/plugins.md) and `examples/plugin-rate-limit`.
+- **Hasura metadata read directly.** With the server's `hasura-metadata`
+  feature, `PGRST_GRAPHQL_HASURA_METADATA` reads an export, a metadata
+  directory or `hdb_catalog.hdb_metadata` at start-up, in place of converting
+  it with `scripts/hasura-names.py` first.
+  `PGRST_GRAPHQL_HASURA_METADATA_STRICT` refuses metadata that asks for
+  something this server does not enforce.
+- **`query_root_fields` and `subscription_root_fields`** on a select
+  permission are honoured: a root field left out is absent from that role's
+  schema. With federation on, a role without `select_by_pk` on the query root
+  cannot resolve the table through `_entities` either, which is stricter than
+  Hasura.
+- **Event triggers**, in the new unpublished `postrust-events` crate: row
+  changes delivered to webhooks at least once from an outbox table, in
+  Hasura's payload shape, with retries, administrator-only routes to inspect
+  and redeliver, and optional retention. Needs PostgreSQL 13 or later.
+
+### Changed
+
+- **The GraphQL metadata document is read again on a schema reload**, so a
+  permission changed in a file `PGRST_GRAPHQL_METADATA` names takes a
+  `NOTIFY` and not a restart. A document that can no longer be read leaves the
+  previous one in force.
+- **A role with no update permission sees `_PLACEHOLDER` as the only member of
+  `<table>_update_column`**, as in Hasura. An upsert naming a real column was
+  refused before with `permission-error` and is now a validation error;
+  `update_columns: []` still does nothing on conflict. The refusal for an
+  operation a role lacks the grant for names that grant, where it said
+  "no permission to read" whatever was missing.
+- **`allow_upsert` in Hasura metadata is dropped without a warning** by both
+  converters. It is not a field of Hasura's insert permission; overwriting on
+  conflict is governed by the update permission.
+
 ## 4.0.0
 
 Four REST answers move to what PostgREST gives -- a `+` in a query string, a

@@ -532,16 +532,22 @@ def convert(tables):
 
 
 # Which keys of a Hasura permission this server reads, per verb. Everything
-# else Hasura accepts there -- `allow_upsert`, `query_root_fields`,
-# `subscription_root_fields`, `validate_input` -- is reported rather than
+# else Hasura accepts there -- `validate_input` -- is reported rather than
 # dropped silently, because a permission that converts to something weaker
 # than it was is worse than one that fails to convert.
 PERMISSION_KEYS = {
-    "select": {"columns", "filter", "limit", "allow_aggregations", "computed_fields"},
+    "select": {"columns", "filter", "limit", "allow_aggregations", "computed_fields",
+               "query_root_fields", "subscription_root_fields"},
     "insert": {"columns", "check", "set", "backend_only"},
     "update": {"columns", "filter", "check", "set"},
     "delete": {"filter"},
 }
+
+# Keys metadata may carry that Hasura itself discards, so that leaving them out
+# loses nothing and there is nothing to report. `allow_upsert` is not a field
+# of Hasura's insert permission: whether an upsert may overwrite a row is the
+# update permission's to say, whatever this is set to.
+MEANINGLESS_KEYS = {"insert": {"allow_upsert"}}
 
 
 def convert_permissions(entry):
@@ -562,7 +568,7 @@ def convert_permissions(entry):
             if not role or not isinstance(permission, dict):
                 continue
 
-            unread = sorted(set(permission) - wanted)
+            unread = sorted(set(permission) - wanted - MEANINGLESS_KEYS.get(verb, set()))
             if unread:
                 print(
                     f"note: {table}.{verb} for \"{role}\" says "

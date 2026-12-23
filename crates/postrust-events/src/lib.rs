@@ -19,6 +19,10 @@
 //! | [`sql`] | the DDL an operator applies: the outbox tables and the triggers |
 //! | [`payload`] | the body a webhook receives, in Hasura's shape |
 //! | [`worker`] | claiming, delivering, retrying |
+//! | [`metadata`] | reading triggers from exported Hasura metadata |
+//!
+//! [`EventTriggers`] is the plugin a binary adds. Its documentation has the
+//! admin routes, who may use them, and how long events are kept.
 //!
 //! The server never runs DDL. [`sql`] generates it and a migration applies
 //! it, because the role the server connects as should not be able to create
@@ -36,6 +40,24 @@
 //! stops between the answer and the record of it, say. The `id` in the body is
 //! the same on every delivery of one event, and is what to deduplicate on.
 //! Events are not delivered in order.
+//!
+//! # What is kept
+//!
+//! Everything, unless told otherwise: a delivered event stays in the outbox
+//! with the rows it carried, until [`EventTriggers::keep_delivered_for`] says
+//! for how long. An event out of retries is `dead`, and stays until it is
+//! redelivered or [`EventTriggers::keep_dead_for`] says otherwise.
+//!
+//! # What is logged
+//!
+//! Every attempt that did not deliver, every event given up on and every
+//! cleanup that deleted something, through `tracing` and with the fields
+//! `trigger`, `event_id`, `attempt` and `status`; a delivery is logged at
+//! debug. A webhook's URL, a header's value and a row's contents are in none
+//! of them. In the invocation log, a response that repeats the URL or a header
+//! as it was sent has it masked, unless it is shorter than 8 bytes.
+//!
+//! # What is an event
 //!
 //! An update that changes nothing is not an event. See
 //! [`sql::create_trigger_sql`] for what counts as a change.
@@ -58,15 +80,19 @@
 //! `postrust.event_invocation_log`. So point a trigger only at a webhook that
 //! may know all of it, and keep out of the token what no webhook should.
 
+mod admin;
 pub mod config;
+pub mod metadata;
 mod outbound;
 pub mod payload;
 mod plugin;
 mod preflight;
+mod retention;
 pub mod sql;
 pub mod worker;
 
 pub use config::{ConfigError, EventTrigger, Header, Operation, RetryPolicy};
+pub use metadata::{HasuraTriggers, IgnoredSetting, MetadataError, SkipReason, SkippedTrigger};
 pub use plugin::EventTriggers;
 pub use worker::Worker;
 
@@ -74,3 +100,8 @@ pub use worker::Worker;
 pub const SCHEMA: &str = "postrust";
 /// The channel a capture trigger notifies on, to wake the worker.
 pub const WAKE_CHANNEL: &str = "postrust_events";
+
+/// Compiles the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

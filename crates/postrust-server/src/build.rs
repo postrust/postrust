@@ -514,59 +514,9 @@ async fn assemble(
         let schema_cache_arc = Arc::new(schema_cache_snapshot);
         // What Hasura keeps in metadata and a schema cannot carry: the names,
         // and what each role may do. Absent, every name is derived exactly as
-        // before and there is no permission layer at all.
-        //
-        // Two spellings because the document outgrew the first one. `_NAMES`
-        // is what it was called when names were all it held, and a deployment
-        // already setting it should not have to change anything.
-        let names_var = match graphql_metadata_document(&state.pool).await? {
-            Some(found) => Some(found),
-            None => ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
-                .into_iter()
-                .find_map(|name| std::env::var(name).ok().map(|value| (name, value))),
-        };
-
-        let graphql_names = match names_var {
-            Some((var, value)) => match postrust_graphql::names::NameOverrides::parse(&value) {
-                Ok(names) => {
-                    if !names.is_empty() {
-                        info!("GraphQL names given for {} tables", names.len());
-                    }
-                    if names.placed_functions() > 0 {
-                        info!(
-                            "GraphQL roots given for {} functions",
-                            names.placed_functions()
-                        );
-                    }
-                    if names.has_permissions() {
-                        info!(
-                            "GraphQL permissions given for {} roles, {} grants",
-                            names.roles().len(),
-                            names.granted()
-                        );
-                        if names.roles().contains(&postrust_auth::hasura::ADMIN_ROLE) {
-                            tracing::warn!(
-                                "{}: the permissions given to the role \"admin\" are not \
-                                 applied: a caller speaking as it is an administrator, \
-                                 whatever the document says. Rename the role to restrict it",
-                                var
-                            );
-                        }
-                    }
-                    names
-                }
-                Err(e) => {
-                    // Serving the derived names instead would answer every
-                    // request under a name the client does not send, which
-                    // reads as a broken server rather than a bad setting. A
-                    // permission read wrong is worse still: it would serve
-                    // rows a rule was written to withhold.
-                    tracing::error!("{}: {}", var, e);
-                    return Err(anyhow::anyhow!("{}: {}", var, e));
-                }
-            },
-            None => postrust_graphql::names::NameOverrides::default(),
-        };
+        // before and there is no permission layer at all. Read again on every
+        // reload; see `spawn_graphql_rebuilder`.
+        let graphql_names = load_graphql_names(&state.pool, true).await?;
 
         // An enum table's members are rows, not schema, so they are read here
         // rather than reflected, and again each time the schema is rebuilt:
@@ -1645,10 +1595,86 @@ async fn assemble(
     Ok(App { router: app, state })
 }
 
+/// The GraphQL metadata document, from wherever the environment says it is.
+///
+/// `PGRST_GRAPHQL_HASURA_METADATA` where that is set, and otherwise
+/// `PGRST_GRAPHQL_METADATA` -- or `PGRST_GRAPHQL_NAMES`, which is what it was
+/// called when names were all it held, and which a deployment already setting
+/// it should not have to change. With none of them, no names and no
+/// permission layer.
+///
+/// An error is a document that was asked for and cannot be used, and is never
+/// answered by going without: serving the derived names instead would answer
+/// every request under a name the client does not send, and serving without
+/// the permissions would answer with rows a rule was written to withhold. At
+/// start-up that stops the server; on a reload the caller keeps the document
+/// it has.
+///
+/// `announce` logs what was read, which is wanted once and not on every
+/// reload.
+#[cfg(feature = "graphql")]
+async fn load_graphql_names(
+    pool: &sqlx::PgPool,
+    announce: bool,
+) -> Result<postrust_graphql::names::NameOverrides> {
+    let found = match graphql_metadata_document(pool, announce).await? {
+        Some(found) => Some(found),
+        None => ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+    };
+    let Some((var, value)) = found else {
+        return Ok(postrust_graphql::names::NameOverrides::default());
+    };
+    let names = postrust_graphql::names::NameOverrides::parse(&value)
+        .map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
+    if !announce {
+        return Ok(names);
+    }
+
+    if !names.is_empty() {
+        info!("GraphQL names given for {} tables", names.len());
+    }
+    if names.placed_functions() > 0 {
+        info!(
+            "GraphQL roots given for {} functions",
+            names.placed_functions()
+        );
+    }
+    if names.has_permissions() {
+        info!(
+            "GraphQL permissions given for {} roles, {} grants",
+            names.roles().len(),
+            names.granted()
+        );
+        if names.roles().contains(&postrust_auth::hasura::ADMIN_ROLE) {
+            tracing::warn!(
+                "{var}: the permissions given to the role \"admin\" are not \
+                 applied: a caller speaking as it is an administrator, \
+                 whatever the document says. Rename the role to restrict it"
+            );
+        }
+    }
+    Ok(names)
+}
+
 /// Hasura's own metadata, read where it is and translated into the document
 /// `PGRST_GRAPHQL_METADATA` would have held.
 #[cfg(feature = "graphql")]
 const HASURA_METADATA_VAR: &str = "PGRST_GRAPHQL_HASURA_METADATA";
+
+/// Refuse metadata this server would enforce less of than Hasura did.
+#[cfg(feature = "hasura-metadata")]
+const HASURA_METADATA_STRICT_VAR: &str = "PGRST_GRAPHQL_HASURA_METADATA_STRICT";
+
+/// Whether `PGRST_GRAPHQL_HASURA_METADATA_STRICT` asks for that. Anything but
+/// a plain yes is no, as for the other boolean settings.
+#[cfg(feature = "hasura-metadata")]
+fn hasura_metadata_strict() -> bool {
+    std::env::var(HASURA_METADATA_STRICT_VAR)
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false)
+}
 
 /// The document from `PGRST_GRAPHQL_HASURA_METADATA`, as the variable's name
 /// and the JSON it stands for, or `None` when the variable is not set.
@@ -1663,7 +1689,10 @@ const HASURA_METADATA_VAR: &str = "PGRST_GRAPHQL_HASURA_METADATA";
 /// and the variable set beside `PGRST_GRAPHQL_METADATA`, where which of the
 /// two decides what a role may see would otherwise be an accident of order.
 #[cfg(feature = "graphql")]
-async fn graphql_metadata_document(pool: &sqlx::PgPool) -> Result<Option<(&'static str, String)>> {
+async fn graphql_metadata_document(
+    pool: &sqlx::PgPool,
+    announce: bool,
+) -> Result<Option<(&'static str, String)>> {
     let Ok(value) = std::env::var(HASURA_METADATA_VAR) else {
         return Ok(None);
     };
@@ -1683,7 +1712,7 @@ async fn graphql_metadata_document(pool: &sqlx::PgPool) -> Result<Option<(&'stat
 
     #[cfg(not(feature = "hasura-metadata"))]
     {
-        let _ = pool;
+        let _ = (pool, announce);
         anyhow::bail!(
             "{HASURA_METADATA_VAR} is set, and this build cannot read Hasura metadata: \
              it was compiled without the `hasura-metadata` feature. Convert the metadata \
@@ -1704,18 +1733,34 @@ async fn graphql_metadata_document(pool: &sqlx::PgPool) -> Result<Option<(&'stat
         .map_err(|e| anyhow::anyhow!("{HASURA_METADATA_VAR}: {e}"))?;
 
         // Each of these is something Hasura enforced that this server will
-        // not, so it is said once at start-up rather than left to be found.
-        for warning in &converted.warnings {
-            tracing::warn!("{HASURA_METADATA_VAR}: {}: {}", warning.at, warning.message);
+        // not. Said once at start-up rather than left to be found -- or, where
+        // the deployment asked for it, a reason not to serve at all.
+        if hasura_metadata_strict() && !converted.warnings.is_empty() {
+            let listed: Vec<String> = converted
+                .warnings
+                .iter()
+                .map(|warning| format!("{}: {}", warning.at, warning.message))
+                .collect();
+            anyhow::bail!(
+                "{HASURA_METADATA_VAR}: {} thing(s) in the metadata would not be enforced, and \
+                 {HASURA_METADATA_STRICT_VAR} is set: {}",
+                listed.len(),
+                listed.join("; ")
+            );
         }
-        info!(
-            "Hasura metadata read from {}",
-            if value.eq_ignore_ascii_case("database") {
-                "hdb_catalog.hdb_metadata"
-            } else {
-                value
+        if announce {
+            for warning in &converted.warnings {
+                tracing::warn!("{HASURA_METADATA_VAR}: {}: {}", warning.at, warning.message);
             }
-        );
+            info!(
+                "Hasura metadata read from {}",
+                if value.eq_ignore_ascii_case("database") {
+                    "hdb_catalog.hdb_metadata"
+                } else {
+                    value
+                }
+            );
+        }
         let document = converted.document.to_string();
         // Metadata that tracks nothing converts to a document with no
         // permissions in it, and a document with no permissions is no
@@ -1806,8 +1851,8 @@ fn spawn_schema_reloader(
 /// The new state is built beside the old one and swapped in only once it is
 /// whole: a schema that cannot be built leaves the previous one serving, as a
 /// failed reload of the REST cache does. Enum tables are read again, since a
-/// migration may add a value; the permission document is kept from start-up,
-/// since it is not part of what a migration notifies about. The subscription
+/// migration may add a value, and so is the metadata document, since what a
+/// role may see changes without the schema changing. The subscription
 /// broker carries over to the new state, so a subscription opened on the old
 /// schema keeps receiving notifications, and listens on any table the new
 /// one adds.
@@ -1823,6 +1868,21 @@ fn spawn_graphql_rebuilder(
     tokio::spawn(async move {
         while reloads.changed().await.is_ok() {
             let cache = Arc::new(state.schema_cache().await.clone());
+            // The document is read again, so a permission changed in it takes
+            // a notification and not a restart. One that can no longer be
+            // read, or that would now grant by saying nothing, is not a
+            // reason to serve without it: the one in use stays in use.
+            match load_graphql_names(&state.pool, false).await {
+                Ok(names) => {
+                    if names != config.names {
+                        info!("GraphQL metadata changed and was read again");
+                    }
+                    config.names = names;
+                }
+                Err(e) => error!(
+                    "GraphQL metadata could not be read again, keeping the previous one: {e}"
+                ),
+            }
             config.enum_values = read_enum_values(&state.pool, &cache, &config.names).await;
             let mut next = match GraphQLState::new(state.pool.clone(), cache, config.clone()) {
                 Ok(next) => next,

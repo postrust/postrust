@@ -624,19 +624,26 @@ fn build_dynamic_schema(
         object_types.insert(type_name.clone(), table_obj);
     }
 
-    // Aggregate types: every readable table gets them, because every table has
-    // a count even when it has nothing to sum -- and so does a table a role may
-    // count and not read, which is the whole of what such a role was granted.
+    // Aggregate types: every table this schema may aggregate gets them,
+    // because every table has a count even when it has nothing to sum -- and
+    // so does a table a role may count and not read, which is the whole of
+    // what such a role was granted. One whose rows are readable needs them
+    // even with its own aggregate root withheld, since relationships and
+    // functions name them too; one with no rows is reached by nothing else.
+    //
     // Read from the roots that were generated rather than worked out again,
     // for the reason the write inputs are: two answers to one question drift.
+    // A table that may not be aggregated gets none, readable or not.
     let countable: HashSet<&str> = generated
         .query_fields
         .iter()
-        .filter(|field| field.aggregates && !field.is_by_pk)
+        .filter(|field| {
+            field.aggregates && !field.is_by_pk && (field.rows || field.aggregate_exposed.any())
+        })
         .map(|field| field.type_name.as_str())
         .collect();
     for (type_name, obj) in &generated.object_types {
-        if obj.fields.is_empty() && !countable.contains(type_name.as_str()) {
+        if !countable.contains(type_name.as_str()) {
             continue;
         }
         for aggregate_type in create_aggregate_types(&obj.local_name, obj) {
@@ -1216,13 +1223,14 @@ fn build_dynamic_schema(
 
     // What a predicate over a related set may ask. Registered only for the
     // tables something points at with a to-many relationship, which is the
-    // only place the field naming them exists.
+    // only place the field naming them exists -- and which the role may
+    // aggregate, since without that the field is not there either.
     {
         use crate::input::bool_exp as be;
         let mut targets: BTreeMap<&str, &str> = BTreeMap::new();
         for relationships in generated.relationship_fields.values() {
             for relationship in relationships {
-                if relationship.is_list {
+                if relationship.is_list && relationship.aggregates {
                     targets.insert(
                         relationship.target_local_name.as_str(),
                         relationship.target_type.as_str(),
@@ -1337,7 +1345,7 @@ fn build_dynamic_schema(
         for field in &updatable_columns {
             updatable = updatable.item(EnumItem::new(&field.name));
         }
-        // An update permission granting no column leaves the enum with no
+        // No update permission, or one granting no column, leaves the enum with no
         // members, which is not a legal type -- and dropping the enum would
         // drop `on_conflict` with it, so an insert that names one would fail
         // to build rather than be refused. Hasura's answer is a member that
@@ -1612,6 +1620,11 @@ fn child_of<'a>(ctx: &ResolverContext<'_>, key: &str) -> Option<FieldValue<'a>> 
         None | Some(Value::Null) => None,
         Some(value) => Some(FieldValue::value(value)),
     }
+}
+
+/// A permission that could not be applied, said as the grant it was asked of.
+fn refused(fault: &crate::role::Fault, verb: crate::role::Verb) -> async_graphql::Error {
+    coded_error(fault.code(), fault.for_verb(verb))
 }
 
 /// An error carrying the code Hasura would give it.
@@ -1922,8 +1935,9 @@ fn create_object_type(
         // `author { articles_aggregate { aggregate { count } } }` -- the count
         // of a row's children without fetching them, which is the query behind
         // every "12 comments" beside a post. Only for a relationship to many:
-        // counting one row is not a question anyone asks.
-        if rel.is_list {
+        // counting one row is not a question anyone asks. And only where the
+        // role may aggregate those rows, by the permission on their table.
+        if rel.is_list && rel.aggregates {
             let aggregate_field = format!("{}_aggregate", rel.name);
             if taken.insert(aggregate_field.clone()) {
                 let key = aggregate_field.clone();
@@ -2142,8 +2156,8 @@ fn create_query_type(
         // A table this role may count and not read has no row type, so the
         // list root that would answer with one is not built. The entry is
         // still here for the aggregate root below, which is what such a role
-        // was granted.
-        if field.rows {
+        // was granted. Nor is one its `query_root_fields` leaves out.
+        if field.rows && field.exposed.query {
             roots.push((field.name.clone(), gql_field));
         }
 
@@ -2154,7 +2168,7 @@ fn create_query_type(
         // Not built at all for a role whose permission withholds it: counting
         // rows is a way of learning about them, so it is granted separately
         // from reading them and refused by absence rather than at execution.
-        if !is_by_pk && field.aggregates {
+        if !is_by_pk && field.aggregates && field.aggregate_exposed.query {
             let agg_spec = Arc::new(AggregateSpec {
                 schema_name: field.schema_name.clone(),
                 table_name: field.table_name.clone(),
@@ -2283,11 +2297,20 @@ fn write_fields<'a>(
     role: Option<&str>,
     verb: crate::role::Verb,
 ) -> Vec<&'a crate::schema::object::GraphQLField> {
-    let allowed = role.and_then(|role| {
-        names
+    let allowed = match role {
+        None => None,
+        // A role without the grant may write no column under it. That is not
+        // the same as a grant that names none in particular, and reading it
+        // as one listed every column in the `_update_column` of a role with
+        // no update permission: each of them refused only when used.
+        Some(role) => match names
             .permissions(&object.table.schema, &object.table.name, role)
             .and_then(|granted| granted.write_columns(verb))
-    });
+        {
+            None => return Vec::new(),
+            some => some,
+        },
+    };
     object
         .writable_fields
         .iter()
@@ -2574,13 +2597,15 @@ fn create_subscription_type(
             gql_field = gql_field.description(desc);
         }
         // No row type, no root that answers with one -- see the query root.
-        if field.rows {
+        // `subscription_root_fields` is this root's own list.
+        if field.rows && field.exposed.subscription {
             roots.push((field.name.clone(), gql_field));
         }
 
         // A live query mirrors the query root, so an aggregate the role may not
-        // ask for once is not one it may ask for continuously either.
-        if is_by_pk || !field.aggregates {
+        // ask for once is not one it may ask for continuously either. What is
+        // left out of one root's list alone is left out of that root alone.
+        if is_by_pk || !field.aggregates || !field.aggregate_exposed.subscription {
             continue;
         }
 
@@ -3522,6 +3547,12 @@ fn add_function_fields(
             field = field.description(description);
         }
         root = root.field(field);
+
+        // Whether the rows may be counted is the returned table's permission
+        // to say, and calling a function for them does not change it.
+        if !function.aggregates {
+            continue;
+        }
 
         // The same rows, with numbers about them. Every table root has one and
         // so does every function root: `search_tracks_aggregate(args: {…})`
@@ -5397,7 +5428,7 @@ fn insert_row<'life>(
             table_name,
             crate::role::Verb::Insert,
         )
-        .map_err(|fault| coded_error(fault.code(), fault.to_string()))?
+        .map_err(|fault| refused(&fault, crate::role::Verb::Insert))?
         {
             columns.insert(column, value);
         }
@@ -5465,7 +5496,7 @@ fn insert_row<'life>(
                         table_name,
                         crate::role::Verb::Update,
                     )
-                    .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+                    .map_err(|fault| refused(&fault, crate::role::Verb::Update))?;
 
                     // Numbered after the row's own values and before the
                     // predicate below, because `SET` is written before `WHERE`
@@ -5560,7 +5591,7 @@ fn insert_row<'life>(
                         table_name,
                         crate::role::Verb::Update,
                     )
-                    .map_err(|fault| coded_error(fault.code(), fault.to_string()))?
+                    .map_err(|fault| refused(&fault, crate::role::Verb::Update))?
                     .is_some();
                     let marked = checked.then(|| {
                         let mark = OVERWRITE_MARK
@@ -5627,7 +5658,7 @@ fn insert_row<'life>(
                     table_name,
                     verb,
                 )
-                .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+                .map_err(|fault| refused(&fault, verb))?;
                 match check {
                     None => Ok(None),
                     Some(check) => build_condition(
@@ -6184,7 +6215,7 @@ async fn execute_update(
         table_name,
         crate::role::Verb::Update,
     )
-    .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+    .map_err(|fault| refused(&fault, crate::role::Verb::Update))?;
     let preset_columns: HashSet<&str> = preset.iter().map(|(name, _)| name.as_str()).collect();
     for (column, value) in &preset {
         let placeholder =
@@ -6402,7 +6433,7 @@ fn permission_check_sql(
     start_param_idx: usize,
 ) -> Result<(String, Vec<serde_json::Value>), async_graphql::Error> {
     let check = crate::role::write_check(&gql_ctx.caller(), names, schema_name, table_name, verb)
-        .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+        .map_err(|fault| refused(&fault, verb))?;
     let Some(check) = check else {
         return Ok((String::new(), Vec::new()));
     };
@@ -6638,7 +6669,7 @@ fn permission_filter(
 ) -> Result<Option<serde_json::Value>, async_graphql::Error> {
     crate::role::row_filter(caller, names, schema, table, verb)
         .map(|filter| filter.map(|predicate| serde_json::json!({ PERMISSION: predicate })))
-        .map_err(|fault| coded_error(fault.code(), fault.to_string()))
+        .map_err(|fault| refused(&fault, verb))
 }
 
 /// The key a permission's own predicate is wrapped in on its way to the
@@ -11052,6 +11083,490 @@ mod tests {
             "and no type is named twice over:\n{}",
             sdl
         );
+    }
+
+    /// `reader`'s schema where `users` has `posts`, and `posts` is granted by
+    /// this select permission. `users` is granted without conditions.
+    fn schema_where_posts_are(select: &str, federation: bool) -> Schema {
+        let mut cache = create_test_schema_cache();
+        add_test_table(&mut cache, "posts");
+        add_test_posts_relationship(&mut cache);
+        let names = crate::names::NameOverrides::parse(&format!(
+            r#"{{"tables": {{
+                 "public.users": {{"permissions": {{"reader": {{"select":
+                    {{"columns": "*", "filter": {{}}}}}}}}}},
+                 "public.posts": {{"permissions": {{"reader": {{"select": {select}}}}}}}}}}}"#
+        ))
+        .expect("the document parses");
+        let view = crate::role::cache_for_role(&cache, &names, "reader", false);
+        let config = SchemaConfig {
+            names: names.clone(),
+            role: Some("reader".to_string()),
+            enable_subscriptions: true,
+            enable_federation: federation,
+            ..SchemaConfig::default()
+        };
+        let generated = build_schema(&view, &config);
+        let subscriptions = generate_subscription_fields(&view, &generated);
+        build_dynamic_schema(
+            &generated,
+            &view,
+            Some(&subscriptions),
+            None,
+            Arc::new(names),
+            std::time::Duration::from_secs(30),
+            Some("reader"),
+        )
+        .expect("the schema builds")
+    }
+
+    /// The `posts` fields a client sees on each root, by asking for them.
+    async fn posts_roots(schema: &Schema) -> [Vec<String>; 2] {
+        let answer = schema
+            .execute(
+                "{ __schema { queryType { fields { name } }
+                              subscriptionType { fields { name } } } }",
+            )
+            .await;
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        let answer = answer.data.into_json().expect("introspection is JSON");
+        ["queryType", "subscriptionType"].map(|root| {
+            answer["__schema"][root]["fields"]
+                .as_array()
+                .expect("the root has fields")
+                .iter()
+                .filter_map(|field| field["name"].as_str())
+                .filter(|name| name.starts_with("posts"))
+                .map(str::to_string)
+                .collect()
+        })
+    }
+
+    /// Absent is all of them, empty is none, and a list is what it says -- on
+    /// each root by that root's own list, and each kind of field by itself.
+    #[tokio::test]
+    async fn a_role_gets_the_root_fields_its_permission_lists() {
+        const ROWS: &str = "posts";
+        const BY_PK: &str = "posts_by_pk";
+        const COUNT: &str = "posts_aggregate";
+        let all: &[&str] = &[ROWS, COUNT, BY_PK];
+
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("", all, all),
+            (
+                r#", "query_root_fields": null, "subscription_root_fields": null"#,
+                all,
+                all,
+            ),
+            (r#", "query_root_fields": []"#, &[], all),
+            (r#", "subscription_root_fields": []"#, all, &[]),
+            (
+                r#", "query_root_fields": [], "subscription_root_fields": []"#,
+                &[],
+                &[],
+            ),
+            (r#", "query_root_fields": ["select"]"#, &[ROWS], all),
+            (r#", "query_root_fields": ["select_by_pk"]"#, &[BY_PK], all),
+            (
+                r#", "query_root_fields": ["select_aggregate"]"#,
+                &[COUNT],
+                all,
+            ),
+            (r#", "subscription_root_fields": ["select"]"#, all, &[ROWS]),
+            (
+                r#", "subscription_root_fields": ["select_by_pk"]"#,
+                all,
+                &[BY_PK],
+            ),
+            (
+                r#", "subscription_root_fields": ["select_aggregate"]"#,
+                all,
+                &[COUNT],
+            ),
+            // There is no streaming root here, so this lists nothing.
+            (
+                r#", "subscription_root_fields": ["select_stream"]"#,
+                all,
+                &[],
+            ),
+            (
+                r#", "query_root_fields": ["select_by_pk", "select"],
+                     "subscription_root_fields": ["select_aggregate", "select_stream"]"#,
+                &[ROWS, BY_PK],
+                &[COUNT],
+            ),
+        ];
+        for (keys, query, subscription) in cases {
+            let schema = schema_where_posts_are(
+                &format!(r#"{{"columns": "*", "filter": {{}}, "allow_aggregations": true{keys}}}"#),
+                false,
+            );
+            let mut found = posts_roots(&schema).await;
+            let mut wanted = [query.to_vec(), subscription.to_vec()];
+            found.iter_mut().for_each(|names| names.sort_unstable());
+            wanted.iter_mut().for_each(|names| names.sort_unstable());
+            assert_eq!(found[0], wanted[0], "query root, with {keys:?}");
+            assert_eq!(found[1], wanted[1], "subscription root, with {keys:?}");
+        }
+    }
+
+    /// Withheld from the roots is not withheld: the relationship is what the
+    /// key leaves. And a withheld field is refused in the words a table the
+    /// role cannot read is.
+    #[test]
+    fn a_table_with_no_root_fields_is_still_reached_through_a_relationship() {
+        let schema = schema_where_posts_are(
+            r#"{"columns": "*", "filter": {}, "allow_aggregations": true,
+                "query_root_fields": [], "subscription_root_fields": []}"#,
+            false,
+        );
+        let refused = |query: &str| -> Vec<String> {
+            match crate::hasura::prepare(Some(&schema), query.into(), None) {
+                Ok(_) => Vec::new(),
+                Err((_, errors)) => errors.into_iter().map(|error| error.message).collect(),
+            }
+        };
+
+        for query in [
+            "{ users { id posts { id name } } }",
+            "{ users { posts_aggregate { aggregate { count } nodes { id } } } }",
+            "{ users(where: {posts: {name: {_eq: \"a\"}}}) { id } }",
+            "subscription { users { posts { id } } }",
+        ] {
+            assert_eq!(refused(query), Vec::<String>::new(), "{query}");
+        }
+        for (query, name) in [
+            ("{ posts { id } }", "posts"),
+            ("{ posts_by_pk(id: 1) { id } }", "posts_by_pk"),
+            (
+                "{ posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+            ),
+            // What a table that is not there at all is answered with.
+            ("{ comments { id } }", "comments"),
+        ] {
+            assert_eq!(
+                refused(query),
+                vec![format!("field '{name}' not found in type: 'query_root'")]
+            );
+            assert_eq!(
+                refused(&format!("subscription {query}")),
+                vec![format!(
+                    "field '{name}' not found in type: 'subscription_root'"
+                )]
+            );
+        }
+    }
+
+    /// The lists take away and never give: naming a field the rest of the
+    /// permission withholds does not bring it back.
+    #[tokio::test]
+    async fn listing_a_root_field_grants_nothing_else_withheld() {
+        let listed = r#""query_root_fields": ["select_aggregate", "select_by_pk"],
+                        "subscription_root_fields": ["select_aggregate", "select_by_pk"]"#;
+        // No `allow_aggregations`, and the key is not readable.
+        let schema = schema_where_posts_are(
+            &format!(r#"{{"columns": ["name"], "filter": {{}}, {listed}}}"#),
+            false,
+        );
+        assert_eq!(
+            posts_roots(&schema).await,
+            [vec![], vec![]] as [Vec<String>; 2]
+        );
+    }
+
+    /// A table a role may only count, with the count withheld too, leaves
+    /// nothing behind and still builds.
+    #[tokio::test]
+    async fn a_count_alone_can_be_withheld_from_one_root() {
+        let of = |keys: &str| {
+            schema_where_posts_are(
+                &format!(r#"{{"columns": [], "filter": {{}}, "allow_aggregations": true{keys}}}"#),
+                false,
+            )
+        };
+        let count = vec!["posts_aggregate".to_string()];
+        assert_eq!(
+            posts_roots(&of(r#", "query_root_fields": []"#)).await,
+            [vec![], count]
+        );
+        let neither = of(r#", "query_root_fields": [], "subscription_root_fields": []"#);
+        assert_eq!(
+            posts_roots(&neither).await,
+            [vec![], vec![]] as [Vec<String>; 2]
+        );
+        assert!(!neither.sdl().contains("posts_aggregate"));
+    }
+
+    /// `_entities` reads a row by its key, so it is not a way round a withheld
+    /// `select_by_pk`.
+    #[test]
+    fn a_table_withheld_by_key_is_not_a_federation_entity() {
+        let sdl_for = |keys: &str| {
+            schema_where_posts_are(
+                &format!(r#"{{"columns": "*", "filter": {{}}{keys}}}"#),
+                true,
+            )
+            .sdl_with_options(async_graphql::SDLExportOptions::new().federation())
+        };
+        let keyed = "type posts @key(fields: \"id\")";
+        assert!(sdl_for("").contains(keyed));
+        assert!(sdl_for(r#", "query_root_fields": ["select_by_pk"]"#).contains(keyed));
+        // The subscription root has no `_entities` to answer.
+        assert!(sdl_for(r#", "subscription_root_fields": []"#).contains(keyed));
+        let withheld = sdl_for(r#", "query_root_fields": ["select"]"#);
+        assert!(withheld.contains("type posts {"), "{withheld}");
+        assert!(withheld.contains("type users @key"), "{withheld}");
+    }
+
+    /// `users` has `posts`, a query function and a mutation function return
+    /// rows of `posts`, and both tables have a key an upsert can name. For
+    /// `reader` under this `posts` permission, or for an administrator.
+    fn schema_with_every_way_to_posts(posts: Option<&str>) -> Schema {
+        use postrust_core::schema_cache::{FuncVolatility, RetType, Routine};
+
+        let mut cache = create_test_schema_cache();
+        add_test_table(&mut cache, "posts");
+        add_test_posts_relationship(&mut cache);
+        for table in cache.tables.values_mut() {
+            table
+                .unique_constraints
+                .push((format!("{}_pkey", table.name), vec!["id".to_string()]));
+        }
+        for (name, volatility) in [
+            ("recent_posts", FuncVolatility::Stable),
+            ("touch_posts", FuncVolatility::Volatile),
+        ] {
+            let routine = Routine {
+                schema: "public".into(),
+                name: name.into(),
+                description: None,
+                params: Vec::new(),
+                return_type: RetType::SetOf("posts".into()),
+                returns_composite: true,
+                volatility,
+                has_variadic: false,
+                isolation_level: None,
+                settings: Vec::new(),
+                is_procedure: false,
+                media_type: None,
+                media_base_type: None,
+                output_columns: Vec::new(),
+            };
+            cache
+                .routines
+                .insert(routine.qualified_identifier(), vec![routine]);
+        }
+
+        // `users` may be aggregated whatever `posts` may: it is the far side
+        // of the relationship that decides, and not the side it is asked on.
+        let names = crate::names::NameOverrides::parse(&format!(
+            r#"{{"tables": {{
+                 "public.users": {{"permissions": {{"reader": {{"select":
+                    {{"columns": "*", "filter": {{}}, "allow_aggregations": true}}}}}}}},
+                 "public.posts": {{"permissions": {{"reader": {}}}}}}},
+                "functions": {{"public.touch_posts":
+                    {{"exposed_as": "mutation", "roles": ["reader"]}}}}}}"#,
+            posts.unwrap_or("{}")
+        ))
+        .expect("the document parses");
+        let role = posts.map(|_| "reader");
+        let view = match role {
+            Some(role) => crate::role::cache_for_role(&cache, &names, role, false),
+            None => cache,
+        };
+        let config = SchemaConfig {
+            names: names.clone(),
+            role: role.map(str::to_string),
+            enable_subscriptions: true,
+            ..SchemaConfig::default()
+        };
+        let generated = build_schema(&view, &config);
+        let subscriptions = generate_subscription_fields(&view, &generated);
+        build_dynamic_schema(
+            &generated,
+            &view,
+            Some(&subscriptions),
+            None,
+            Arc::new(names),
+            std::time::Duration::from_secs(30),
+            role,
+        )
+        .expect("the schema builds")
+    }
+
+    /// Why a request is refused before it is executed, if it is.
+    fn refusals_from(schema: &Schema, query: &str) -> Vec<String> {
+        match crate::hasura::prepare(Some(schema), query.into(), None) {
+            Ok(_) => Vec::new(),
+            Err((_, errors)) => errors.into_iter().map(|error| error.message).collect(),
+        }
+    }
+
+    /// `allow_aggregations` is about the rows and not about the way to them.
+    /// It used to be asked of a table's own root alone, so a role without it
+    /// read the same count one level down, by a predicate, or from a function.
+    #[test]
+    fn a_table_that_may_not_be_aggregated_is_not_by_any_route() {
+        const ROUTES: &[(&str, &str, &str)] = &[
+            (
+                "{ posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+                "query_root",
+            ),
+            (
+                "subscription { posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+                "subscription_root",
+            ),
+            (
+                "{ users { posts_aggregate { aggregate { count } } } }",
+                "posts_aggregate",
+                "users",
+            ),
+            (
+                "{ users_aggregate { nodes { posts_aggregate { nodes { id } } } } }",
+                "posts_aggregate",
+                "users",
+            ),
+            (
+                "{ users(where: {posts_aggregate: {count: {predicate: {_gt: 2}}}}) { id } }",
+                "posts_aggregate",
+                "users_bool_exp",
+            ),
+            (
+                "{ recent_posts_aggregate { aggregate { max { id } } } }",
+                "recent_posts_aggregate",
+                "query_root",
+            ),
+            (
+                "mutation { touch_posts_aggregate { aggregate { count } } }",
+                "touch_posts_aggregate",
+                "mutation_root",
+            ),
+        ];
+        // The rows, which the same permission does grant.
+        const ROWS: &[&str] = &[
+            "{ posts { id } recent_posts { id } users { posts { id } } }",
+            "{ users(where: {posts: {id: {_gt: 2}}}) { id } }",
+            "{ users_aggregate { aggregate { count } } }",
+            "mutation { touch_posts { id } }",
+        ];
+
+        let withheld =
+            schema_with_every_way_to_posts(Some(r#"{"select": {"columns": "*", "filter": {}}}"#));
+        let granted = schema_with_every_way_to_posts(Some(
+            r#"{"select": {"columns": "*", "filter": {}, "allow_aggregations": true}}"#,
+        ));
+        let admin = schema_with_every_way_to_posts(None);
+
+        for (query, field, on) in ROUTES {
+            assert_eq!(
+                refusals_from(&withheld, query),
+                vec![format!("field '{field}' not found in type: '{on}'")],
+                "{query}"
+            );
+            for schema in [&granted, &admin] {
+                assert_eq!(
+                    refusals_from(schema, query),
+                    Vec::<String>::new(),
+                    "{query}"
+                );
+            }
+        }
+        for query in ROWS {
+            for schema in [&withheld, &granted, &admin] {
+                assert_eq!(
+                    refusals_from(schema, query),
+                    Vec::<String>::new(),
+                    "{query}"
+                );
+            }
+        }
+
+        // Nor is there a type left over to say what was withheld. The one
+        // name that stays is the ordering, which is the next test's.
+        let sdl = withheld.sdl();
+        for left_over in sdl
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| word.starts_with("posts_aggregate"))
+        {
+            assert!(
+                ["posts_aggregate", "posts_aggregate_order_by"].contains(&left_over),
+                "{left_over} in:\n{sdl}"
+            );
+        }
+        assert!(!sdl.contains("type posts_aggregate"), "{sdl}");
+        assert!(!sdl.contains("input posts_aggregate_bool_exp"), "{sdl}");
+        assert!(sdl.contains("type users_aggregate "), "{sdl}");
+    }
+
+    /// Ordering parents by an aggregate of their children does not need
+    /// `allow_aggregations` in Hasura, and does not here.
+    #[test]
+    fn ordering_by_an_aggregate_does_not_need_leave_to_aggregate() {
+        let withheld =
+            schema_with_every_way_to_posts(Some(r#"{"select": {"columns": "*", "filter": {}}}"#));
+        assert_eq!(
+            refusals_from(
+                &withheld,
+                "{ users(order_by: [{posts_aggregate: {count: desc}}]) { id } }"
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Without an update permission there is no column an upsert may write,
+    /// and `on_conflict` is still there to say `DO NOTHING` with. With one,
+    /// the columns are the ones it names.
+    #[tokio::test]
+    async fn an_upsert_may_name_the_columns_the_update_permission_does() {
+        const INSERT: &str = r#""select": {"columns": "*", "filter": {}},
+                                "insert": {"columns": "*", "check": {}}"#;
+        let updating = |columns: &str| {
+            format!(r#"{{{INSERT}, "update": {{"columns": {columns}, "filter": {{}}}}}}"#)
+        };
+        let without = format!("{{{INSERT}}}");
+        let cases = [
+            (Some(without.clone()), vec![PLACEHOLDER_COLUMN]),
+            (Some(updating("[]")), vec![PLACEHOLDER_COLUMN]),
+            (Some(updating(r#"["name"]"#)), vec!["name"]),
+            (Some(updating(r#""*""#)), vec!["id", "name"]),
+            (None, vec!["id", "name"]),
+        ];
+        for (permission, wanted) in cases {
+            let schema = schema_with_every_way_to_posts(permission.as_deref());
+            let answer = schema
+                .execute(r#"{ __type(name: "posts_update_column") { enumValues { name } } }"#)
+                .await
+                .data
+                .into_json()
+                .expect("introspection is JSON");
+            let members: Vec<&str> = answer["__type"]["enumValues"]
+                .as_array()
+                .expect("the enum is there")
+                .iter()
+                .filter_map(|member| member["name"].as_str())
+                .collect();
+            assert_eq!(members, wanted, "{permission:?}");
+            assert_eq!(
+                refusals_from(
+                    &schema,
+                    "mutation { insert_posts(objects: [{id: 1}],
+                        on_conflict: {constraint: posts_pkey, update_columns: []})
+                        { affected_rows } }"
+                ),
+                Vec::<String>::new(),
+                "{permission:?}"
+            );
+        }
+        assert!(!refusals_from(
+            &schema_with_every_way_to_posts(Some(&without)),
+            "mutation { insert_posts(objects: [{id: 1}],
+                on_conflict: {constraint: posts_pkey, update_columns: [name]})
+                { affected_rows } }"
+        )
+        .is_empty());
     }
 
     /// A cache with one VOLATILE function returning rows of `users`, which is

@@ -3385,3 +3385,254 @@ async fn the_session_reaches_policies_and_functions_through_a_noinherit_authenti
         "the role and the session variables ended with their transactions"
     );
 }
+
+/// A table whose root fields are withheld is read through a relationship, by
+/// its own row filter, and cannot be asked for at a root.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_table_without_root_fields_is_read_through_a_relationship() {
+    let pool = connect().await;
+    let schema = unique_schema_name("roots");
+    create_permission_schema(&pool, &schema).await;
+    let names = format!(
+        r#"{{"tables": {{
+            "{schema}.artist": {{
+                "name": "artist",
+                "relationships": {{"track_artist_id_fkey": "tracks"}},
+                "permissions": {{"listener": {{"select": {{"columns": "*", "filter": {{}}}}}}}}
+            }},
+            "{schema}.track": {{
+                "name": "track",
+                "permissions": {{"listener": {{"select": {{
+                    "columns": "*", "filter": {{"min_rank": {{"_lt": 5}}}},
+                    "query_root_fields": [], "subscription_root_fields": []
+                }}}}}}
+            }}
+        }}}}"#
+    );
+    let state = build_state_with_names(&pool, &schema, &names).await;
+
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ artist(where: {id: {_eq: 1}}) { tracks(order_by: [{id: asc}]) { id } } }",
+    )
+    .await;
+    assert_eq!(
+        data,
+        serde_json::json!({"artist": [{"tracks": [{"id": 1}, {"id": 3}]}]})
+    );
+    for root in ["track { id }", "track_by_pk(id: 1) { id }"] {
+        execute_as_err(&state, &pool, &schema, &format!("{{ {root} }}")).await;
+    }
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// Names for `artist`, `track` and two functions returning tracks, with this
+/// `track` permission for `listener`.
+async fn state_with_track_permission(
+    pool: &PgPool,
+    schema: &str,
+    track: &str,
+) -> Arc<GraphQLState> {
+    pool.execute(AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION {schema}.all_tracks() RETURNS SETOF {schema}.track
+             LANGUAGE sql STABLE AS 'SELECT * FROM {schema}.track';
+         CREATE OR REPLACE FUNCTION {schema}.touch_tracks() RETURNS SETOF {schema}.track
+             LANGUAGE sql VOLATILE AS 'SELECT * FROM {schema}.track';"
+    )))
+    .await
+    .expect("failed to create the functions");
+    let names = format!(
+        r#"{{"tables": {{
+            "{schema}.artist": {{
+                "name": "artist",
+                "relationships": {{"track_artist_id_fkey": "tracks"}},
+                "permissions": {{"listener": {{"select": {{"columns": "*", "filter": {{}}}}}}}}
+            }},
+            "{schema}.track": {{
+                "name": "track",
+                "permissions": {{"listener": {track}}}
+            }}
+        }}, "functions": {{
+            "{schema}.touch_tracks": {{"exposed_as": "mutation", "roles": ["listener"]}}
+        }}}}"#
+    );
+    build_state_with_names(pool, schema, &names).await
+}
+
+/// `allow_aggregations` withholds the count of a table by every route to it,
+/// and granted, each route answers with the rows the permission shows.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_aggregate_withheld_is_withheld_by_every_route() {
+    // Each route, and what it answers for the three tracks of five that the
+    // filter below shows, two of them the first artist's.
+    let routes = [
+        (
+            "{ track_aggregate { aggregate { count } } }",
+            serde_json::json!({"track_aggregate": {"aggregate": {"count": 3}}}),
+        ),
+        (
+            "{ artist_by_pk(id: 1) { tracks_aggregate { aggregate { count } } } }",
+            serde_json::json!(
+                {"artist_by_pk": {"tracks_aggregate": {"aggregate": {"count": 2}}}}
+            ),
+        ),
+        (
+            "{ artist(where: {tracks_aggregate: {count: {predicate: {_eq: 2}}}}) { id } }",
+            serde_json::json!({"artist": [{"id": 1}]}),
+        ),
+        (
+            "{ all_tracks_aggregate { aggregate { count } } }",
+            serde_json::json!({"all_tracks_aggregate": {"aggregate": {"count": 3}}}),
+        ),
+        (
+            "mutation { touch_tracks_aggregate { aggregate { count } } }",
+            serde_json::json!({"touch_tracks_aggregate": {"aggregate": {"count": 3}}}),
+        ),
+    ];
+    let pool = connect().await;
+    let schema = unique_schema_name("agg");
+    create_permission_schema(&pool, &schema).await;
+
+    let filter = r#""columns": "*", "filter": {"min_rank": {"_lt": 5}}"#;
+    let granted = format!(r#"{{"select": {{{filter}, "allow_aggregations": true}}}}"#);
+    let state = state_with_track_permission(&pool, &schema, &granted).await;
+    for (query, answer) in &routes {
+        assert_eq!(
+            &execute_as(&state, &pool, &schema, query).await,
+            answer,
+            "{query}"
+        );
+    }
+
+    let withheld = format!(r#"{{"select": {{{filter}}}}}"#);
+    let state = state_with_track_permission(&pool, &schema, &withheld).await;
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    for (query, _) in &routes {
+        execute_as_err(&state, &pool, &schema, query).await;
+        // An administrator is answered from the whole schema regardless.
+        let auth = AuthResult {
+            role: TEST_ROLE.to_string(),
+            claims: HashMap::new(),
+        };
+        let admin = GraphQLContext::new(
+            pool.clone(),
+            SchemaCacheRef::from_static(cache.clone()),
+            auth,
+        )
+        .with_identity(Some("admin".to_string()), true);
+        let answer = execute_in(&state, &pool, admin, query).await;
+        assert!(answer.errors.is_empty(), "{query}: {:?}", answer.errors);
+    }
+
+    // The predicate is refused from a variable too, where it is a value and
+    // not part of the document.
+    let request = |state: &Arc<GraphQLState>| {
+        let state = Arc::clone(state);
+        let pool = pool.clone();
+        let schema = schema.clone();
+        async move {
+            let cache = SchemaCache::load(&pool, &[schema])
+                .await
+                .expect("failed to load schema cache");
+            let auth = AuthResult {
+                role: TEST_ROLE.to_string(),
+                claims: HashMap::new(),
+            };
+            let context =
+                GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth)
+                    .with_identity(Some("listener".to_string()), false);
+            let variables = async_graphql::Variables::from_json(serde_json::json!(
+                {"where": {"tracks_aggregate": {"count": {"predicate": {"_eq": 2}}}}}
+            ));
+            let request =
+                Request::new("query ($where: artist_bool_exp) { artist(where: $where) { id } }")
+                    .variables(variables)
+                    .data(context)
+                    .data(pool);
+            let listener = state
+                .schema_for(Some("listener"), false)
+                .expect("the role has a schema");
+            listener.execute(request).await
+        }
+    };
+    let refused = request(&state).await;
+    assert!(!refused.errors.is_empty(), "{:?}", refused.data);
+    let state = state_with_track_permission(&pool, &schema, &granted).await;
+    let answered = request(&state).await;
+    assert!(answered.errors.is_empty(), "{:?}", answered.errors);
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// An upsert by a role that may insert and not update: it may leave the row
+/// that is there alone, and may not overwrite it.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_upsert_without_an_update_permission_writes_nothing_over() {
+    let pool = connect().await;
+    let schema = unique_schema_name("upsert");
+    create_permission_schema(&pool, &schema).await;
+    let names = |update: &str| {
+        format!(
+            r#"{{"tables": {{"{schema}.artist": {{"name": "artist", "permissions": {{
+                "listener": {{
+                    "select": {{"columns": "*", "filter": {{}}}},
+                    "insert": {{"columns": "*", "check": {{}}}}{update}
+                }}
+            }}}}}}}}"#
+        )
+    };
+    let upsert = |columns: &str| {
+        format!(
+            "mutation {{ insert_artist(objects: [{{id: 1, rank: 99}}],
+                on_conflict: {{constraint: artist_pkey, update_columns: [{columns}]}})
+                {{ affected_rows }} }}"
+        )
+    };
+
+    let state = build_state_with_names(&pool, &schema, &names("")).await;
+    assert_eq!(
+        execute_as(&state, &pool, &schema, &upsert("")).await,
+        serde_json::json!({"insert_artist": {"affected_rows": 0}})
+    );
+    execute_as_err(&state, &pool, &schema, &upsert("rank")).await;
+    assert_eq!(
+        execute_as_err(&state, &pool, &schema, &upsert("_PLACEHOLDER")).await,
+        "erroneous column name"
+    );
+
+    // Past the role's schema, which has no such column to name, the write is
+    // still refused -- and says which grant is missing.
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    let auth = AuthResult {
+        role: TEST_ROLE.to_string(),
+        claims: HashMap::new(),
+    };
+    let context = GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth)
+        .with_identity(Some("listener".to_string()), false);
+    let response = execute_in(&state, &pool, context, &upsert("rank")).await;
+    assert_eq!(response.errors.len(), 1, "{:?}", response.data);
+    assert_eq!(
+        response.errors[0].message,
+        "role \"listener\" has no update permission on \"artist\""
+    );
+
+    // With the permission, the same upsert overwrites.
+    let updating = r#", "update": {"columns": ["rank"], "filter": {}}"#;
+    let state = build_state_with_names(&pool, &schema, &names(updating)).await;
+    assert_eq!(
+        execute_as(&state, &pool, &schema, &upsert("rank")).await,
+        serde_json::json!({"insert_artist": {"affected_rows": 1}})
+    );
+
+    drop_schema(&pool, &schema).await;
+}

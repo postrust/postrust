@@ -49,7 +49,11 @@
               }
             ]
           },
-          "limit": 10
+          "limit": 10,
+          "query_root_fields": [
+            "select"
+          ],
+          "subscription_root_fields": []
         },
         "update": {
           "check": null,

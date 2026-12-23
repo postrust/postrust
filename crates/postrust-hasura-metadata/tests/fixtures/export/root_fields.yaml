@@ -1,0 +1,38 @@
+version: 3
+sources:
+  - name: default
+    kind: postgres
+    tables:
+      - table:
+          schema: public
+          name: article
+        select_permissions:
+          - role: everything
+            permission:
+              columns: "*"
+              filter: {}
+              allow_aggregations: true
+          - role: "null"
+            permission:
+              columns: "*"
+              filter: {}
+              query_root_fields: null
+              subscription_root_fields: null
+          - role: related_only
+            permission:
+              columns: [id, title]
+              filter: {}
+              query_root_fields: []
+              subscription_root_fields: []
+          - role: by_key
+            permission:
+              columns: [id, title]
+              filter: {}
+              query_root_fields: [select_by_pk]
+              subscription_root_fields: [select, select_stream]
+        insert_permissions:
+          - role: by_key
+            permission:
+              check: {}
+              columns: [title]
+              allow_upsert: false

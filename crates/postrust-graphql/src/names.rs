@@ -277,9 +277,82 @@ pub struct SelectPermission {
     /// the column permissions were written to prevent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computed_fields: Vec<String>,
+
+    /// Which of this table's root fields the role gets on the query root.
+    ///
+    /// Absent (or null) is all of them, and an empty list is none: the table
+    /// is then reached only through a relationship from another one, which is
+    /// what the key is for. It can only take away. Naming `select_aggregate`
+    /// without `allow_aggregations`, or `select_by_pk` without the whole key
+    /// readable, grants neither; Hasura refuses such a permission outright.
+    ///
+    /// A name that is not a root field stops the document being read rather
+    /// than being skipped, since a misspelling must not become a guess at
+    /// what was meant to be hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_root_fields: Option<Vec<QueryRootField>>,
+
+    /// The same for the subscription root, which is decided separately: a role
+    /// may be allowed to read a table once and not to watch it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_root_fields: Option<Vec<SubscriptionRootField>>,
+}
+
+impl SelectPermission {
+    /// Whether the role gets this root field on the query root, as far as
+    /// `query_root_fields` is concerned.
+    pub fn on_query_root(&self, root: QueryRootField) -> bool {
+        self.query_root_fields
+            .as_ref()
+            .is_none_or(|listed| listed.contains(&root))
+    }
+
+    /// Whether the role gets this root field on the subscription root, as far
+    /// as `subscription_root_fields` is concerned.
+    pub fn on_subscription_root(&self, root: SubscriptionRootField) -> bool {
+        self.subscription_root_fields
+            .as_ref()
+            .is_none_or(|listed| listed.contains(&root))
+    }
+}
+
+/// A root field a select permission may expose on the query root.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueryRootField {
+    /// The rows: `article`.
+    Select,
+    /// One row by its key: `article_by_pk`.
+    SelectByPk,
+    /// Numbers about the rows: `article_aggregate`.
+    SelectAggregate,
+}
+
+/// A root field a select permission may expose on the subscription root.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SubscriptionRootField {
+    /// The rows, live: `article`.
+    Select,
+    /// One row by its key, live: `article_by_pk`.
+    SelectByPk,
+    /// Numbers about the rows, live: `article_aggregate`.
+    SelectAggregate,
+    /// The rows from a cursor onwards: `article_stream`.
+    ///
+    /// Read because Hasura's metadata may name it. This server generates no
+    /// streaming root, so naming it exposes nothing.
+    SelectStream,
 }
 
 /// What a role may write, and what the result has to satisfy.
+///
+/// There is no `allow_upsert`, though metadata may carry one. Hasura has no
+/// such setting: `InsPerm` has no such field (checked in 1.0.0, 1.3.3 and 2.48.0),
+/// and the key is discarded when metadata is read. Whether an insert may
+/// overwrite a row is the role's *update* permission's to say, there and here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct InsertPermission {
@@ -1296,6 +1369,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("not a column set"), "unhelpful: {}", error);
+    }
+
+    /// A misspelled root field is not read as "none of these" or as "all of
+    /// them": either would be a guess at what was meant to be hidden.
+    #[test]
+    fn a_root_field_that_does_not_exist_is_an_error() {
+        for keys in [
+            r#""query_root_fields": ["select_by_key"]"#,
+            // A stream is only ever a subscription, in Hasura too.
+            r#""query_root_fields": ["select_stream"]"#,
+            r#""subscription_root_fields": ["insert"]"#,
+            r#""subscription_root_fields": "select""#,
+        ] {
+            let document = format!(
+                r#"{{"tables": {{"public.a": {{"permissions":
+                     {{"user": {{"select": {{"columns": "*", {keys}}}}}}}}}}}}}"#
+            );
+            assert!(NameOverrides::parse(&document).is_err(), "{keys}");
+        }
+    }
+
+    /// An empty list and an absent one mean opposite things, so writing the
+    /// document back out must not turn one into the other.
+    #[test]
+    fn an_empty_list_of_root_fields_is_not_an_absent_one() {
+        let of = |keys: &str| -> SelectPermission {
+            serde_json::from_str(&format!(r#"{{"columns": "*"{keys}}}"#)).unwrap()
+        };
+        let none = of(r#", "query_root_fields": []"#);
+        assert!(!none.on_query_root(QueryRootField::Select));
+        assert!(none.on_subscription_root(SubscriptionRootField::Select));
+        let absent = of("");
+        assert!(absent.on_query_root(QueryRootField::Select));
+        assert_eq!(absent, of(r#", "query_root_fields": null"#));
+        for permission in [none, absent] {
+            let written = serde_json::to_string(&permission).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SelectPermission>(&written).unwrap(),
+                permission
+            );
+        }
     }
 
     #[test]

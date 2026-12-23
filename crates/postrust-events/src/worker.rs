@@ -45,6 +45,11 @@ const LEASE_SLACK: Duration = Duration::from_secs(30);
 /// How much of a response is kept in the invocation log.
 const EXCERPT_BYTES: usize = 4096;
 
+/// The shortest URL part or header value looked for in a response to mask it.
+/// A shorter one is no credential, and masking `true` or `shop` wherever it
+/// appears would make the response unreadable.
+const MASK_MIN_BYTES: usize = 8;
+
 /// Delivers events for a set of triggers. Cheap to clone.
 #[derive(Clone)]
 pub struct Worker {
@@ -153,6 +158,38 @@ impl Target {
         })
     }
 
+    /// What a webhook that echoes its request would have us log, and the admin
+    /// routes show: the URL, its path and query, and the headers' values, with
+    /// the credential of a `Bearer x` also on its own. The longest first, so
+    /// that one inside another does not keep the outer from being found.
+    ///
+    /// Matched as sent. A response that encodes them differently, or repeats
+    /// one in pieces, is not recognised.
+    fn secrets(&self) -> Vec<Vec<u8>> {
+        let path = self.url.path();
+        let mut secrets: Vec<Vec<u8>> = [
+            Some(self.url.as_str().to_string()),
+            self.url.query().map(|query| format!("{path}?{query}")),
+            Some(path.to_string()),
+            self.url.query().map(str::to_string),
+            self.url.password().map(str::to_string),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::into_bytes)
+        .collect();
+        for value in self.headers.values() {
+            let value = value.as_bytes();
+            secrets.push(value.to_vec());
+            if let Some(space) = value.iter().position(|&b| b == b' ') {
+                secrets.push(value[space + 1..].to_vec());
+            }
+        }
+        secrets.retain(|secret| secret.len() >= MASK_MIN_BYTES);
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.retry.timeout_sec)
     }
@@ -202,6 +239,25 @@ fn next(delivered: bool, tries: u32, retry: &RetryPolicy) -> Next {
 /// How long a claimed event is this worker's.
 fn lease(retry: &RetryPolicy) -> Duration {
     Duration::from_secs(retry.timeout_sec) + LEASE_SLACK
+}
+
+/// Overwrite each of `secrets` in `body`, keeping its length, so that a cut
+/// made afterwards falls where it would have.
+fn mask(body: &mut [u8], secrets: &[Vec<u8>]) {
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        let mut at = 0;
+        while at + secret.len() <= body.len() {
+            if body[at..].starts_with(secret) {
+                body[at..at + secret.len()].fill(b'*');
+                at += secret.len();
+            } else {
+                at += 1;
+            }
+        }
+    }
 }
 
 /// The start of a response body as text PostgreSQL will store: it has no NUL.
@@ -276,9 +332,9 @@ async fn deliver_all(
             }
             Err(sqlx::Error::PoolClosed) => return,
             Err(e) => error!(
-                "Could not claim events for trigger {}: {e}. Has the SQL from \
-                 postrust_events::sql been applied, and the server's role granted access?",
-                target.name
+                trigger = %target.name,
+                "Could not claim events: {e}. Has the SQL from postrust_events::sql been \
+                 applied, and the server's role granted access?"
             ),
         }
 
@@ -293,7 +349,7 @@ async fn deliver_all(
                 _ = tokio::time::sleep_until(poll_at), if !full => break,
                 Some(finished) = in_flight.join_next() => {
                     if let Err(e) = finished {
-                        error!("A delivery for trigger {} failed: {e}", target.name);
+                        error!(trigger = %target.name, "A delivery failed: {e}");
                     }
                     if full {
                         break;
@@ -393,20 +449,28 @@ async fn deliver(pool: PgPool, client: reqwest::Client, target: Arc<Target>, cla
     let attempt = post(&client, &target, &body).await;
     let next = next(attempt.delivered(), event.tries, &target.retry);
 
-    let status = attempt
-        .status
-        .map_or("no answer".to_string(), |status| status.to_string());
+    // `status` is absent where there was no answer. What the webhook said is in
+    // the invocation log and not here: it can repeat the row it was sent.
+    let (trigger, event_id) = (&target.name, event.id);
+    let (number, status) = (event.tries.saturating_add(1), attempt.status);
     match next {
-        Next::Delivered => debug!("Event {} of {} delivered", event.id, target.name),
+        Next::Delivered => {
+            debug!(%trigger, %event_id, attempt = number, status, "Event delivered")
+        }
         Next::Retry { after } => warn!(
-            "Event {} of {} not delivered ({status}); next attempt in {after:?}",
-            event.id, target.name
+            %trigger,
+            %event_id,
+            attempt = number,
+            status,
+            retry_in_sec = after.as_secs(),
+            "Event not delivered; it will be tried again"
         ),
         Next::Dead => error!(
-            "Event {} of {} not delivered ({status}) after {} attempts; giving up",
-            event.id,
-            target.name,
-            event.tries.saturating_add(1)
+            %trigger,
+            %event_id,
+            attempt = number,
+            status,
+            "Event not delivered and out of retries; giving up"
         ),
     }
 
@@ -414,8 +478,11 @@ async fn deliver(pool: PgPool, client: reqwest::Client, target: Arc<Target>, cla
         // The lease runs out and the event is attempted again, also when this
         // attempt was answered. That is the "at least" of at least once.
         error!(
-            "Could not record an attempt at event {} of {}: {e}; it will be repeated",
-            event.id, target.name
+            %trigger,
+            %event_id,
+            attempt = number,
+            status,
+            "Could not record an attempt: {e}; it will be repeated"
         );
     }
 }
@@ -440,15 +507,19 @@ async fn post(client: &reqwest::Client, target: &Target, body: &Value) -> Attemp
         }
     };
 
-    // Only as much as is kept, however much is sent. The status has decided
-    // the attempt already, so a body that breaks off changes nothing.
+    // Only as much as is kept, however much is sent, and enough beyond it to
+    // recognise a secret the cut would fall in. The status has decided the
+    // attempt already, so a body that breaks off changes nothing.
+    let secrets = target.secrets();
+    let enough = EXCERPT_BYTES + secrets.first().map_or(0, Vec::len);
     let mut start = Vec::new();
-    while start.len() < EXCERPT_BYTES {
+    while start.len() < enough {
         match response.chunk().await {
             Ok(Some(chunk)) => start.extend_from_slice(&chunk),
             Ok(None) | Err(_) => break,
         }
     }
+    mask(&mut start, &secrets);
     Attempt {
         status: Some(response.status().as_u16()),
         response: excerpt(&start),
@@ -488,7 +559,8 @@ async fn record(
         Next::Delivered => {
             sqlx::query(
                 "UPDATE postrust.event_log
-                 SET status = 'delivered', tries = $2, locked_until = NULL
+                 SET status = 'delivered', tries = $2, locked_until = NULL,
+                     settled_at = now()
                  WHERE id = $1",
             )
             .bind(event.id)
@@ -506,7 +578,8 @@ async fn record(
             sqlx::query(
                 "UPDATE postrust.event_log
                  SET status = $4, tries = $2, locked_until = NULL,
-                     next_retry_at = now() + make_interval(secs => $5)
+                     next_retry_at = now() + make_interval(secs => $5),
+                     settled_at = CASE WHEN $4 = 'dead' THEN now() END
                  WHERE id = $1 AND locked_until = $3",
             )
             .bind(event.id)
@@ -522,8 +595,10 @@ async fn record(
 
     if settled.rows_affected() == 0 {
         warn!(
-            "The claim on event {} of {} ran out before its attempt was recorded",
-            event.id, target.name
+            trigger = %target.name,
+            event_id = %event.id,
+            attempt = number,
+            "The claim on an event ran out before its attempt was recorded"
         );
     }
     Ok(())
@@ -591,6 +666,39 @@ mod tests {
         // Cut inside a character.
         let long = "é".repeat(EXCERPT_BYTES);
         assert!(excerpt(&long.as_bytes()[1..]).starts_with('\u{FFFD}'));
+    }
+
+    #[test]
+    fn a_response_repeating_the_request_is_masked() {
+        let mut trigger = EventTrigger::new(
+            "a",
+            "t",
+            vec![Operation::Insert],
+            "https://example.com/hooks/T0KEN?key=s3cret",
+        );
+        trigger.headers = vec![
+            Header::new("authorization", "Bearer abcdefgh"),
+            Header::new("x-source", "shop"),
+        ];
+        let target = Target::resolve(&trigger, |_| None).unwrap_or_else(|e| panic!("{e}"));
+        let secrets = target.secrets();
+
+        let echo = "POST /hooks/T0KEN?key=s3cret to https://example.com/hooks/T0KEN?key=s3cret \
+                    with Bearer abcdefgh, that is abcdefgh, from shop";
+        let mut body = echo.as_bytes().to_vec();
+        mask(&mut body, &secrets);
+        let masked = excerpt(&body);
+        assert_eq!(masked.len(), echo.len());
+        for secret in ["T0KEN", "s3cret", "abcdefgh"] {
+            assert!(!masked.contains(secret), "{masked}");
+        }
+        assert!(masked.ends_with("from shop"), "{masked}");
+
+        // One the excerpt ends in the middle of.
+        let mut body = vec![b'a'; EXCERPT_BYTES - 4];
+        body.extend_from_slice(b"Bearer abcdefgh");
+        mask(&mut body, &secrets);
+        assert!(excerpt(&body).ends_with("a****"));
     }
 
     fn from_env() -> EventTrigger {

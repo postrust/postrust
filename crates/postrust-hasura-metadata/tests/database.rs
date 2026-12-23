@@ -75,7 +75,12 @@ async fn create_table(pool: &PgPool, column: &str) {
 /// Every export fixture, stored and read back, converts as its file does.
 async fn reads_back_as_the_file(pool: PgPool, column: &str) {
     create_table(&pool, column).await;
-    for name in ["names.json", "permissions.yaml", "version2.json"] {
+    for name in [
+        "names.json",
+        "permissions.yaml",
+        "root_fields.yaml",
+        "version2.json",
+    ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/export")
             .join(name);

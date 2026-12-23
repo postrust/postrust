@@ -304,12 +304,22 @@ const PERMISSION_KEYS: &[(&str, &[&str])] = &[
             "limit",
             "allow_aggregations",
             "computed_fields",
+            "query_root_fields",
+            "subscription_root_fields",
         ],
     ),
     ("insert", &["columns", "check", "set", "backend_only"]),
     ("update", &["columns", "filter", "check", "set"]),
     ("delete", &["filter"]),
 ];
+
+/// Keys metadata may carry that Hasura itself discards, as `(verb, key)`.
+///
+/// Left out of the document without a warning, because leaving them out grants
+/// nothing Hasura withheld. `allow_upsert` is not a field of Hasura's insert
+/// permission: whether an upsert may overwrite a row is the update
+/// permission's to say, whatever this is set to.
+const MEANINGLESS_KEYS: &[(&str, &str)] = &[("insert", "allow_upsert")];
 
 struct Conversion<'a> {
     default_schema: &'a str,
@@ -504,7 +514,7 @@ impl Conversion<'_> {
                 for (name, value) in permission {
                     if wanted.contains(&name.as_str()) {
                         kept.insert(name.clone(), value.clone());
-                    } else {
+                    } else if !MEANINGLESS_KEYS.contains(&(*verb, name.as_str())) {
                         unread.push(name.as_str());
                     }
                 }

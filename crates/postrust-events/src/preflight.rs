@@ -5,6 +5,7 @@
 //! stops the start and says what to run.
 
 use crate::config::EventTrigger;
+use crate::retention::Retention;
 use crate::sql;
 use sqlx::PgPool;
 use tracing::warn;
@@ -28,18 +29,27 @@ use tracing::warn;
 ///
 /// It is still worth a warning, because a change made before the trigger
 /// exists is not captured and nothing will find it later.
-pub(crate) async fn check(pool: &PgPool, triggers: &[EventTrigger]) -> anyhow::Result<()> {
+///
+/// With a limit in `retention`, not being allowed to delete is an error too:
+/// the log would grow for as long as nobody looked, on a server that was told
+/// to keep it short.
+pub(crate) async fn check(
+    pool: &PgPool,
+    triggers: &[EventTrigger],
+    retention: &Retention,
+) -> anyhow::Result<()> {
     // As the worker, which has nothing to do then and reads no table.
     if triggers.is_empty() {
         return Ok(());
     }
-    if let Some(problem) = outbox(pool).await?.problem() {
+    if let Some(problem) = outbox(pool).await?.problem(retention) {
         anyhow::bail!(problem);
     }
     for trigger in triggers {
         let missing = missing_captures(pool, trigger).await?;
         if !missing.is_empty() {
             warn!(
+                trigger = %trigger.name,
                 "Event trigger {} captures nothing for some of its operations: {} missing or \
                  disabled on {}.{}. Apply the SQL from \
                  postrust_events::sql::create_trigger_sql; no restart is needed after it",
@@ -63,6 +73,9 @@ struct Outbox {
     select_events: bool,
     update_events: bool,
     insert_invocations: bool,
+    settled_at: bool,
+    select_invocations: bool,
+    delete_events: bool,
 }
 
 /// Read from the catalog, which every role may do. `to_regclass` and a trial
@@ -76,7 +89,14 @@ async fn outbox(pool: &PgPool) -> Result<Outbox, sqlx::Error> {
                 coalesce(has_schema_privilege(n.oid, 'USAGE'), false) AS usage,
                 coalesce(has_table_privilege(e.oid, 'SELECT'), false) AS select_events,
                 coalesce(has_table_privilege(e.oid, 'UPDATE'), false) AS update_events,
-                coalesce(has_table_privilege(i.oid, 'INSERT'), false) AS insert_invocations
+                coalesce(has_table_privilege(i.oid, 'INSERT'), false) AS insert_invocations,
+                EXISTS (
+                    SELECT FROM pg_catalog.pg_attribute a
+                    WHERE a.attrelid = e.oid AND a.attname = 'settled_at'
+                      AND NOT a.attisdropped
+                ) AS settled_at,
+                coalesce(has_table_privilege(i.oid, 'SELECT'), false) AS select_invocations,
+                coalesce(has_table_privilege(e.oid, 'DELETE'), false) AS delete_events
          FROM (SELECT) AS always
          LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = $1
          LEFT JOIN pg_catalog.pg_class e
@@ -91,7 +111,7 @@ async fn outbox(pool: &PgPool) -> Result<Outbox, sqlx::Error> {
 
 impl Outbox {
     /// What is wrong and what to do about it, or `None` if nothing is.
-    fn problem(&self) -> Option<String> {
+    fn problem(&self, retention: &Retention) -> Option<String> {
         let list = |found: &[(bool, &'static str)]| {
             let lacking: Vec<&str> = found
                 .iter()
@@ -113,7 +133,15 @@ impl Outbox {
                 role = self.role
             ));
         }
-        list(&[
+        if !self.settled_at {
+            return Some(
+                "the event outbox is from an earlier version of postrust-events (missing: \
+                 postrust.event_log.settled_at). Apply the SQL from \
+                 postrust_events::sql::install_sql() again"
+                    .to_string(),
+            );
+        }
+        if let Some(privileges) = list(&[
             (self.usage, "USAGE on schema postrust"),
             (self.select_events, "SELECT on postrust.event_log"),
             (self.update_events, "UPDATE on postrust.event_log"),
@@ -121,11 +149,22 @@ impl Outbox {
                 self.insert_invocations,
                 "INSERT on postrust.event_invocation_log",
             ),
-        ])
-        .map(|privileges| {
-            format!(
+            (
+                self.select_invocations,
+                "SELECT on postrust.event_invocation_log",
+            ),
+        ]) {
+            return Some(format!(
                 "role {role:?} may not deliver events (lacking: {privileges}). Apply the SQL \
                  from postrust_events::sql::grant_sql({role:?})",
+                role = self.role
+            ));
+        }
+        (retention.is_limited() && !self.delete_events).then(|| {
+            format!(
+                "role {role:?} may not delete old events (lacking: DELETE on \
+                 postrust.event_log), and a retention limit is set. Apply the SQL from \
+                 postrust_events::sql::grant_retention_sql({role:?})",
                 role = self.role
             )
         })
@@ -177,12 +216,48 @@ mod tests {
             select_events: true,
             update_events: true,
             insert_invocations: true,
+            settled_at: true,
+            select_invocations: true,
+            delete_events: false,
         }
     }
 
+    const KEEP: Retention = Retention {
+        delivered: None,
+        dead: None,
+    };
+
     #[test]
     fn a_usable_outbox_has_no_problem() {
-        assert_eq!(usable().problem(), None);
+        assert_eq!(usable().problem(&KEEP), None);
+    }
+
+    #[test]
+    fn deleting_is_required_only_with_a_limit() {
+        let limited = Retention {
+            delivered: Some(std::time::Duration::from_secs(1)),
+            dead: None,
+        };
+        let problem = usable().problem(&limited).unwrap();
+        assert!(
+            problem.contains(r#"sql::grant_retention_sql("server")"#),
+            "{problem}"
+        );
+        let granted = Outbox {
+            delete_events: true,
+            ..usable()
+        };
+        assert_eq!(granted.problem(&limited), None);
+    }
+
+    #[test]
+    fn an_older_outbox_points_at_the_install_sql() {
+        let older = Outbox {
+            settled_at: false,
+            ..usable()
+        };
+        let problem = older.problem(&KEEP).unwrap();
+        assert!(problem.contains("sql::install_sql()"), "{problem}");
     }
 
     #[test]
@@ -192,7 +267,7 @@ mod tests {
             insert_invocations: false,
             ..usable()
         }
-        .problem()
+        .problem(&KEEP)
         .unwrap();
         assert!(
             problem.contains("(missing: postrust.event_invocation_log)"),
@@ -208,7 +283,7 @@ mod tests {
             update_events: false,
             ..usable()
         }
-        .problem()
+        .problem(&KEEP)
         .unwrap();
         assert!(
             problem.contains("(lacking: UPDATE on postrust.event_log)"),

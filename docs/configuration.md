@@ -568,6 +568,7 @@ nothing depends on time. See [Realtime](./realtime.md).
 |----------|-------------|---------|
 | `PGRST_GRAPHQL_METADATA` | Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; and Apollo Federation table metadata. A JSON document, or a path to a file holding one. Also read as `PGRST_GRAPHQL_NAMES`, which is what it was called when names were all it carried. | unset (every name derived, no permission layer) |
 | `PGRST_GRAPHQL_HASURA_METADATA` | Hasura's own metadata, translated at start-up into the document above: a path to an export or to a metadata directory, or `database` for `hdb_catalog.hdb_metadata`. Needs a build with the `hasura-metadata` feature, and cannot be set beside `PGRST_GRAPHQL_METADATA`. See [Reading Hasura metadata directly](#reading-hasura-metadata-directly). | unset |
+| `PGRST_GRAPHQL_HASURA_METADATA_STRICT` | Refuse to start, or to accept a reload, when the Hasura metadata asks for something this server does not enforce. | `false` |
 | `PGRST_GRAPHQL_FEDERATION` | Expose this GraphQL API as an Apollo Federation subgraph, adding `_service`, `_entities` and Federation SDL. | `false` |
 | `PGRST_GRAPHQL_TYPE_PREFIX` | Prefix generated table types and root fields, useful when several Postrust subgraphs are composed together. Shared Federation entities keep their unprefixed object type. | unset |
 
@@ -735,9 +736,32 @@ default — a role the document says nothing about has no access at all.
   and one asking for fewer gets what it asked for.
 - **`allow_aggregations`** is separate from reading rows because counting rows
   you cannot see is a way of seeing them.
+  It covers every way of aggregating the table's rows: its own
+  `<table>_aggregate` root, a relationship's `<name>_aggregate` field, an
+  aggregate predicate in `where`, and the `<function>_aggregate` of a function
+  returning its rows. Without it none of those is in the role's schema.
+  Ordering by a relationship's aggregate is the exception, as it is in Hasura:
+  it says which parent has more, not how many.
+- **`query_root_fields`** and **`subscription_root_fields`** list which of the
+  table's root fields the role gets on each root: `select`, `select_by_pk` and
+  `select_aggregate`, and on the subscription root `select_stream`, which is
+  accepted and exposes nothing because this server has no streaming root. Left
+  out (or `null`) means all of them; `[]` means none, which leaves the table
+  reachable only through a relationship from another one. A field left out is
+  absent from the role's schema, as a table it cannot read is. The lists only
+  take away: `select_aggregate` still needs `allow_aggregations`. They cover a
+  table's own root fields, not a function that returns its rows or the
+  aggregate of a relationship to it. With Apollo Federation on, a role without
+  `select_by_pk` on the query root cannot resolve the table through `_entities`
+  either, which is stricter than Hasura. Any other name in a list is an error.
 - **`backend_only`** hides a mutation from anything but a caller that proved it
   holds the admin secret (see [Hasura Authentication](#hasura-authentication)),
   whatever role it then claims.
+
+There is no `allow_upsert`. Hasura has no such setting either and discards the
+key: whether an insert's `on_conflict` may overwrite a row is decided by the
+role's `update` permission. A role without one can still insert with
+`update_columns: []`, which leaves the existing row alone.
 
 Absent entries mean different things at different levels, and the difference
 matters:
@@ -862,16 +886,25 @@ script, and everything on this page about that document then applies. Set it
 or `PGRST_GRAPHQL_METADATA`, not both: each says what a role may see, and the
 server refuses to start rather than pick one.
 
-Three things to know:
+Four things to know:
 
 - **What does not carry over is logged, once, at start-up.** A permission key
-  this server does not read (`allow_upsert`, `query_root_fields`,
-  `subscription_root_fields`, `validate_input`), inherited roles, actions,
+  this server does not read (`validate_input`), inherited roles, actions,
   remote schemas and triggers each produce a warning naming where it was. A
   role may be allowed more here than in Hasura for exactly those reasons, so
   read the warnings before serving traffic.
-- **It is read once.** A change to the metadata takes a restart, as a change
-  to `PGRST_GRAPHQL_METADATA` does.
+- **Or refused.** `PGRST_GRAPHQL_HASURA_METADATA_STRICT=true` makes any such
+  warning a reason not to start, and lists them. For a deployment that would
+  rather not serve than serve more than Hasura did.
+- **It is read again on a reload.** `NOTIFY pgrst, 'reload schema'` re-reads
+  the metadata along with the schema, so a permission changed in it takes a
+  notification and not a restart; that needs `PGRST_DB_CHANNEL_ENABLED`, and a
+  host that runs background work, as a schema reload does. The same goes for
+  `PGRST_GRAPHQL_METADATA` when it names a file. Metadata that can no longer
+  be read, or that now tracks nothing, is logged and leaves the last readable
+  one in force: a reload never ends with no permission layer. A subscription
+  already open is not known to be re-checked against the new permissions;
+  close connections after taking a permission away.
 - **A build without the feature refuses the variable** instead of ignoring it.
   Ignoring it would start a server with no permission layer.
 

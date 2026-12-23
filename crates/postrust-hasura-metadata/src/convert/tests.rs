@@ -172,19 +172,46 @@ fn a_write_permission_without_columns_covers_them_all() {
 #[test]
 fn a_permission_key_the_server_does_not_read_is_reported() {
     let (given, warnings) = table(
-        json!({"select_permissions": [{"role": "user", "permission": {
-            "columns": [], "filter": {}, "subscription_root_fields": [], "query_root_fields": []
+        json!({"insert_permissions": [{"role": "user", "permission": {
+            "columns": [], "check": {}, "validate_input": {"type": "http"}, "allow_upsert": false
         }}]}),
     );
     assert_eq!(
-        given["permissions"]["user"]["select"],
-        json!({"columns": [], "filter": {}})
+        given["permissions"]["user"]["insert"],
+        json!({"columns": [], "check": {}})
     );
     warned(
         &warnings,
-        "public.article select_permissions[user]",
-        "query_root_fields, subscription_root_fields",
+        "public.article insert_permissions[user]",
+        "says validate_input, which",
     );
+}
+
+#[test]
+fn the_root_fields_a_role_is_left_with_are_carried() {
+    let permission = json!({
+        "columns": [], "filter": {},
+        "query_root_fields": [], "subscription_root_fields": ["select_by_pk", "select_stream"]
+    });
+    let (given, warnings) =
+        table(json!({"select_permissions": [{"role": "user", "permission": permission}]}));
+    assert_eq!(given["permissions"]["user"]["select"], permission);
+    assert_eq!(warnings, []);
+}
+
+/// Hasura discards it, so there is nothing a caller is to be warned about.
+#[test]
+fn allow_upsert_is_left_out_without_a_warning() {
+    let (given, warnings) = table(
+        json!({"insert_permissions": [{"role": "user", "permission": {
+            "check": {}, "columns": "*", "allow_upsert": false
+        }}]}),
+    );
+    assert_eq!(
+        given["permissions"]["user"]["insert"],
+        json!({"check": {}, "columns": "*"})
+    );
+    assert_eq!(warnings, []);
 }
 
 #[test]

@@ -5,7 +5,8 @@
 //!
 //! 1. [`install_sql`], once,
 //! 2. [`grant_sql`] for the role the server connects as, unless that role
-//!    owns the outbox,
+//!    owns the outbox, and [`grant_retention_sql`] if it is to delete old
+//!    events,
 //! 3. [`create_trigger_sql`] for each trigger.
 //!
 //! Each returns several statements, so run them as a script (`psql`,
@@ -45,14 +46,41 @@ CREATE TABLE IF NOT EXISTS postrust.event_log (
         CHECK (status IN ('pending', 'error', 'delivered', 'dead')),
     tries integer NOT NULL DEFAULT 0,
     next_retry_at timestamptz NOT NULL DEFAULT now(),
-    locked_until timestamptz
+    locked_until timestamptz,
+    settled_at timestamptz
 );
+
+-- When the event was delivered or given up on; null while it is neither. An
+-- outbox from before this column gets it here, and its settled events count
+-- from now. Looked up first, because ALTER TABLE locks the table even when
+-- there is nothing to add.
+DO $postrust$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'postrust.event_log'::regclass AND attname = 'settled_at'
+    ) THEN
+        ALTER TABLE postrust.event_log ADD COLUMN settled_at timestamptz;
+        UPDATE postrust.event_log SET settled_at = now()
+        WHERE status IN ('delivered', 'dead');
+    END IF;
+END;
+$postrust$;
 
 -- Only what is still to be delivered, so finding it stays cheap however many
 -- delivered events are kept.
 CREATE INDEX IF NOT EXISTS event_log_due_idx
     ON postrust.event_log (trigger_name, next_retry_at)
     WHERE status IN ('pending', 'error');
+
+-- What cleanup reads: the events settled longest ago, of one trigger.
+CREATE INDEX IF NOT EXISTS event_log_settled_idx
+    ON postrust.event_log (trigger_name, status, settled_at)
+    WHERE settled_at IS NOT NULL;
+
+-- What the admin routes read: the newest events, a page at a time.
+CREATE INDEX IF NOT EXISTS event_log_created_idx
+    ON postrust.event_log (created_at, id);
 
 -- One row per attempt. status_code is null when no answer came, and response
 -- then says why.
@@ -127,15 +155,30 @@ pub fn install_sql() -> String {
     INSTALL.to_string()
 }
 
-/// What `role`, the one the server connects as, needs to deliver events and
-/// nothing more. In particular not `INSERT` on the outbox.
+/// What `role`, the one the server connects as, needs to deliver events and to
+/// answer the admin routes, and nothing more. In particular not `INSERT` on
+/// the outbox, and not the `DELETE` that retention needs: see
+/// [`grant_retention_sql`].
 pub fn grant_sql(role: &str) -> Result<String, ConfigError> {
     check_identifier("role", role)?;
     let role = escape_ident(role);
     Ok(format!(
         "GRANT USAGE ON SCHEMA postrust TO {role};\n\
          GRANT SELECT, UPDATE ON postrust.event_log TO {role};\n\
-         GRANT INSERT ON postrust.event_invocation_log TO {role};\n"
+         GRANT SELECT, INSERT ON postrust.event_invocation_log TO {role};\n"
+    ))
+}
+
+/// What `role` needs beside [`grant_sql`] when a retention limit is set
+/// ([`EventTriggers::keep_delivered_for`](crate::EventTriggers::keep_delivered_for)).
+///
+/// Apart, so that a server that deletes nothing cannot. Nothing is needed on
+/// the invocation log, whose rows go with their event.
+pub fn grant_retention_sql(role: &str) -> Result<String, ConfigError> {
+    check_identifier("role", role)?;
+    Ok(format!(
+        "GRANT DELETE ON postrust.event_log TO {};\n",
+        escape_ident(role)
     ))
 }
 
@@ -370,5 +413,12 @@ CREATE TRIGGER "postrust_on_update_order-paid"
         let sql = grant_sql(r#"a"b"#).unwrap();
         assert_eq!(sql.matches(r#"TO "a""b";"#).count(), 3, "{sql}");
         assert!(grant_sql("").is_err());
+        assert!(!sql.contains("DELETE"), "{sql}");
+
+        assert_eq!(
+            grant_retention_sql(r#"a"b"#).unwrap(),
+            "GRANT DELETE ON postrust.event_log TO \"a\"\"b\";\n"
+        );
+        assert!(grant_retention_sql("").is_err());
     }
 }

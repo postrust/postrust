@@ -13,6 +13,8 @@ publish = false
 
 [dependencies]
 postrust-server.workspace = true
+# What an administrator is: Hasura's admin secret.
+postrust-auth.workspace = true
 # Identifier and literal quoting for the generated DDL.
 postrust-sql.workspace = true
 tokio = { workspace = true, features = ["full"] }
@@ -26,10 +28,12 @@ tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+# The admin routes.
+axum.workspace = true
 
 [dev-dependencies]
 # The documentation example reads a configuration.
 postrust-core.workspace = true
-# The webhook the integration tests deliver to.
-axum.workspace = true
 pretty_assertions.workspace = true
+# Tokens for the admin routes to accept and refuse.
+jsonwebtoken.workspace = true

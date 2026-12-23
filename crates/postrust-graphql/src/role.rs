@@ -48,10 +48,28 @@
 //! roots, `insert_one`, the `_by_pk` writes, a relationship pointing at it, a
 //! function returning it) is left out with the type.
 //!
-//! What is left over goes on [`SchemaConfig`]: `allow_aggregations`, which is
-//! a fact about a permission rather than about a table.
+//! What is left over is asked where the fields are generated, of the role
+//! named by [`SchemaConfig`]: `allow_aggregations`, `query_root_fields` and
+//! `subscription_root_fields`, which are facts about a permission rather than
+//! about a table.
+//!
+//! `allow_aggregations` is the one with several places to be right in, since
+//! a table is aggregated from its own root, through every relationship to it,
+//! by a predicate over one, and by every function returning its rows. It is
+//! asked once, in [`build_schema`], and written on each generated field that
+//! has an aggregate beside it; and the aggregate types of a table that may not
+//! be aggregated are never registered, so a place that forgot to look would
+//! name a type that is not there and the role's schema would not build.
+//!
+//! A table whose root fields are all withheld is still a
+//! table the role reads -- through a relationship -- so it stays in the cache
+//! with its type, and only the root fields are not built. The two roots are
+//! answered in one place, on [`QueryField`], and each root's builder leaves
+//! out what is not exposed on it.
 //!
 //! [`SchemaConfig`]: crate::schema::SchemaConfig
+//! [`QueryField`]: crate::schema::QueryField
+//! [`build_schema`]: crate::schema::build_schema
 
 use crate::names::NameOverrides;
 use postrust_core::schema_cache::{SchemaCache, Table};
@@ -298,6 +316,27 @@ impl Fault {
             Self::MissingSessionVariable(_) => "not-found",
         }
     }
+
+    /// What to tell a caller that was asking under this grant.
+    ///
+    /// The fault does not carry the verb, and every write used to be refused
+    /// for having "no permission to read" as a result -- an upsert by a role
+    /// that reads the table perfectly well included. `Display` can only say
+    /// that something is missing; this says which grant.
+    pub(crate) fn for_verb(&self, verb: Verb) -> String {
+        match self {
+            Self::NoPermission { role, table } => {
+                let grant = match verb {
+                    Verb::Select => "select",
+                    Verb::Insert => "insert",
+                    Verb::Update => "update",
+                    Verb::Delete => "delete",
+                };
+                format!("role \"{role}\" has no {grant} permission on \"{table}\"")
+            }
+            Self::MissingSessionVariable(message) => message.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for Fault {
@@ -305,7 +344,7 @@ impl std::fmt::Display for Fault {
         match self {
             Self::NoPermission { role, table } => write!(
                 f,
-                "role \"{}\" has no permission to read \"{}\"",
+                "role \"{}\" has no permission for this operation on \"{}\"",
                 role, table
             ),
             Self::MissingSessionVariable(message) => f.write_str(message),
@@ -816,6 +855,28 @@ pub fn allows_aggregations(names: &NameOverrides, schema: &str, table: &str, rol
         .permissions(schema, table, role)
         .and_then(|granted| granted.select.as_ref())
         .is_some_and(|select| select.allow_aggregations)
+}
+
+/// The roots a role's select permission leaves one of a table's fields on.
+///
+/// Each kind of root field is asked about separately: a role may be granted a
+/// table by key and not as a list. A role with no select permission is exposed
+/// nothing.
+pub(crate) fn exposed_on(
+    names: &NameOverrides,
+    schema: &str,
+    table: &str,
+    role: &str,
+    query: crate::names::QueryRootField,
+    subscription: crate::names::SubscriptionRootField,
+) -> crate::schema::RootExposure {
+    let select = names
+        .permissions(schema, table, role)
+        .and_then(|granted| granted.select.as_ref());
+    crate::schema::RootExposure {
+        query: select.is_some_and(|select| select.on_query_root(query)),
+        subscription: select.is_some_and(|select| select.on_subscription_root(subscription)),
+    }
 }
 
 #[cfg(test)]
@@ -1530,6 +1591,24 @@ mod tests {
         assert!(!allows_aggregations(
             &names, "public", "article", "stranger"
         ));
+    }
+
+    /// A refusal names the grant that is missing, not always the one to read.
+    #[test]
+    fn a_refusal_names_the_grant_that_is_missing() {
+        let names = names();
+        let session = HashMap::new();
+        let caller = Caller {
+            role: Some("narrow"),
+            session: &session,
+        };
+        // `narrow` reads and inserts `article`, and does not update it.
+        let fault = presets(&caller, &names, "public", "article", Verb::Update).unwrap_err();
+        assert_eq!(fault.code(), "permission-error");
+        assert_eq!(
+            fault.for_verb(Verb::Update),
+            "role \"narrow\" has no update permission on \"article\""
+        );
     }
 
     /// A caller with no Hasura role is unrestricted only where there is no

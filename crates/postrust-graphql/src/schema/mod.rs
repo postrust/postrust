@@ -385,6 +385,11 @@ pub struct FunctionField {
     pub session_argument: Option<String>,
     /// Whether it may write, and so belongs on the mutation root.
     pub volatile: bool,
+    /// Whether `<name>_aggregate` is built beside it.
+    ///
+    /// The rows are the returned table's, so whether they may be counted is
+    /// that table's select permission to say, by `allow_aggregations`.
+    pub aggregates: bool,
     /// Description from the function's comment.
     pub description: Option<String>,
 }
@@ -781,6 +786,32 @@ impl GeneratedSchema {
     }
 }
 
+/// Which operation roots a generated field is put on.
+///
+/// The query root and the subscription root are built from one list of fields,
+/// and a select permission may withhold a field from either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RootExposure {
+    /// Whether it is on the query root.
+    pub query: bool,
+    /// Whether it is on the subscription root.
+    pub subscription: bool,
+}
+
+impl RootExposure {
+    /// On both, which is what a permission that says nothing leaves.
+    pub const ALL: Self = Self {
+        query: true,
+        subscription: true,
+    };
+
+    /// Whether it is on either.
+    pub fn any(self) -> bool {
+        self.query || self.subscription
+    }
+}
+
 /// A query field for a table (e.g., users, userByPk).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -836,6 +867,16 @@ pub struct QueryField {
     /// type to hang a list root on. The field is still carried so that the
     /// aggregate root beside it is built.
     pub rows: bool,
+    /// Which roots this field is on, by the role's `query_root_fields` and
+    /// `subscription_root_fields`.
+    ///
+    /// Separate from `rows`, which says the table has a row type at all: a
+    /// field withheld from both roots leaves the type behind for the
+    /// relationships that point at it.
+    pub exposed: RootExposure,
+    /// The same for the aggregate root beside it, which a permission lists on
+    /// its own. Means nothing where `aggregates` is false.
+    pub aggregate_exposed: RootExposure,
 }
 
 impl QueryField {
@@ -873,6 +914,8 @@ impl QueryField {
             aggregate_description: None,
             aggregates: true,
             rows: true,
+            exposed: RootExposure::ALL,
+            aggregate_exposed: RootExposure::ALL,
         }
     }
 
@@ -921,6 +964,8 @@ impl QueryField {
             aggregate_description: None,
             aggregates: true,
             rows: true,
+            exposed: RootExposure::ALL,
+            aggregate_exposed: RootExposure::ALL,
         })
     }
 }
@@ -1241,6 +1286,17 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         type_names.insert(key, type_name);
     }
 
+    // Whether this role may aggregate the rows of a table, however it reaches
+    // them. Asked here for the table's own root, for every relationship to it
+    // and for every function returning its rows, so that the three cannot
+    // disagree. The unrestricted schema aggregates whatever the database will.
+    let may_aggregate = |schema: &str, table: &str| {
+        config
+            .role
+            .as_deref()
+            .is_none_or(|role| crate::role::allows_aggregations(&config.names, schema, table, role))
+    };
+
     // The tables this role may read. Needed after the loop, by
     // anything that would answer with a row of one.
     let mut readable_tables: HashSet<QualifiedIdentifier> = HashSet::new();
@@ -1326,13 +1382,33 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             .names
             .root_comment(&table.schema, &table.name, "select_aggregate")
             .map(str::to_string);
-        // Whether this role may count what it can read. Only asked where a
-        // role is building its own schema; the unrestricted one aggregates
-        // whatever the database will.
-        if let Some(role) = &config.role {
-            list.aggregates =
-                crate::role::allows_aggregations(&config.names, &table.schema, &table.name, role);
-        }
+        // Whether this role may count what it can read.
+        list.aggregates = may_aggregate(&table.schema, &table.name);
+        // Which of the three the permission leaves on each root. A field left
+        // on neither is kept in the list all the same: its name stays taken,
+        // so a function that shares it does not appear in its place for the
+        // one role the table was hidden from.
+        use crate::names::{QueryRootField, SubscriptionRootField};
+        let exposed = |query, subscription| match config.role.as_deref() {
+            None => RootExposure::ALL,
+            Some(role) => crate::role::exposed_on(
+                &config.names,
+                &table.schema,
+                &table.name,
+                role,
+                query,
+                subscription,
+            ),
+        };
+        list.exposed = exposed(QueryRootField::Select, SubscriptionRootField::Select);
+        list.aggregate_exposed = exposed(
+            QueryRootField::SelectAggregate,
+            SubscriptionRootField::SelectAggregate,
+        );
+        let by_pk_exposed = exposed(
+            QueryRootField::SelectByPk,
+            SubscriptionRootField::SelectByPk,
+        );
         // A table with no readable field still gets its list entry when the
         // role may count it: the aggregate root is built beside that entry
         // rather than being one of its own, and `rows` is what says the list
@@ -1349,6 +1425,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                 by_pk.name = format!("{}_by_pk", base_name);
                 rename(&mut by_pk, "select_by_pk");
                 by_pk.name = config.root_field_name(&by_pk.name);
+                by_pk.exposed = by_pk_exposed;
                 query_fields.push(by_pk);
             }
         }
@@ -1416,7 +1493,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // what the table has; otherwise reflection offers one per foreign
         // key, which is what a document saying nothing about a table has
         // always meant. See `TableNames::declared_relationships`.
-        let rels = match config
+        let mut rels = match config
             .names
             .declared_relationships(&table.schema, &table.name)
         {
@@ -1439,11 +1516,23 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             ),
         };
 
+        // The permission that decides is the one on the far side: it is those
+        // rows being counted.
+        for rel in &mut rels {
+            let target = rel.relationship.foreign_table();
+            rel.aggregates = may_aggregate(&target.schema, &target.name);
+        }
+
         if !rels.is_empty() {
             relationship_fields.insert(type_name.clone(), rels);
         }
 
-        if config.enable_federation && readable && has_whole_key(table) {
+        // `_entities` reads a row by its key from the query root, so it goes
+        // where `select_by_pk` goes. Stricter than Hasura, which resolves an
+        // entity whatever `query_root_fields` says -- but there a table is an
+        // entity only where its own metadata makes it one, and here federation
+        // is one switch for every table, so nobody decided it for this one.
+        if config.enable_federation && readable && by_pk_exposed.query && has_whole_key(table) {
             let key_fields: Vec<String> = obj_type
                 .fields
                 .iter()
@@ -1722,6 +1811,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                 }
             }
 
+            let aggregates = may_aggregate(target_schema, target_table);
             function_fields.push(FunctionField {
                 name: config.root_field_name(&routine.name),
                 schema_name: routine.schema.clone(),
@@ -1742,6 +1832,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                     .find(|param| is_session_argument(param))
                     .map(|param| param.name.clone()),
                 volatile,
+                aggregates,
                 description: routine.description.clone(),
             });
         }
