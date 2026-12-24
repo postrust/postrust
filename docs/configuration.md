@@ -157,6 +157,8 @@ against Hasura keep sending the headers it already sends.
 |----------|-------------|---------|
 | `PGRST_HASURA_ADMIN_SECRET` | Shared secret authenticating an administrator (alias: `HASURA_GRAPHQL_ADMIN_SECRET`) | (none) |
 | `PGRST_HASURA_UNAUTHORIZED_ROLE` | Role for a request nothing authenticated (alias: `HASURA_GRAPHQL_UNAUTHORIZED_ROLE`) | (none) |
+| `PGRST_HASURA_AUTH_HOOK` | Address asked who each GraphQL caller is, in place of a token; needs the admin secret (alias: `HASURA_GRAPHQL_AUTH_HOOK`) | (none) |
+| `PGRST_HASURA_AUTH_HOOK_MODE` | `GET` or `POST` (alias: `HASURA_GRAPHQL_AUTH_HOOK_MODE`) | `GET` |
 
 Both spellings are read, so a deployment migrating from Hasura can keep the
 names already in its compose file; the `PGRST_` name wins where both are set.
@@ -271,6 +273,36 @@ tried to be an administrator and failed is not then treated as a stranger.
 The variable does nothing without an admin secret, and the server warns at
 startup when it is set alone: with no secret there is no gate, and a request
 with no token is answered as `PGRST_DB_ANON_ROLE`.
+
+### Webhook authentication
+
+With `PGRST_HASURA_AUTH_HOOK` set, another server says who a GraphQL caller
+is, as with Hasura's `HASURA_GRAPHQL_AUTH_HOOK`. It is sent the caller's
+headers -- as the headers of a `GET`, or as `{"headers": {...}}` in a `POST`
+-- and answers:
+
+- `200` with a JSON object of `X-Hasura-*` strings. `X-Hasura-Role` is
+  required; the rest are the session variables.
+- `401` to refuse the caller (`access-denied`).
+- Anything else, an answer that cannot be read, a redirect, or no answer in
+  10 seconds: the request fails with code `unexpected`, and the reason goes to
+  the log only.
+
+A request with the admin secret is settled by this server, and the hook is
+neither asked nor shown the secret. Every other GraphQL request is the hook's:
+a token is not verified on `/v1/graphql` even when `PGRST_JWT_SECRET` is set
+(REST still verifies it), and `PGRST_HASURA_UNAUTHORIZED_ROLE` is not used.
+The transaction runs as `PGRST_DB_ANON_ROLE`, as it does for the admin secret.
+The server does not start with a hook and no admin secret.
+
+Over HTTP the hook is asked at every request, once per operation in a batch;
+nothing is cached. Over a WebSocket it is asked once, at `connection_init`,
+and a `Cache-Control: max-age` above zero on its answer ends the connection's identity
+after that long.
+
+Differences from Hasura: the `POST` body has no `request` member; the
+`Expires` header is not read, only `max-age`; a reserved name in the answer
+(`X-Hasura-Admin-Secret` and the like) is dropped.
 
 ## Server Settings
 

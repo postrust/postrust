@@ -191,6 +191,16 @@ pub struct AppConfig {
     /// refused rather than answered as a stranger.
     pub hasura_unauthorized_role: Option<String>,
 
+    /// An address that is asked who each GraphQL caller is, in place of
+    /// verifying a token. Hasura's `HASURA_GRAPHQL_AUTH_HOOK`. It needs
+    /// `hasura_admin_secret`, and REST is not affected by it.
+    pub hasura_auth_hook: Option<String>,
+
+    /// `GET` (the default) or `POST`: how the hook is sent the caller's
+    /// headers. Hasura's `HASURA_GRAPHQL_AUTH_HOOK_MODE`. Kept as written;
+    /// the server refuses to start on anything else.
+    pub hasura_auth_hook_mode: Option<String>,
+
     // ========================================================================
     // OpenAPI Settings
     // ========================================================================
@@ -338,6 +348,8 @@ impl Default for AppConfig {
             jwt_jwks_refresh: default_jwt_jwks_refresh(),
             hasura_admin_secret: None,
             hasura_unauthorized_role: None,
+            hasura_auth_hook: None,
+            hasura_auth_hook_mode: None,
             openapi_server_proxy_uri: None,
             openapi_mode: OpenApiMode::FollowPrivileges,
             log_level: default_log_level(),
@@ -713,6 +725,23 @@ impl AppConfig {
             if let Ok(role) = get(var) {
                 if !role.is_empty() {
                     config.hasura_unauthorized_role = Some(role);
+                }
+            }
+        }
+        for var in ["HASURA_GRAPHQL_AUTH_HOOK", "PGRST_HASURA_AUTH_HOOK"] {
+            if let Ok(hook) = get(var) {
+                if !hook.is_empty() {
+                    config.hasura_auth_hook = Some(hook);
+                }
+            }
+        }
+        for var in [
+            "HASURA_GRAPHQL_AUTH_HOOK_MODE",
+            "PGRST_HASURA_AUTH_HOOK_MODE",
+        ] {
+            if let Ok(mode) = get(var) {
+                if !mode.is_empty() {
+                    config.hasura_auth_hook_mode = Some(mode);
                 }
             }
         }

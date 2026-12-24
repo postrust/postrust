@@ -22,6 +22,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod app;
+#[cfg(feature = "graphql")]
+mod auth_hook;
 pub mod build;
 pub mod custom;
 mod error;

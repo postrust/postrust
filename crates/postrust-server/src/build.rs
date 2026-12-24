@@ -655,6 +655,9 @@ async fn assemble(
                 metadata_changes: tokio::sync::watch::Receiver<u64>,
                 /// Makes the calls a permission's `validate_input` asks for.
                 validator: Arc<crate::validate::HttpValidator>,
+                /// Asked who a caller is, where one is configured. Tokens are
+                /// then not read here at all.
+                auth_hook: Option<Arc<crate::auth_hook::AuthHook>>,
             }
 
             impl GraphQLAppState {
@@ -696,7 +699,16 @@ async fn assemble(
                 validator: Arc::new(
                     crate::validate::HttpValidator::new().map_err(|e| anyhow::anyhow!(e))?,
                 ),
+                auth_hook: crate::auth_hook::AuthHook::from_config(&config)
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .map(Arc::new),
             };
+            if graphql_app_state.auth_hook.is_some() {
+                tracing::info!(
+                    "GraphQL callers are identified by the auth hook; tokens are not read \
+                     on /v1/graphql"
+                );
+            }
 
             // Wrapper handler that creates context from request with proper auth
             /// A body that is a JSON *array* is a batch: several operations
@@ -801,10 +813,35 @@ async fn assemble(
                 postrust_auth::ensure_keys(auth_header, &app_state.rest.jwt_config).await;
             }
 
+            /// What the auth hook says about the caller, where there is a
+            /// hook and the admin secret has not already settled who it is.
+            /// Asked before the synchronous [`graphql_identity`], which is
+            /// handed the answer.
+            async fn ask_hook(
+                app_state: &GraphQLAppState,
+                headers: &HeaderMap,
+            ) -> Option<crate::auth_hook::Answer> {
+                let hook = app_state.auth_hook.as_ref()?;
+                let pairs: Vec<(&str, &str)> = headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value.to_str().ok().map(|value| (name.as_str(), value))
+                    })
+                    .collect();
+                // A caller offering the secret is this server's to answer,
+                // right or wrong, and the hook is not told about it.
+                match postrust_auth::hasura::from_admin_secret(&app_state.hasura_auth, &pairs) {
+                    postrust_auth::SecretOutcome::Accepted(_)
+                    | postrust_auth::SecretOutcome::Rejected => None,
+                    _ => Some(hook.ask(headers).await),
+                }
+            }
+
             /// The caller's identity, or the Hasura-shaped body refusing it.
             fn graphql_identity(
                 app_state: &GraphQLAppState,
                 headers: HeaderMap,
+                hooked: Option<crate::auth_hook::Answer>,
             ) -> Result<GraphQLIdentity, serde_json::Value> {
                 // Extract auth header and authenticate
                 let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
@@ -812,7 +849,13 @@ async fn assemble(
                 // Through the token cache where one is configured, as REST
                 // authenticates.
                 let jwt_config = &app_state.rest.jwt_config;
+                let hook_in_force = app_state.auth_hook.is_some();
                 let token = match &app_state.rest.jwt_cache {
+                    // With a hook, `Authorization` is the hook's to read. A
+                    // token this server could verify is not read beside it:
+                    // two authorities, and the caller picks which to satisfy.
+                    // Treated as a server with no secret treats one.
+                    _ if hook_in_force => Err(postrust_auth::JwtError::SecretMissing),
                     Some(cache) => cache.authenticate(auth_header, jwt_config),
                     None => postrust_auth::authenticate(auth_header, jwt_config),
                 };
@@ -877,6 +920,8 @@ async fn assemble(
                 enum Settled {
                     Token,
                     HasuraAuth,
+                    /// By the auth hook, until when it said, if it said.
+                    Hook(Option<i64>),
                     Nothing,
                 }
 
@@ -917,6 +962,28 @@ async fn assemble(
                     // -- and an administrator's secret beside it wins, as
                     // it does in Hasura.
                     (_, Some(refusal)) => return Err(refusal),
+                    // A hook is configured, so nothing below is asked: not a
+                    // token, and not the unauthorized role, which a hook that
+                    // wants strangers served names itself. No answer at all
+                    // means it was never asked, and that is refused rather
+                    // than read as anything.
+                    _ if hook_in_force => match hooked {
+                        Some(crate::auth_hook::Answer::Identity {
+                            role,
+                            session,
+                            expires_at,
+                        }) => (Some(role), session, false, Settled::Hook(expires_at)),
+                        Some(crate::auth_hook::Answer::Unauthorized) => {
+                            return Err(postrust_graphql::hasura::denied(
+                                "Authentication hook unauthorized this request",
+                            ));
+                        }
+                        Some(crate::auth_hook::Answer::Failed) | None => {
+                            return Err(postrust_graphql::hasura::unavailable(
+                                "Invalid response from authorization hook",
+                            ));
+                        }
+                    },
                     // Nothing settled by the secret. A verified token speaks
                     // next, and session variables come from its claims.
                     //
@@ -983,6 +1050,7 @@ async fn assemble(
                 };
                 let expires_at = match settled {
                     Settled::Token => token_expires_at,
+                    Settled::Hook(until) => until,
                     Settled::HasuraAuth | Settled::Nothing => None,
                 };
 
@@ -998,7 +1066,9 @@ async fn assemble(
                 // rather than being told it is anonymous.
                 let Some(auth_result) = auth_result else {
                     return Err(match settled {
-                        Settled::HasuraAuth => postrust_graphql::hasura::no_database_role(),
+                        Settled::HasuraAuth | Settled::Hook(_) => {
+                            postrust_graphql::hasura::no_database_role()
+                        }
                         Settled::Token | Settled::Nothing => {
                             postrust_graphql::hasura::anonymous_disabled()
                         }
@@ -1193,7 +1263,8 @@ async fn assemble(
                 req: async_graphql::Request,
             ) -> serde_json::Value {
                 ensure_keys(&app_state, &headers).await;
-                let identity = match graphql_identity(&app_state, headers) {
+                let hooked = ask_hook(&app_state, &headers).await;
+                let identity = match graphql_identity(&app_state, headers, hooked) {
                     Ok(identity) => identity,
                     Err(refusal) => return refusal,
                 };
@@ -1451,7 +1522,8 @@ async fn assemble(
                         .on_connection_init(move |payload| async move {
                             let headers = connection_headers(headers, &payload);
                             ensure_keys(&init_state, &headers).await;
-                            match graphql_identity(&init_state, headers) {
+                            let hooked = ask_hook(&init_state, &headers).await;
+                            match graphql_identity(&init_state, headers, hooked) {
                                 Ok(identity) => {
                                     if let Some(exp) = identity.expires_at {
                                         let _ = expiry_known.send(exp);

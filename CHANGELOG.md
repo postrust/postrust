@@ -33,6 +33,13 @@ releases are described by their tags and the pull requests behind them.
 
 ### Added
 
+- **GraphQL: webhook authentication.** `PGRST_HASURA_AUTH_HOOK` (alias
+  `HASURA_GRAPHQL_AUTH_HOOK`), with `PGRST_HASURA_AUTH_HOOK_MODE` `GET` or
+  `POST`: another server is sent a GraphQL caller's headers and answers with
+  its role and session variables, in Hasura's contract. It needs the admin
+  secret, which still settles a request on its own. With a hook, tokens are
+  not read on `/v1/graphql`; REST is unchanged. See
+  [`docs/configuration.md`](docs/configuration.md).
 - **Plugins.** `postrust_server::Plugin`, added with `Builder::plugin`: routes,
   a layer around the whole application, a start-up check, background work and
   a schema reload hook and GraphQL root fields of its own (never in place of
