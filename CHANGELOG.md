@@ -7,6 +7,10 @@ releases are described by their tags and the pull requests behind them.
 
 ### Security
 
+- **A reserved session variable spelled with an underscore is dropped.** An
+  `x-hasura-admin_secret` header or claim was kept as a session variable
+  (holding whatever the caller sent, not the server's secret) and shown to
+  SQL as `x-hasura-admin-secret`.
 - **`allow_aggregations` is enforced on every route to an aggregate.** A
   GraphQL role whose select permission on a table does not set
   `allow_aggregations` could still aggregate that table's rows through a
@@ -56,8 +60,10 @@ releases are described by their tags and the pull requests behind them.
   from a fixed value or a session variable, and remotes can be read from
   Hasura's metadata; what cannot be carried over faithfully
   (`forward_client_headers`, name mappings) is refused rather than dropped.
-  No subscriptions or remote relationships, and session variables are not
-  sent to a remote as headers, which Hasura does.
+  A remote can be sent the caller's session variables as headers and the
+  client's own request headers, each only when asked for (remotes read from
+  Hasura metadata get Hasura's behaviour); a client's own `x-hasura-*`
+  headers are never passed on. No subscriptions or remote relationships.
 - **`PGRST_GRAPHQL_TRACKED_ONLY`** serves an administrator only the tables
   the GraphQL metadata names, as Hasura serves only what it tracks. Off by
   default.
@@ -75,6 +81,9 @@ releases are described by their tags and the pull requests behind them.
   events are off unless asked for, since they let an administrator have the
   server call any address it can reach; an event may name only the
   environment variables the operator offered.
+- **Plugins can add a field to a table's rows** (`TableField`), answered from
+  columns of the row. A role gets it only if it can read the table and every
+  column the field requires.
 - **`validate_input` on GraphQL write permissions.** An insert, update or
   delete permission may name a webhook that is asked before the write, with
   Hasura's payload and Hasura's reading of the answer; a refusal carries the

@@ -250,3 +250,180 @@ async fn a_plugin_field_that_cannot_be_added_stops_the_start() {
     assert!(refused.contains("plugins add"), "{refused}");
     assert!(refused.contains("__not_a_plugins_to_take"), "{refused}");
 }
+
+/// A plugin's field on a table's rows is answered wherever a row is: at the
+/// root, by key, through a relationship, under an aggregate's `nodes`, and in
+/// what a mutation returns -- from a column the request did not name.
+#[cfg(feature = "graphql")]
+#[tokio::test]
+#[ignore = "needs DATABASE_URL and writes to that database"]
+async fn a_plugin_adds_a_field_to_a_tables_rows() {
+    use postrust_server::graphql::async_graphql::dynamic::{FieldFuture, TypeRef};
+    use postrust_server::graphql::async_graphql::Value;
+    use postrust_server::graphql::{SchemaExtender, SchemaExtension, Scope, TableField};
+    use tower::ServiceExt;
+
+    const AUTHOR: &str = "plugins_row_author";
+    const BOOK: &str = "plugins_row_book";
+
+    struct Shout;
+
+    impl SchemaExtension for Shout {
+        fn name(&self) -> &str {
+            "shout"
+        }
+        fn extend(&self, _: Scope<'_>, schema: &mut SchemaExtender) -> Result<(), String> {
+            schema.table_field(
+                TableField::new(
+                    "public",
+                    AUTHOR,
+                    "shout",
+                    TypeRef::named(TypeRef::STRING),
+                    |_, row| {
+                        FieldFuture::new(async move {
+                            Ok(row
+                                .get("name")
+                                .and_then(|name| name.as_str())
+                                .map(|name| Value::from(name.to_uppercase())))
+                        })
+                    },
+                )
+                .requires(["name"]),
+            );
+            Ok(())
+        }
+    }
+
+    impl Plugin for Shout {
+        fn name(&self) -> &'static str {
+            "shout"
+        }
+        fn graphql(&self) -> Option<Arc<dyn SchemaExtension>> {
+            Some(Arc::new(Shout))
+        }
+    }
+
+    let mut config = AppConfig::default();
+    config.db_uri = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    config.db_pool_size = 2;
+    config.hasura_admin_secret = Some("plugins-test-secret".to_string());
+    let pool = sqlx::PgPool::connect(&config.db_uri).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS public.{BOOK}, public.{AUTHOR};
+         CREATE TABLE public.{AUTHOR} (id int PRIMARY KEY, name text);
+         CREATE TABLE public.{BOOK} (
+             id int PRIMARY KEY,
+             author_id int NOT NULL REFERENCES public.{AUTHOR}
+         );
+         INSERT INTO public.{AUTHOR} VALUES (1, 'ada'), (2, NULL);
+         INSERT INTO public.{BOOK} VALUES (1, 1);"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let me: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    config.db_anon_role = Some(me);
+
+    let app = Builder::new(config, Host::LAMBDA)
+        .plugin(Shout)
+        .build()
+        .await
+        .unwrap_or_else(|e| panic!("the application builds: {e}"))
+        .router;
+    let ask = |query: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::post("/v1/graphql")
+                        .header("content-type", "application/json")
+                        .header("x-hasura-admin-secret", "plugins-test-secret")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({ "query": query }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(answer.get("errors").is_none(), "{query}: {answer}");
+            answer["data"].clone()
+        }
+    };
+
+    // At the root, without the column it is answered from being asked for,
+    // and null where the resolver says so.
+    let data = ask(format!("{{ {AUTHOR}(order_by: {{id: asc}}) {{ shout }} }}")).await;
+    assert_eq!(
+        data[AUTHOR],
+        serde_json::json!([{"shout": "ADA"}, {"shout": null}])
+    );
+    let data = ask(format!("{{ {AUTHOR}_by_pk(id: 1) {{ id shout }} }}")).await;
+    assert_eq!(
+        data[format!("{AUTHOR}_by_pk")],
+        serde_json::json!({"id": 1, "shout": "ADA"})
+    );
+
+    // Through whatever the relationship from a book to its author is called.
+    let data = ask(format!(
+        "{{ __type(name: \"{BOOK}\") {{ fields {{ name type {{ name ofType {{ name }} }} }} }} }}"
+    ))
+    .await;
+    let relationship = data["__type"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["type"]["name"] == AUTHOR || field["type"]["ofType"]["name"] == AUTHOR)
+        .unwrap_or_else(|| panic!("no relationship to the author in {data}"))["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let data = ask(format!("{{ {BOOK} {{ {relationship} {{ shout }} }} }}")).await;
+    assert_eq!(data[BOOK][0][&relationship]["shout"], "ADA");
+
+    // Under an aggregate's rows, which are built from what was asked for.
+    let data = ask(format!(
+        "{{ {AUTHOR}_aggregate(where: {{id: {{_eq: 1}}}}) {{ aggregate {{ count }} nodes {{ shout }} }} }}"
+    ))
+    .await;
+    assert_eq!(
+        data[format!("{AUTHOR}_aggregate")],
+        serde_json::json!({"aggregate": {"count": 1}, "nodes": [{"shout": "ADA"}]})
+    );
+
+    // In what a write returns.
+    let data = ask(format!(
+        "mutation {{ insert_{AUTHOR}(objects: [{{id: 3, name: \"grace\"}}]) {{ returning {{ shout }} }} }}"
+    ))
+    .await;
+    assert_eq!(
+        data[format!("insert_{AUTHOR}")]["returning"],
+        serde_json::json!([{"shout": "GRACE"}])
+    );
+    let data = ask(format!(
+        "mutation {{ update_{AUTHOR}_by_pk(pk_columns: {{id: 3}}, _set: {{name: \"hopper\"}}) {{ shout }} }}"
+    ))
+    .await;
+    assert_eq!(data[format!("update_{AUTHOR}_by_pk")]["shout"], "HOPPER");
+    let data = ask(format!(
+        "mutation {{ delete_{AUTHOR}(where: {{id: {{_eq: 3}}}}) {{ returning {{ shout }} }} }}"
+    ))
+    .await;
+    assert_eq!(
+        data[format!("delete_{AUTHOR}")]["returning"],
+        serde_json::json!([{"shout": "HOPPER"}])
+    );
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE public.{BOOK}, public.{AUTHOR}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+}

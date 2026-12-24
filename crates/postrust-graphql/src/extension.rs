@@ -25,9 +25,28 @@
 //! - **Reach a role nobody named.** The schema a role the document does not
 //!   name is answered from is built without extensions. An unrecognised role
 //!   has been granted nothing, and that includes what extensions add.
-//! - **Add to a table's type.** There is no hook for it. A field on a table's
-//!   type would be reached through every relationship to that table, by every
-//!   role that can read it.
+//!
+//! # Fields on a table's type
+//!
+//! A [`TableField`] is a field on the type of a table's rows, answered from
+//! some of the row's columns: what a relationship to another service is built
+//! on. It is reached wherever the row is -- from the table's roots, through
+//! every relationship to the table, in what a mutation returns, and in a
+//! subscription -- so it is narrowed by more than the extension's own choice
+//! of roles:
+//!
+//! - A role that cannot read the table has no type to put it on, and does not
+//!   get it.
+//! - A role that cannot read every column the field
+//!   [requires](TableField::requires) does not get it either. The field is a
+//!   function of those columns, and answering it would tell the role
+//!   something about values it was not given. This is Hasura's rule for a
+//!   remote relationship.
+//! - It cannot take the name of a column, a relationship or another added
+//!   field.
+//!
+//! The resolver is called once for each row. One that asks another service
+//! should gather the rows of a request and ask once.
 //!
 //! Subscriptions are not extended: there is no hook for the subscription root.
 
@@ -97,12 +116,121 @@ impl RootField {
     }
 }
 
+/// The columns of the row a [`TableField`] is being answered for: the ones it
+/// said it [requires](TableField::requires), by the table's own column names.
+#[derive(Debug, Clone, Default)]
+pub struct ParentRow {
+    columns: Vec<(String, serde_json::Value)>,
+}
+
+impl ParentRow {
+    /// The value of a required column. `None` for a column that was not
+    /// required; a column that is null in the row is `Some(Value::Null)`.
+    pub fn get(&self, column: &str) -> Option<&serde_json::Value> {
+        self.columns
+            .iter()
+            .find(|(name, _)| name == column)
+            .map(|(_, value)| value)
+    }
+
+    /// Every required column with its value, in the order they were required.
+    pub fn columns(&self) -> &[(String, serde_json::Value)] {
+        &self.columns
+    }
+
+    fn read(ctx: &ResolverContext<'_>, wanted: &[(String, async_graphql::Name)]) -> Self {
+        let row = match ctx.parent_value.as_value() {
+            Some(async_graphql::Value::Object(row)) => Some(row),
+            _ => None,
+        };
+        ParentRow {
+            columns: wanted
+                .iter()
+                .filter_map(|(column, field)| {
+                    let value = row?.get(field)?.clone().into_json().ok()?;
+                    Some((column.clone(), value))
+                })
+                .collect(),
+        }
+    }
+}
+
+type TableResolver =
+    Arc<dyn for<'a> Fn(ResolverContext<'a>, ParentRow) -> FieldFuture<'a> + Send + Sync>;
+
+/// A field for the type of a table's rows. See the module documentation for
+/// who gets it.
+pub struct TableField {
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    pub(crate) name: String,
+    ty: TypeRef,
+    pub(crate) requires: Vec<String>,
+    resolver: TableResolver,
+    configure: Vec<Box<dyn FnOnce(Field) -> Field + Send>>,
+    /// The extension that added it, for an error.
+    pub(crate) owner: String,
+}
+
+impl TableField {
+    /// A field called `name` on the rows of `schema.table`, of type `ty`,
+    /// answered by `resolver_fn` from the row's required columns.
+    pub fn new<F>(
+        schema: impl Into<String>,
+        table: impl Into<String>,
+        name: impl Into<String>,
+        ty: impl Into<TypeRef>,
+        resolver_fn: F,
+    ) -> Self
+    where
+        F: for<'a> Fn(ResolverContext<'a>, ParentRow) -> FieldFuture<'a> + Send + Sync + 'static,
+    {
+        TableField {
+            schema: schema.into(),
+            table: table.into(),
+            name: name.into(),
+            ty: ty.into(),
+            requires: Vec::new(),
+            resolver: Arc::new(resolver_fn),
+            configure: Vec::new(),
+            owner: String::new(),
+        }
+    }
+
+    /// The columns of the row the resolver is handed, by the table's own
+    /// names. A role that cannot read all of them does not get the field.
+    pub fn requires<C: Into<String>>(mut self, columns: impl IntoIterator<Item = C>) -> Self {
+        self.requires.extend(columns.into_iter().map(Into::into));
+        self
+    }
+
+    /// Finish the field: its arguments, its description.
+    pub fn with(mut self, configure: impl FnOnce(Field) -> Field + Send + 'static) -> Self {
+        self.configure.push(Box::new(configure));
+        self
+    }
+
+    /// The field itself, reading the required columns from the parent under
+    /// the names `exposed` says they have there.
+    pub(crate) fn into_field(self, exposed: Vec<(String, async_graphql::Name)>) -> Field {
+        let resolver = self.resolver;
+        let field = Field::new(self.name, self.ty, move |ctx| {
+            let row = ParentRow::read(&ctx, &exposed);
+            resolver(ctx, row)
+        });
+        self.configure
+            .into_iter()
+            .fold(field, |field, configure| configure(field))
+    }
+}
+
 /// What an extension adds, gathered before any of it is applied.
 #[derive(Default)]
 pub struct SchemaExtender {
     pub(crate) query: Vec<RootField>,
     pub(crate) mutation: Vec<RootField>,
     pub(crate) types: Vec<(String, Type)>,
+    pub(crate) tables: Vec<TableField>,
 }
 
 impl SchemaExtender {
@@ -119,6 +247,12 @@ impl SchemaExtender {
         self
     }
 
+    /// A field on the type of a table's rows.
+    pub fn table_field(&mut self, field: TableField) -> &mut Self {
+        self.tables.push(field);
+        self
+    }
+
     /// A type the added fields name: an object, an input, an enum, a scalar.
     pub fn register(&mut self, ty: impl Into<Type>) -> &mut Self {
         let ty = ty.into();
@@ -127,11 +261,12 @@ impl SchemaExtender {
     }
 
     /// The fields for each root, and the types, once checked.
-    pub(crate) fn into_parts(self) -> (Vec<Field>, Vec<Field>, Vec<Type>) {
+    pub(crate) fn into_parts(self) -> (Vec<Field>, Vec<Field>, Vec<Type>, Vec<TableField>) {
         (
             self.query.into_iter().map(|f| f.field).collect(),
             self.mutation.into_iter().map(|f| f.field).collect(),
             self.types.into_iter().map(|(_, ty)| ty).collect(),
+            self.tables,
         )
     }
 }
@@ -207,6 +342,7 @@ pub(crate) fn gather(
             .chain(&added.mutation)
             .map(|field| field.name.as_str())
             .chain(added.types.iter().map(|(name, _)| name.as_str()))
+            .chain(added.tables.iter().map(|field| field.name.as_str()))
             .find(|name| reserved(name))
         {
             return Err(format!(
@@ -239,6 +375,10 @@ pub(crate) fn gather(
         all.query.extend(added.query);
         all.mutation.extend(added.mutation);
         all.types.extend(added.types);
+        all.tables.extend(added.tables.into_iter().map(|mut field| {
+            field.owner = name.to_string();
+            field
+        }));
     }
     Ok(all)
 }

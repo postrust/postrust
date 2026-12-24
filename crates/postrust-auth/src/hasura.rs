@@ -110,11 +110,28 @@ pub enum SecretOutcome {
 /// itself rather than one of its attributes, and is reported separately. The
 /// backend-only flag is a request about which fields exist, not a fact about
 /// the caller.
+///
+/// `_` is read as `-`: a session variable is kept under the one spelling, so
+/// `admin_secret` would otherwise arrive as the name this refuses.
 fn reserved(name: &str) -> bool {
     matches!(
-        name,
+        name.replace('_', "-").as_str(),
         "admin-secret" | "access-key" | "role" | "use-backend-only-permissions"
     )
+}
+
+#[cfg(test)]
+mod reserved_tests {
+    #[test]
+    fn a_reserved_name_spelled_with_underscores_is_still_reserved() {
+        let session = super::session_from_headers(&[
+            ("X-Hasura-Admin_Secret", "guess"),
+            ("x-hasura-use_backend_only_permissions", "true"),
+            ("x-hasura-org_id", "7"),
+        ]);
+        assert_eq!(session.len(), 1, "{session:?}");
+        assert_eq!(session["org_id"], "7");
+    }
 }
 
 /// Reduce `x-hasura-*` headers to session variables.

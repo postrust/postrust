@@ -686,7 +686,26 @@ fn build_dynamic_schema(
         crate::extension::gather(extensions, crate::extension::Scope { role }, taken)
             .map_err(GraphQLError::SchemaGeneration)?
     };
-    let (extra_query, extra_mutation, extra_types) = extra.into_parts();
+    let (extra_query, extra_mutation, extra_types, mut extra_tables) = extra.into_parts();
+    // A field for a table this schema has no type for. Where the schema is a
+    // role's, that is a role that cannot read the table, and it does not get
+    // the field. Where it is the unrestricted one, nobody could ever be
+    // answered it, which is a mistake in how the field was declared.
+    if role.is_none() {
+        if let Some(field) = extra_tables.iter().find(|field| {
+            !generated.object_types.values().any(|obj| {
+                !obj.fields.is_empty()
+                    && obj.table.schema == field.schema
+                    && obj.table.name == field.table
+            })
+        }) {
+            return Err(GraphQLError::SchemaGeneration(format!(
+                "extension \"{}\" adds the field \"{}\" to \"{}.{}\", which this schema has no \
+                 type for",
+                field.owner, field.name, field.schema, field.table
+            )));
+        }
+    }
 
     // Create object types for each table
     let mut object_types: HashMap<String, Object> = HashMap::new();
@@ -704,11 +723,54 @@ fn build_dynamic_schema(
             .get(type_name)
             .map(|r| r.as_slice())
             .unwrap_or(&[]);
+        // The fields extensions add to this table's rows, for this role.
+        let mut added: Vec<(String, String, Field)> = Vec::new();
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut extra_tables)
+            .into_iter()
+            .partition(|field| obj.table.schema == field.schema && obj.table.name == field.table);
+        extra_tables = others;
+        for field in mine {
+            let mut exposed = Vec::with_capacity(field.requires.len());
+            let mut readable = true;
+            for column in &field.requires {
+                // A role's schema is built from the tables as that role sees
+                // them, where a column it may not read is simply absent. Only
+                // the unrestricted schema can tell that from a column that
+                // does not exist, and it is always built.
+                if obj.table.get_column(column).is_none() && role.is_some() {
+                    readable = false;
+                    continue;
+                }
+                if obj.table.get_column(column).is_none() {
+                    return Err(GraphQLError::SchemaGeneration(format!(
+                        "extension \"{}\" adds the field \"{}\" to \"{}.{}\", which has no \
+                         column \"{}\" for it to be answered from",
+                        field.owner, field.name, field.schema, field.table, column
+                    )));
+                }
+                let name = names
+                    .column(&field.schema, &field.table, column)
+                    .unwrap_or(column);
+                // A column this role may not read: the field is a function of
+                // it, so the role does not get the field.
+                readable &= obj.fields.iter().any(|f| f.name == name);
+                exposed.push((column.clone(), async_graphql::Name::new(name)));
+            }
+            if readable {
+                added.push((
+                    field.owner.clone(),
+                    field.name.clone(),
+                    field.into_field(exposed),
+                ));
+            }
+        }
         let table_obj = create_object_type(
             obj,
             relationships,
             generated.federation_entities.get(type_name),
-        );
+            added,
+        )
+        .map_err(GraphQLError::SchemaGeneration)?;
         object_types.insert(type_name.clone(), table_obj);
     }
 
@@ -1823,7 +1885,11 @@ fn create_object_type(
     obj: &TableObjectType,
     relationships: &[RelationshipField],
     federation_entity: Option<&FederationEntity>,
-) -> Object {
+    // Fields extensions add, as (extension, name, field). One that takes the
+    // name of anything else on the type is an error: unlike a relationship,
+    // nothing derived it, so there is no sensible loser to leave out.
+    added: Vec<(String, String, Field)>,
+) -> Result<Object, String> {
     let mut object = Object::new(&obj.name);
     let entity_is_shared = federation_entity.is_some_and(|entity| entity.shared);
     if let Some(entity) = federation_entity {
@@ -2106,12 +2172,23 @@ fn create_object_type(
         }
     }
 
+    for (owner, name, field) in added {
+        if !taken.insert(name.clone()) {
+            return Err(format!(
+                "extension \"{owner}\" adds the field \"{name}\" to \"{}\", which already has \
+                 one of that name",
+                obj.name
+            ));
+        }
+        fields.push((name, field));
+    }
+
     fields.sort_by(|(a, _), (b, _)| a.cmp(b));
     for (_, field) in fields {
         object = object.field(field);
     }
 
-    object
+    Ok(object)
 }
 
 /// A root field, whichever root it is on.
@@ -9322,16 +9399,51 @@ fn nested_aggregate_select(
                     names,
                 )?;
                 let mut columns: Vec<String> = Vec::new();
+                let mut named: HashSet<&str> = HashSet::new();
+                // Whether something was asked for that is neither a column
+                // nor computed from the row: a field an extension added,
+                // which is answered from columns it does not name here.
+                let mut whole_row = false;
                 for column in child.selection_set() {
                     let name = column.name();
                     if name == "__typename" || embeds.iter().any(|(field, _)| field == name) {
                         continue;
                     }
+                    if child_table.is_some_and(|table| {
+                        let source = table_column_for(names, table, name);
+                        table.get_column(source).is_none()
+                            && table
+                                .get_computed_column(
+                                    names
+                                        .computed_source(&table.schema, &table.name, name)
+                                        .unwrap_or(name),
+                                )
+                                .is_none()
+                    }) {
+                        whole_row = true;
+                        continue;
+                    }
+                    named.insert(name);
                     columns.push(format!(
                         "{}, {}",
                         postrust_sql::quote_literal(name),
                         column_expression(child_table, child_alias, name, names)
                     ));
+                }
+                if let (true, Some(table)) = (whole_row, child_table) {
+                    for column in table.columns.values() {
+                        let exposed = names
+                            .column(&table.schema, &table.name, &column.name)
+                            .unwrap_or(&column.name);
+                        if named.insert(exposed) {
+                            columns.push(format!(
+                                "{}, {}.{}",
+                                postrust_sql::quote_literal(exposed),
+                                postrust_sql::escape_ident(child_alias),
+                                postrust_sql::escape_ident(&column.name)
+                            ));
+                        }
+                    }
                 }
                 for (field, expression) in &embeds {
                     columns.push(format!(
@@ -9921,6 +10033,11 @@ fn build_embed_expressions<'a>(
         );
         let child_table = schema_cache.get_table(&child_qi);
         let mut parts: Vec<String> = Vec::new();
+        // The fields named so far, and whether one of them is neither a
+        // column nor computed from the row: a field an extension added, which
+        // is answered from columns of the row that it does not name here.
+        let mut named: HashSet<&str> = HashSet::new();
+        let mut whole_row = false;
         for sub in field.selection_set() {
             let name = sub.name();
             let is_relationship = child_relationships
@@ -9949,6 +10066,13 @@ fn build_embed_expressions<'a>(
                         .unwrap_or(name);
                     t.get_computed_column(function)
                 });
+            if computed.is_none() && child_table.is_some_and(|t| t.get_column(column).is_none()) {
+                whole_row = true;
+                continue;
+            }
+            if !named.insert(name) {
+                continue;
+            }
             match computed {
                 Some(definition) => parts.push(format!(
                     "{} AS {}",
@@ -9967,6 +10091,20 @@ fn build_embed_expressions<'a>(
                     postrust_sql::escape_ident(name)
                 )),
                 None => parts.push(postrust_sql::escape_ident(name)),
+            }
+        }
+        if let (true, Some(table)) = (whole_row, child_table) {
+            for column in table.columns.values() {
+                let exposed = names
+                    .column(&table.schema, &table.name, &column.name)
+                    .unwrap_or(&column.name);
+                if named.insert(exposed) {
+                    parts.push(format!(
+                        "{} AS {}",
+                        postrust_sql::escape_ident(&column.name),
+                        postrust_sql::escape_ident(exposed)
+                    ));
+                }
             }
         }
         if parts.is_empty() && nested.is_empty() {
@@ -10086,6 +10224,21 @@ fn embed_relationships<'f>(
                     }
                     // Answered by the schema, not a column.
                     None if name == "__typename" => {}
+                    // Not a column of the child: a field an extension added,
+                    // answered from columns it does not name here.
+                    None if ctx
+                        .schema_cache
+                        .get_table(&postrust_core::api_request::QualifiedIdentifier::new(
+                            &plan.foreign_schema,
+                            &plan.foreign_table,
+                        ))
+                        .is_some_and(|table| {
+                            table.get_column(name).is_none()
+                                && table.get_computed_column(name).is_none()
+                        }) =>
+                    {
+                        project_everything = true
+                    }
                     None => child_columns.push(name.to_string()),
                 }
             }
@@ -12137,7 +12290,7 @@ mod tests {
     fn test_create_object_type() {
         let table = create_test_table("users");
         let obj = TableObjectType::from_table(&table);
-        let _gql_obj = create_object_type(&obj, &[], None);
+        let _gql_obj = create_object_type(&obj, &[], None, Vec::new()).expect("the type builds");
     }
 
     #[test]
@@ -12564,6 +12717,157 @@ mod tests {
         let config = config_extended_by(Adds::query(&["users"]));
         let schemas = build_role_schemas(&cache, &config).expect("the others still build");
         assert!(!schemas.contains_key(&("reader".to_string(), false)));
+    }
+
+    /// Adds one field to the rows of `public.<table>`, answered from `requires`.
+    struct OnRows {
+        table: &'static str,
+        name: &'static str,
+        requires: &'static [&'static str],
+    }
+
+    impl crate::extension::SchemaExtension for OnRows {
+        fn name(&self) -> &str {
+            "on-rows"
+        }
+
+        fn extend(
+            &self,
+            _: crate::extension::Scope<'_>,
+            schema: &mut crate::extension::SchemaExtender,
+        ) -> Result<(), String> {
+            schema.table_field(
+                crate::extension::TableField::new(
+                    "public",
+                    self.table,
+                    self.name,
+                    TypeRef::named(TypeRef::STRING),
+                    |_, row| {
+                        FieldFuture::new(async move {
+                            Ok(Some(async_graphql::Value::from(
+                                serde_json::Value::from(
+                                    row.columns()
+                                        .iter()
+                                        .map(|(name, value)| format!("{name}={value}"))
+                                        .collect::<Vec<_>>(),
+                                )
+                                .to_string(),
+                            )))
+                        })
+                    },
+                )
+                .requires(self.requires.iter().copied()),
+            );
+            Ok(())
+        }
+    }
+
+    fn with_row_field(field: OnRows, permissions: &str) -> (Arc<SchemaCache>, SchemaConfig) {
+        let mut config = SchemaConfig {
+            names: crate::names::NameOverrides::parse(permissions).expect("the document parses"),
+            ..SchemaConfig::default()
+        };
+        config.extensions.push(Arc::new(field));
+        (Arc::new(create_test_schema_cache()), config)
+    }
+
+    fn unrestricted(cache: &SchemaCache, config: &SchemaConfig) -> Result<Schema, GraphQLError> {
+        build_dynamic_schema(
+            &build_schema(cache, config),
+            cache,
+            None,
+            None,
+            Arc::new(config.names.clone()),
+            std::time::Duration::from_secs(30),
+            None,
+            &config.extensions.0,
+        )
+    }
+
+    /// The lines of one type in a schema's SDL.
+    fn type_in(schema: &Schema, name: &str) -> String {
+        let sdl = schema.sdl();
+        let start = sdl
+            .find(&format!("type {name} {{"))
+            .unwrap_or_else(|| panic!("no type {name} in {sdl}"));
+        let end = sdl[start..].find("\n}").expect("the type ends");
+        sdl[start..start + end].to_string()
+    }
+
+    const READS_ALL: &str = r#"{"tables": {"public.users": {"permissions": {"reader": {"select":
+        {"columns": "*", "filter": {}}}}}}}"#;
+
+    #[test]
+    fn an_extension_adds_a_field_to_a_tables_rows() {
+        let field = || OnRows {
+            table: "users",
+            name: "badge",
+            requires: &["id"],
+        };
+        let (cache, config) = with_row_field(field(), "{}");
+        let schema = unrestricted(&cache, &config).expect("the unrestricted schema builds");
+        assert!(type_in(&schema, "users").contains("badge: String"));
+
+        let (cache, config) = with_row_field(field(), READS_ALL);
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        assert!(type_in(reader, "users").contains("badge: String"));
+    }
+
+    /// The field is a function of the columns it requires, so a role that may
+    /// not read one of them is not answered it -- and keeps the rest of its
+    /// schema, since nothing is wrong with how the field was declared.
+    #[test]
+    fn a_role_that_cannot_read_what_a_row_field_requires_does_not_get_it() {
+        let (cache, config) = with_row_field(
+            OnRows {
+                table: "users",
+                name: "badge",
+                requires: &["id", "name"],
+            },
+            r#"{"tables": {"public.users": {"permissions": {
+                "reader": {"select": {"columns": ["id"], "filter": {}}},
+                "writer": {"insert": {"columns": "*", "check": {}}}
+            }}}}"#,
+        );
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        let users = type_in(reader, "users");
+        assert!(users.contains("id") && !users.contains("badge"), "{users}");
+        // A role with no type for the table at all is also just left without.
+        assert!(schemas.contains_key(&("writer".to_string(), false)));
+    }
+
+    #[test]
+    fn a_row_field_that_could_never_be_answered_is_refused() {
+        for (field, said) in [
+            // The name of a column.
+            (("users", "name", &["id"][..]), "already has"),
+            (("users", "__badge", &["id"][..]), "reserved"),
+            (
+                ("users", "badge", &["no_such_column"][..]),
+                "no_such_column",
+            ),
+            (("no_such_table", "badge", &[][..]), "has no type for"),
+        ] {
+            let (table, name, requires) = field;
+            let (cache, config) = with_row_field(
+                OnRows {
+                    table,
+                    name,
+                    requires,
+                },
+                "{}",
+            );
+            let refused = unrestricted(&cache, &config)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                refused.contains(said) && refused.contains("on-rows"),
+                "{name}: {refused}"
+            );
+        }
     }
 }
 

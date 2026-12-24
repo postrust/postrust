@@ -61,6 +61,9 @@ const NOT_FORWARDED: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
+    // Each would describe the client's request, and this is a new one.
+    "content-encoding",
+    "expect",
     "x-hasura-admin-secret",
 ];
 

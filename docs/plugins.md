@@ -252,8 +252,38 @@ What an extension cannot do:
   schema in service.
 - Reach a role the permission document does not name. That schema is built
   without extensions.
-- Add fields to a table's type, or to the subscription root. There are no
-  hooks for either.
+- Add to the subscription root. There is no hook for it.
+
+#### A field on a table's rows
+
+`SchemaExtender::table_field` adds a field to the type of a table's rows,
+answered from columns of the row:
+
+```rust
+schema.table_field(
+    TableField::new("public", "author", "profile", TypeRef::named("Profile"), |ctx, row| {
+        let id = row.get("id").cloned();
+        FieldFuture::new(async move { /* look `id` up somewhere */ Ok(None) })
+    })
+    .requires(["id"]),
+);
+```
+
+The resolver is handed the columns it said it requires, by the table's own
+column names, whether or not the request asked for them. The field is answered
+wherever a row is: from the table's roots, through a relationship, under an
+aggregate's `nodes`, in what a mutation returns, and in a subscription.
+
+Who gets it is narrowed by more than the extension's choice of roles. A role
+that cannot read the table does not get the field, and neither does a role
+that cannot read every column it requires, since the field is a function of
+them. A field that takes the name of a column, a relationship or another added
+field is refused, and so is one on a table or a column that does not exist.
+
+The resolver is called once per row. One that asks another service should
+gather the rows of a request and ask once. Selecting such a field through a
+relationship makes the query read every column of the related rows, not only
+the ones named.
 
 The resolver finds the caller in the context's data as a
 `postrust_server::graphql::context::GraphQLContext`.
@@ -538,8 +568,8 @@ code of your own: written or reviewed by you.
 ## Not There Yet
 
 - A plugin can add GraphQL root fields ([`graphql`](#graphql)), and that is
-  what `crates/postrust-remote-schema` is built on (see its README), but
-  there is no way to add a field to a table's type or a subscription.
+  what `crates/postrust-remote-schema` is built on (see its README), and a
+  field on a table's rows, but not a subscription.
 - A plugin cannot ask for the GraphQL schema to be rebuilt. A resolver it adds
   can read the request's headers from `GraphQLContext::client_headers`, and
   those include the caller's credentials: pass on only what was asked for.
