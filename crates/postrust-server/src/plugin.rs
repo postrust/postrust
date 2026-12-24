@@ -162,7 +162,9 @@ pub trait Plugin: Send + Sync + 'static {
     /// caller gave to `Builder::layer`.
     ///
     /// What a layer sees is the request as it arrived. The verified role and
-    /// claims are not on it: verification happens further in.
+    /// claims are not on it: verification happens further in. A layer that
+    /// wants to be told who the caller turned out to be, once the request was
+    /// answered, asks with [`observe`](crate::observe::observe).
     fn layer(&self, router: Router) -> Router {
         router
     }

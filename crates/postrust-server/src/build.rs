@@ -499,6 +499,7 @@ async fn assemble(
     // Add admin routes and GraphQL endpoint if feature is enabled
     #[cfg(feature = "graphql")]
     {
+        use crate::observe::{Identity, Observers, Transport, Watch};
         use async_graphql_axum::GraphQLBatchRequest as GqlRequest;
         use axum::extract::State as AxumState;
         use axum::http::HeaderMap;
@@ -742,6 +743,7 @@ async fn assemble(
                 // nested, so the request's own path is `/` by the time it gets
                 // here and the original is the only thing that still says.
                 axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+                observers: Option<axum::Extension<Observers>>,
                 headers: HeaderMap,
                 req: GqlRequest,
             ) -> (axum::http::StatusCode, HeaderMap, Json<serde_json::Value>) {
@@ -752,21 +754,36 @@ async fn assemble(
                     true => postrust_graphql::hasura::Endpoint::Legacy,
                     false => postrust_graphql::hasura::Endpoint::Current,
                 };
+                let watch = || Watch::start(observers.as_deref(), Transport::GraphQl);
                 match req.0 {
                     async_graphql::BatchRequest::Single(request) => {
-                        let (body, set) = one_graphql(app_state, headers, request).await;
+                        let mut watch = watch();
+                        let (body, set) =
+                            one_graphql(app_state, headers, request, watch.as_mut()).await;
                         let status = axum::http::StatusCode::from_u16(
                             postrust_graphql::hasura::status_for(&body, endpoint),
                         )
                         .unwrap_or(axum::http::StatusCode::OK);
+                        if let Some(watch) = watch {
+                            watch.finish(Some(status.as_u16()), body.get("errors").is_some());
+                        }
                         (status, set, Json(body))
                     }
                     async_graphql::BatchRequest::Batch(requests) => {
                         let mut answers = Vec::with_capacity(requests.len());
                         let mut set = HeaderMap::new();
                         for request in requests {
-                            let (body, headers) =
-                                one_graphql(app_state.clone(), headers.clone(), request).await;
+                            let mut watch = watch();
+                            let (body, headers) = one_graphql(
+                                app_state.clone(),
+                                headers.clone(),
+                                request,
+                                watch.as_mut(),
+                            )
+                            .await;
+                            if let Some(watch) = watch {
+                                watch.finish(Some(200), body.get("errors").is_some());
+                            }
                             answers.push(body);
                             for (name, value) in &headers {
                                 set.append(name, value.clone());
@@ -802,6 +819,16 @@ async fn assemble(
                 /// identity of a token long after it expired: new operations
                 /// and open subscriptions alike.
                 expires_at: Option<i64>,
+            }
+
+            /// What an observer is told of an identity.
+            fn observed(identity: &GraphQLIdentity) -> Identity {
+                Identity::from_graphql(
+                    &identity.auth_result,
+                    identity.hasura_role.as_deref(),
+                    &identity.session,
+                    identity.elevated,
+                )
             }
 
             /// Whether an identity's token has expired. Checked to the second,
@@ -1306,13 +1333,20 @@ async fn assemble(
                 app_state: GraphQLAppState,
                 headers: HeaderMap,
                 req: async_graphql::Request,
+                mut watch: Option<&mut Watch>,
             ) -> (serde_json::Value, HeaderMap) {
+                if let Some(watch) = &mut watch {
+                    watch.graphql(&req);
+                }
                 ensure_keys(&app_state, &headers).await;
                 let hooked = ask_hook(&app_state, &headers).await;
                 let identity = match graphql_identity(&app_state, headers, hooked) {
                     Ok(identity) => identity,
                     Err(refusal) => return (refusal, HeaderMap::new()),
                 };
+                if let Some(watch) = watch {
+                    watch.identified(observed(&identity));
+                }
                 let PreparedOperation {
                     schema,
                     request,
@@ -1409,7 +1443,7 @@ async fn assemble(
             /// subscription -- as the identity its connection was initialised
             /// with, through the same preparation an HTTP request gets.
             #[derive(Clone)]
-            struct WebSocketExecutor(GraphQLAppState);
+            struct WebSocketExecutor(GraphQLAppState, Option<Observers>);
 
             impl async_graphql::Executor for WebSocketExecutor {
                 async fn execute(
@@ -1432,6 +1466,10 @@ async fn assemble(
                 ) -> async_graphql::futures_util::stream::BoxStream<'static, async_graphql::Response>
                 {
                     use async_graphql::futures_util::{stream, StreamExt};
+                    let mut watch = Watch::start(self.1.as_ref(), Transport::GraphQlWebSocket);
+                    if let Some(watch) = &mut watch {
+                        watch.graphql(&request);
+                    }
                     let identity = session_data
                         .as_deref()
                         .and_then(|data| data.get(&std::any::TypeId::of::<GraphQLIdentity>()))
@@ -1442,10 +1480,16 @@ async fn assemble(
                     // protocol let through before initialising. Refused rather
                     // than run as nobody in particular.
                     let Some(identity) = identity else {
+                        if let Some(watch) = watch {
+                            watch.finish(None, true);
+                        }
                         let refusal =
                             postrust_graphql::hasura::denied("the connection was not initialised");
                         return stream::once(async move { hasura_response(refusal) }).boxed();
                     };
+                    if let Some(watch) = &mut watch {
+                        watch.identified(observed(&identity));
+                    }
                     let expires_at = identity.expires_at;
                     // Marked as seen before the schema is taken, so a change
                     // landing between the two ends this stream rather than
@@ -1454,6 +1498,9 @@ async fn assemble(
                     superseded.borrow_and_update();
                     match prepare_operation(&self.0, &identity, request) {
                         Err(refusal) => {
+                            if let Some(watch) = watch {
+                                watch.finish(None, true);
+                            }
                             stream::once(async move { hasura_response(refusal) }).boxed()
                         }
                         Ok(PreparedOperation {
@@ -1468,8 +1515,14 @@ async fn assemble(
                             )
                             .then(move |mut response| {
                                 let write = Arc::clone(&write);
+                                // With the first answer, which is a query's
+                                // or a mutation's only one.
+                                let watch = watch.take();
                                 async move {
                                     settle_write(&write, &mut response).await;
+                                    if let Some(watch) = watch {
+                                        watch.finish(None, !response.errors.is_empty());
+                                    }
                                     hasura_response(postrust_graphql::hasura::envelope(response))
                                 }
                             });
@@ -1540,6 +1593,7 @@ async fn assemble(
             async fn graphql_ws(
                 AxumState(app_state): AxumState<GraphQLAppState>,
                 protocol: async_graphql_axum::GraphQLProtocol,
+                observers: Option<axum::Extension<Observers>>,
                 headers: HeaderMap,
                 ws: axum::extract::ws::WebSocketUpgrade,
             ) -> axum::response::Response {
@@ -1565,7 +1619,7 @@ async fn assemble(
                         let protocol_served = async_graphql_axum::GraphQLWebSocket::new_with_pair(
                             sink,
                             socket_stream,
-                            WebSocketExecutor(app_state),
+                            WebSocketExecutor(app_state, observers.map(|o| o.0)),
                             protocol,
                         )
                         .on_connection_init(move |payload| async move {
