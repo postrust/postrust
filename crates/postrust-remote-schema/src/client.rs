@@ -13,8 +13,9 @@
 
 use crate::config::{ConfigError, RemoteSchema};
 use reqwest::header::HeaderMap;
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// How many of a remote's errors are passed on for one field.
@@ -104,6 +105,46 @@ impl Endpoint {
         variables: Map<String, Value>,
         headers: HeaderMap,
     ) -> Result<Map<String, Value>, Failure> {
+        let (status, bytes) = self.post(query, variables, headers).await?;
+        // Read whatever the status, because a GraphQL server may answer a
+        // query it refuses with a 400 and say why in the body.
+        match data_of(&bytes) {
+            Err(Failure::Malformed(_)) if !status.is_success() => {
+                Err(Failure::Status(status.as_u16()))
+            }
+            Ok(_) if !status.is_success() => Err(Failure::Status(status.as_u16())),
+            result => result,
+        }
+    }
+
+    /// As [`Self::execute`], for a query whose root fields have nothing to do
+    /// with each other: an error that says which it is about is kept for that
+    /// one. One that does not say may be about any of them, and fails all.
+    pub(crate) async fn execute_each(
+        &self,
+        query: &str,
+        variables: Map<String, Value>,
+        headers: HeaderMap,
+    ) -> Result<Each, Failure> {
+        let (status, bytes) = self.post(query, variables, headers).await?;
+        match each_of(&bytes) {
+            Err(Failure::Malformed(_)) if !status.is_success() => {
+                Err(Failure::Status(status.as_u16()))
+            }
+            Ok(each) if !status.is_success() && each.errors.is_empty() => {
+                Err(Failure::Status(status.as_u16()))
+            }
+            result => result,
+        }
+    }
+
+    /// Send one operation and return the status and body of the answer.
+    async fn post(
+        &self,
+        query: &str,
+        variables: Map<String, Value>,
+        headers: HeaderMap,
+    ) -> Result<(StatusCode, Vec<u8>), Failure> {
         let mut body = json!({ "query": query });
         if !variables.is_empty() {
             body["variables"] = Value::Object(variables);
@@ -143,16 +184,7 @@ impl Endpoint {
             }
             bytes.extend_from_slice(&chunk);
         }
-
-        // Read whatever the status, because a GraphQL server may answer a
-        // query it refuses with a 400 and say why in the body.
-        match data_of(&bytes) {
-            Err(Failure::Malformed(_)) if !status.is_success() => {
-                Err(Failure::Status(status.as_u16()))
-            }
-            Ok(_) if !status.is_success() => Err(Failure::Status(status.as_u16())),
-            result => result,
-        }
+        Ok((status, bytes))
     }
 
     fn failure(&self, e: reqwest::Error) -> Failure {
@@ -164,36 +196,81 @@ impl Endpoint {
     }
 }
 
+/// What a remote answered, root field by root field.
+#[derive(Debug)]
+pub(crate) struct Each {
+    /// `None` where it is null altogether, and there are errors to say why.
+    pub(crate) data: Option<Map<String, Value>>,
+    /// By the root field's name in the answer. No list is empty.
+    pub(crate) errors: HashMap<String, Vec<String>>,
+}
+
+impl Each {
+    /// Every error, whichever it is about. In order, so that the same answer
+    /// always reads the same.
+    pub(crate) fn messages(&self) -> Vec<String> {
+        let mut messages: Vec<String> = self.errors.values().flatten().cloned().collect();
+        messages.sort_unstable();
+        messages.truncate(MAX_ERRORS);
+        messages
+    }
+}
+
 /// The data in a GraphQL response, or the errors.
 fn data_of(bytes: &[u8]) -> Result<Map<String, Value>, Failure> {
+    let (data, errors) = parts_of(bytes)?;
+    if !errors.is_empty() {
+        let messages = errors.iter().take(MAX_ERRORS).map(message_of);
+        return Err(Failure::Errors(messages.collect()));
+    }
+    data.ok_or(Failure::Malformed("it has neither data nor errors"))
+}
+
+fn each_of(bytes: &[u8]) -> Result<Each, Failure> {
+    let (data, all) = parts_of(bytes)?;
+    if data.is_none() && all.is_empty() {
+        return Err(Failure::Malformed("it has neither data nor errors"));
+    }
+    let mut errors: HashMap<String, Vec<String>> = HashMap::new();
+    for error in &all {
+        let Some(field) = error.pointer("/path/0").and_then(Value::as_str) else {
+            let messages = all.iter().take(MAX_ERRORS).map(message_of);
+            return Err(Failure::Errors(messages.collect()));
+        };
+        let of_field = errors.entry(field.to_string()).or_default();
+        if of_field.len() < MAX_ERRORS {
+            of_field.push(message_of(error));
+        }
+    }
+    Ok(Each { data, errors })
+}
+
+type Parts = (Option<Map<String, Value>>, Vec<Value>);
+
+/// The data of a GraphQL response, if it is not null, and its errors.
+fn parts_of(bytes: &[u8]) -> Result<Parts, Failure> {
     let Ok(Value::Object(mut response)) = serde_json::from_slice::<Value>(bytes) else {
         return Err(Failure::Malformed("not a JSON object"));
     };
-    match response.remove("errors") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(errors)) if !errors.is_empty() => {
-            return Err(Failure::Errors(
-                errors
-                    .iter()
-                    .take(MAX_ERRORS)
-                    .map(|error| {
-                        error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("an error with no message")
-                            .to_string()
-                    })
-                    .collect(),
-            ));
-        }
+    let errors = match response.remove("errors") {
+        None | Some(Value::Null) => Vec::new(),
         // An empty list breaks the specification and means nothing.
-        Some(Value::Array(_)) => {}
+        Some(Value::Array(errors)) => errors,
         Some(_) => return Err(Failure::Malformed("its errors are not a list")),
-    }
-    match response.remove("data") {
-        Some(Value::Object(data)) => Ok(data),
-        _ => Err(Failure::Malformed("it has neither data nor errors")),
-    }
+    };
+    let data = match response.remove("data") {
+        Some(Value::Object(data)) => Some(data),
+        _ => None,
+    };
+    Ok((data, errors))
+}
+
+fn message_of(error: &Value) -> String {
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("an error with no message")
+        .to_string()
 }
 
 /// What went wrong, with the causes reqwest keeps behind its own summary, and

@@ -138,6 +138,7 @@ fn schema(renamed: Arc<AtomicUsize>) -> Schema {
             FieldFuture::new(async move {
                 match id.as_str() {
                     Some("0") => Ok(None),
+                    Some("666") => Err(Error::new("no such user")),
                     Some(id) => Ok(Some(FieldValue::owned_any(user(id)))),
                     None => Err(Error::new("no id")),
                 }

@@ -124,6 +124,14 @@ pub struct ParentRow {
 }
 
 impl ParentRow {
+    /// A row with these columns. What a resolver is handed is made by the
+    /// server; this is for testing one without a database.
+    pub fn new(columns: impl IntoIterator<Item = (String, serde_json::Value)>) -> Self {
+        ParentRow {
+            columns: columns.into_iter().collect(),
+        }
+    }
+
     /// The value of a required column. `None` for a column that was not
     /// required; a column that is null in the row is `Some(Value::Null)`.
     pub fn get(&self, column: &str) -> Option<&serde_json::Value> {

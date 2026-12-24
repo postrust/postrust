@@ -3,6 +3,7 @@
 //! answered as the server does. `tests/server.rs` has what needs the server
 //! itself.
 
+mod relationships;
 #[path = "../tests/stub/mod.rs"]
 mod stub;
 

@@ -12,7 +12,7 @@
 //! | `type_names.mapping`, `field_names` | refused: names would not be those clients use |
 //! | a `{{...}}` template in the URL or a header | refused: it would be sent as it is |
 //! | a key that is not known | refused: what it would have changed is not known either |
-//! | `remote_relationships` | ignored: the fields are not there |
+//! | `remote_relationships` of a remote | ignored: the fields are not there |
 //!
 //! Hasura sends the caller's session variables to every remote, so each one
 //! read here has [`RemoteSchema::send_session_variables`] on, and
@@ -28,9 +28,18 @@
 //! was, so the stricter is taken. Call [`RemoteSchema::roles`] or
 //! [`RemoteSchema::public`] on what is returned for the other.
 //!
-//! Relationships from tables to a remote are under `sources` and not read.
+//! # Relationships from tables
+//!
+//! Hasura keeps these with each table (`remote_relationships` there), and they
+//! are read from a whole export into [`RemoteSchema::relationship`]s, in the
+//! form of `definition.to_remote_schema` and in the older one with
+//! `hasura_fields`. One that cannot be served is left out and listed, since a
+//! field that is not there gives nobody anything: one to another database, one
+//! answered from a computed field, one on a table of a source that is not
+//! PostgreSQL, or one to a remote the document does not have.
 
 use crate::config::RemoteSchema;
+use crate::relationship::RemoteRelationship;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -47,13 +56,13 @@ pub struct HasuraRemoteSchemas {
     pub ignored: Vec<IgnoredSetting>,
 }
 
-/// Something of a loaded remote that has no effect here.
+/// Something in the document that has no effect here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IgnoredSetting {
-    /// The name of the remote.
-    pub remote: String,
-    /// The key in its entry.
+    /// The name of the remote. `None` for a relationship to something else.
+    pub remote: Option<String>,
+    /// The key in its entry, or the relationship and its table.
     pub key: String,
     /// What comes of it.
     pub effect: &'static str,
@@ -61,11 +70,10 @@ pub struct IgnoredSetting {
 
 impl fmt::Display for IgnoredSetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "remote schema {:?}: {}: {}",
-            self.remote, self.key, self.effect
-        )
+        if let Some(remote) = &self.remote {
+            write!(f, "remote schema {remote:?}: ")?;
+        }
+        write!(f, "{}: {}", self.key, self.effect)
     }
 }
 
@@ -122,7 +130,7 @@ type Object = Map<String, Value>;
 
 impl RemoteSchema {
     /// The remote schemas in exported Hasura metadata, with the part each role
-    /// is given.
+    /// is given and the relationships tables have to them.
     ///
     /// Reads a whole export of version 1, 2 or 3, with or without the
     /// `{"metadata": ...}` that `export_metadata` answers with, or the
@@ -185,10 +193,11 @@ impl RemoteSchema {
                 }),
             }
         }
-        match refused.is_empty() {
-            true => Ok(read),
-            false => Err(MetadataError::Refused(refused)),
+        if !refused.is_empty() {
+            return Err(MetadataError::Refused(refused));
         }
+        relationships(metadata, &mut read)?;
+        Ok(read)
     }
 }
 
@@ -363,10 +372,179 @@ fn ignored(entry: &Object, remote: &str) -> Option<IgnoredSetting> {
         Some(_) => true,
     };
     has_relationships.then(|| IgnoredSetting {
-        remote: remote.to_string(),
+        remote: Some(remote.to_string()),
         key: "remote_relationships".to_string(),
         effect: "the fields they add to the remote's types are not there",
     })
+}
+
+/// Add the relationships of every table in the document to the remotes they
+/// lead to.
+fn relationships(metadata: &Value, read: &mut HasuraRemoteSchemas) -> Result<(), MetadataError> {
+    // The list alone, which has no tables with it.
+    let Some(document) = metadata.get("metadata").unwrap_or(metadata).as_object() else {
+        return Ok(());
+    };
+    let not_a_list = |_| shape("the tables or the sources are not lists");
+    // Versions 1 and 2 have the tables themselves, and 3 has them by source.
+    let mut tables = vec![(true, list(document, "", "tables").map_err(not_a_list)?)];
+    for source in list(document, "", "sources").map_err(not_a_list)? {
+        let source = source
+            .as_object()
+            .ok_or_else(|| shape("a source is not an object"))?;
+        let is_postgres = match source.get("kind").and_then(Value::as_str) {
+            None => true,
+            Some(kind) => matches!(kind, "postgres" | "pg" | "citus" | "cockroach"),
+        };
+        tables.push((is_postgres, list(source, "", "tables").map_err(not_a_list)?));
+    }
+    for (is_postgres, tables) in tables {
+        for table in tables {
+            let table = table
+                .as_object()
+                .ok_or_else(|| shape("a table is not an object"))?;
+            for entry in list(table, "", "remote_relationships")
+                .map_err(|_| shape("a table's remote_relationships are not a list"))?
+            {
+                add_relationship(table, entry, is_postgres, read);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add one relationship, or say why it is left out.
+fn add_relationship(
+    table: &Object,
+    entry: &Value,
+    is_postgres: bool,
+    read: &mut HasuraRemoteSchemas,
+) {
+    let (schema, name) = match table.get("table") {
+        Some(Value::String(name)) => ("public", name.as_str()),
+        Some(Value::Object(table)) => (
+            table
+                .get("schema")
+                .and_then(Value::as_str)
+                .unwrap_or("public"),
+            table.get("name").and_then(Value::as_str).unwrap_or(""),
+        ),
+        _ => ("public", ""),
+    };
+    let field = entry.get("name").and_then(Value::as_str).unwrap_or("");
+    let mut ignore = |remote: Option<&str>, effect| {
+        read.ignored.push(IgnoredSetting {
+            remote: remote.map(str::to_string),
+            key: format!("the relationship {field:?} of table {schema}.{name}"),
+            effect,
+        });
+    };
+    if !is_postgres {
+        return ignore(None, "it is left out: its source is not PostgreSQL");
+    }
+    let definition = match entry.get("definition").and_then(Value::as_object) {
+        Some(definition) if definition.contains_key("to_source") => {
+            return ignore(None, "it is left out: it leads to another database");
+        }
+        Some(definition) => definition,
+        None => return ignore(None, "it is left out: its definition cannot be read"),
+    };
+    // Hasura's older form is told by this key, wherever else it is.
+    let (definition, columns) = match definition.get("to_remote_schema") {
+        Some(Value::Object(new)) if !definition.contains_key("remote_schema") => {
+            (new, "lhs_fields")
+        }
+        _ => (definition, "hasura_fields"),
+    };
+    let to = definition.get("remote_schema").and_then(Value::as_str);
+    let Ok((relationship, is_mergeable)) = relationship((schema, name, field), definition, columns)
+    else {
+        return ignore(to, "it is left out: its definition cannot be read");
+    };
+    let computed = list(table, "", "computed_fields").unwrap_or_default();
+    let is_computed = relationship.columns().iter().any(|column| {
+        computed
+            .iter()
+            .any(|field| field.get("name").and_then(Value::as_str) == Some(column))
+    });
+    if is_computed {
+        return ignore(to, "it is left out: it is answered from a computed field");
+    }
+    let Some(remote) = read
+        .remotes
+        .iter_mut()
+        .find(|remote| Some(remote.name.as_str()) == to)
+    else {
+        return ignore(to, "it is left out: there is no such remote schema");
+    };
+    remote.relationships.push(relationship);
+    if is_mergeable {
+        ignore(
+            to,
+            "Hasura lets a client add to an argument it gives in part, and here it is not the \
+             client's to give at all",
+        );
+    }
+}
+
+/// Read what a relationship leads to, and say whether it gives an argument
+/// that Hasura lets a client add to.
+fn relationship(
+    (schema, table, name): (&str, &str, &str),
+    definition: &Object,
+    columns: &str,
+) -> Result<(RemoteRelationship, bool), Refusal> {
+    only(definition, "", &["remote_schema", columns, "remote_field"])?;
+    let mut given = BTreeSet::new();
+    for column in list(definition, "", columns)? {
+        given.insert(column.as_str().ok_or_else(|| malformed(columns))?);
+    }
+
+    let mut step = definition
+        .get("remote_field")
+        .ok_or_else(|| malformed("remote_field"))?;
+    let mut read: Option<RemoteRelationship> = None;
+    let mut is_mergeable;
+    loop {
+        // One field, by its name.
+        let call = step.as_object().filter(|fields| fields.len() == 1);
+        let (field, call) = call
+            .and_then(|fields| fields.iter().next())
+            .ok_or_else(|| malformed("remote_field"))?;
+        let call = call.as_object().ok_or_else(|| malformed("remote_field"))?;
+        only(call, "remote_field.", &["arguments", "field"])?;
+        let mut relationship = match read {
+            None => RemoteRelationship::new(schema, table, name, field),
+            Some(relationship) => relationship.then(field),
+        };
+        let arguments = object(call, "", "arguments")?.ok_or_else(|| malformed("arguments"))?;
+        is_mergeable = arguments.values().any(|value| match value {
+            Value::Array(items) => matches!(items.as_slice(), [Value::Object(_)]),
+            value => value.is_object(),
+        });
+        for (argument, value) in arguments {
+            relationship = relationship.template(argument, value);
+        }
+        read = Some(relationship);
+        match call.get("field") {
+            None | Some(Value::Null) => break,
+            Some(next) => step = next,
+        }
+    }
+    let mut relationship = read.ok_or_else(|| malformed("remote_field"))?;
+    // Hasura refuses a column that is not among those given.
+    if relationship
+        .columns()
+        .iter()
+        .any(|column| !given.contains(column.as_str()))
+    {
+        return Err(malformed(columns));
+    }
+    for column in given {
+        relationship = relationship.needs(column);
+    }
+    relationship.check().map_err(|_| malformed("name"))?;
+    Ok((relationship, is_mergeable))
 }
 
 fn malformed(key: &str) -> Refusal {
@@ -635,6 +813,140 @@ mod tests {
         let mut entry = entry("bad", json!({}));
         entry["permissions"] = json!([{"role": "user", "definition": {"schema": "type {"}}]);
         assert!(RemoteSchemas::new(load(json!([entry])).remotes).is_err());
+    }
+
+    /// What a table's relationships come to, beside a remote called `a`.
+    fn related(relationships: Value) -> HasuraRemoteSchemas {
+        load(
+            json!({"version": 3, "remote_schemas": [entry("a", json!({}))], "sources": [
+            {"name": "default", "kind": "postgres", "tables": [{
+                "table": {"schema": "shop", "name": "orders"},
+                "computed_fields": [{"name": "total", "definition": {}}],
+                "remote_relationships": relationships}]}]}),
+        )
+    }
+
+    #[test]
+    fn a_tables_relationships_are_read_in_both_forms() {
+        let arguments = json!({"id": "$user_id", "kind": "x", "where": {"a": {"_eq": "$org"}}});
+        let new = json!([{"name": "user", "definition": {"to_remote_schema": {
+            "remote_schema": "a", "lhs_fields": ["user_id", "org", "unused"],
+            "remote_field": {"top": {"arguments": {}, "field":
+                {"user": {"arguments": arguments}}}}}}}]);
+        let old = json!([{"name": "user", "definition": {
+            "remote_schema": "a", "hasura_fields": ["user_id", "org", "unused"],
+            "remote_field": {"top": {"arguments": {}, "field":
+                {"user": {"arguments": arguments}}}}}}]);
+        let expected = RemoteRelationship::new("shop", "orders", "user", "top")
+            .then("user")
+            .column("id", "user_id")
+            .value("kind", "x")
+            .template("where", &json!({"a": {"_eq": "$org"}}))
+            .needs("org")
+            .needs("unused")
+            .needs("user_id");
+        for relationships in [new, old] {
+            let read = related(relationships);
+            let [relationship] = read.remotes[0].relationships.as_slice() else {
+                panic!("{read:?}")
+            };
+            assert_eq!(format!("{relationship:?}"), format!("{expected:?}"));
+            assert_eq!(relationship.columns(), ["org", "unused", "user_id"]);
+            // An object given in part, which Hasura would let a client add to.
+            assert_eq!(read.ignored.len(), 1, "{:?}", read.ignored);
+            assert!(read.ignored[0].effect.contains("in part"));
+        }
+
+        // Version 2, and a table by its name alone.
+        let read = load(
+            json!({"version": 2, "remote_schemas": [entry("a", json!({}))],
+            "tables": [{"table": "orders", "remote_relationships": [{"name": "user",
+                "definition": {"remote_schema": "a", "hasura_fields": ["id"],
+                               "remote_field": {"user": {"arguments": {"id": "$id"}}}}}]}]}),
+        );
+        assert_eq!(read.ignored, []);
+        assert_eq!(
+            read.remotes[0].relationships[0].label(),
+            "public.orders.user"
+        );
+        RemoteSchemas::new(read.remotes).unwrap();
+    }
+
+    #[test]
+    fn a_relationship_that_is_not_supported_is_left_out_and_listed() {
+        let to = |remote: &str, columns: Value, field: Value| {
+            json!({"to_remote_schema": {
+                "remote_schema": remote, "lhs_fields": columns, "remote_field": field}})
+        };
+        let call = |argument: &str| json!({"user": {"arguments": {"id": argument}}});
+        for (definition, remote, said) in [
+            (
+                json!({"to_source": {"source": "b"}}),
+                None,
+                "another database",
+            ),
+            (json!(null), None, "cannot be read"),
+            (json!({"new": {}}), None, "cannot be read"),
+            (to("b", json!(["id"]), call("$id")), Some("b"), "no such"),
+            (
+                to("a", json!(["total"]), call("$total")),
+                Some("a"),
+                "computed field",
+            ),
+            // `$other` is not among the columns given.
+            (
+                to("a", json!(["id"]), call("$other")),
+                Some("a"),
+                "cannot be read",
+            ),
+            (
+                to("a", json!(["id"]), call("$")),
+                Some("a"),
+                "cannot be read",
+            ),
+            (
+                to("a", json!("id"), call("$id")),
+                Some("a"),
+                "cannot be read",
+            ),
+            (to("a", json!([]), json!({})), Some("a"), "cannot be read"),
+            (
+                to(
+                    "a",
+                    json!([]),
+                    json!({"b": {"arguments": {}}, "c": {"arguments": {}}}),
+                ),
+                Some("a"),
+                "cannot be read",
+            ),
+            (
+                to("a", json!([]), json!({"b": {"arguments": {}, "new": 1}})),
+                Some("a"),
+                "cannot be read",
+            ),
+        ] {
+            let read = related(json!([{"name": "user", "definition": definition.clone()}]));
+            assert!(read.remotes[0].relationships.is_empty(), "{definition}");
+            let [ignored] = read.ignored.as_slice() else {
+                panic!("{definition}: {:?}", read.ignored)
+            };
+            assert_eq!(ignored.remote.as_deref(), remote, "{definition}");
+            assert!(ignored.effect.contains(said), "{definition}: {ignored}");
+            let ignored = ignored.to_string();
+            assert!(
+                ignored.contains("\"user\"") && ignored.contains("shop.orders"),
+                "{ignored}"
+            );
+        }
+
+        let mssql = load(
+            json!({"version": 3, "remote_schemas": [entry("a", json!({}))],
+            "sources": [{"kind": "mssql", "tables": [{"table": "orders",
+                "remote_relationships": [{"name": "user",
+                    "definition": to("a", json!(["id"]), call("$id"))}]}]}]}),
+        );
+        assert!(mssql.remotes[0].relationships.is_empty());
+        assert!(mssql.ignored[0].effect.contains("not PostgreSQL"));
     }
 
     #[test]

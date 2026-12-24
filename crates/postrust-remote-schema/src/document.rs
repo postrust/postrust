@@ -7,7 +7,8 @@
 //! uses may go along. Values are written by this module, so nothing a client
 //! sends can end one and start something else.
 
-use crate::introspection::{Kind, Model};
+use crate::introspection::{FieldDef, Kind, Model};
+use crate::relationship::Bound;
 use async_graphql_value::Value;
 use indexmap::IndexSet;
 use postrust_server::graphql::async_graphql::dynamic::TypeRef;
@@ -27,6 +28,10 @@ pub(crate) const TYPENAME_KEY: &str = "postrust__typename";
 /// number in a variable reaches async-graphql as an object with this one key,
 /// as the comment on the same constant in postrust-graphql explains.
 const NUMBER_AS_TEXT: &str = "$serde_json::private::Number";
+
+/// What the variables this crate adds for a relationship start with. No
+/// variable of the client's that is sent along may.
+const OWN_VARIABLE: &str = "postrust__";
 
 /// A client's operation, as far as writing part of it needs.
 pub(crate) struct Operation<'a> {
@@ -62,13 +67,7 @@ pub(crate) fn outgoing(
         ),
         OperationType::Subscription => return Err("subscriptions are not forwarded".to_string()),
     };
-    let mut writer = Writer {
-        model,
-        operation,
-        out: String::new(),
-        variables: IndexSet::new(),
-        fragments: IndexSet::new(),
-    };
+    let mut writer = Writer::new(model, operation);
     writer.out.push('{');
     if is_namespace {
         writer.selection_set(&field.selection_set.node, root)?;
@@ -76,48 +75,8 @@ pub(crate) fn outgoing(
         writer.field(field, root)?;
     }
     writer.out.push('}');
-
-    // One spread may lead to another, so the list grows while it is walked.
-    // Each is written once however often it is spread, which keeps the query
-    // no longer than the client's.
-    let mut next = 0;
-    while let Some(name) = writer.fragments.get_index(next).cloned() {
-        next += 1;
-        let fragment = operation
-            .fragments
-            .get(&name)
-            .ok_or_else(|| format!("fragment {name:?} is not defined"))?;
-        let on = writer.condition(&fragment.node.type_condition.node.on.node)?;
-        writer.out.push_str(&format!(" fragment {name} on {on} {{"));
-        writer.selection_set(&fragment.node.selection_set.node, &on)?;
-        writer.out.push('}');
-    }
-
-    let mut definitions = Vec::new();
-    let mut variables = Map::new();
-    for name in &writer.variables {
-        let definition = operation
-            .definitions
-            .iter()
-            .map(|definition| &definition.node)
-            .find(|definition| definition.name.node == *name)
-            .ok_or_else(|| format!("variable ${name} is not defined"))?;
-        let ty = remote_type(model, &definition.var_type.node, name)?;
-        let mut text = format!("${name}: {ty}");
-        if let Some(default) = &definition.default_value {
-            let default = default.node.clone().into_value();
-            known(model, operation, &ty, &default)?;
-            text.push_str(" = ");
-            value(&default, &mut text, &mut |_| {})?;
-        }
-        definitions.push(text);
-        // One the client left out is left out here too: absent and null are
-        // different things to give an argument.
-        if let Some(given) = operation.variables.get(name) {
-            known(model, operation, &ty, &given.clone().into_value())?;
-            variables.insert(name.to_string(), to_json(given)?);
-        }
-    }
+    writer.fragments()?;
+    let (definitions, variables) = writer.definitions()?;
     let definitions = match definitions.is_empty() {
         true => String::new(),
         false => format!(" ({})", definitions.join(", ")),
@@ -126,6 +85,157 @@ pub(crate) fn outgoing(
         query: format!("{keyword}{definitions} {}", writer.out),
         variables,
     })
+}
+
+/// The query that answers one relationship for any number of rows, but for
+/// the values each row gives it.
+///
+/// Two are equal where everything else that is sent would be, so rows with
+/// equal ones can go in one request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Lookup {
+    /// The root field, cut where a row's values go: one more than there are of
+    /// those.
+    parts: Vec<String>,
+    /// The type of each value.
+    types: Vec<String>,
+    fragments: String,
+    /// The client's own variables.
+    definitions: Vec<String>,
+    variables: Map<String, Json>,
+    /// The fields below the root field that lead to the answer.
+    below: Vec<String>,
+}
+
+/// The query for `field`, a relationship on a table's rows.
+pub(crate) fn lookup(
+    model: &Model,
+    operation: &Operation<'_>,
+    field: &Field,
+    bound: &Bound,
+) -> Result<Lookup, String> {
+    let mut writer = Writer::new(model, operation);
+    let (mut cuts, mut types) = (Vec::new(), Vec::new());
+    let last = bound.steps.len().saturating_sub(1);
+    for (at, step) in bound.steps.iter().enumerate() {
+        let def = step
+            .def(model)
+            .ok_or_else(|| format!("type {:?} has no field {:?}", step.parent, step.field))?;
+        writer.out.push_str(&step.field);
+        // Those the client gives are the last field's.
+        let given: &[_] = if at == last { &field.arguments } else { &[] };
+        if let Some((name, _)) = given.iter().find(|(name, _)| step.gives(&name.node)) {
+            return Err(format!("the argument \"{}\" is not to be given", name.node));
+        }
+        let has_any =
+            step.arguments().next().is_some() || !given.is_empty() || !def.presets.is_empty();
+        if has_any {
+            writer.out.push('(');
+            for (name, ty) in step.arguments() {
+                writer.out.push_str(name);
+                writer.out.push_str(": $");
+                cuts.push(writer.out.len());
+                types.push(ty.to_string());
+                writer.out.push(' ');
+            }
+            writer.arguments(&step.field, def, given)?;
+            writer.out.push(')');
+        }
+        if at == last {
+            writer.below(def, &field.selection_set.node)?;
+        } else {
+            writer.out.push('{');
+        }
+    }
+    for _ in 0..last {
+        writer.out.push('}');
+    }
+
+    let end = writer.out.len();
+    writer.fragments()?;
+    let (definitions, variables) = writer.definitions()?;
+    if let Some(name) = variables_like(&writer.variables, OWN_VARIABLE) {
+        return Err(format!(
+            "the variable ${name} has a name kept for this server"
+        ));
+    }
+    let mut parts = Vec::with_capacity(cuts.len() + 1);
+    let mut from = 0;
+    for cut in cuts.into_iter().chain([end]) {
+        parts.push(writer.out[from..cut].to_string());
+        from = cut;
+    }
+    Ok(Lookup {
+        parts,
+        types,
+        fragments: writer.out[end..].to_string(),
+        definitions,
+        variables,
+        below: bound
+            .steps
+            .iter()
+            .skip(1)
+            .map(|step| step.field.clone())
+            .collect(),
+    })
+}
+
+fn variables_like<'a>(names: &'a IndexSet<Name>, prefix: &str) -> Option<&'a Name> {
+    names.iter().find(|name| name.starts_with(prefix))
+}
+
+impl Lookup {
+    /// What the row in place `at` of a request is answered under.
+    pub(crate) fn alias(at: usize) -> String {
+        format!("r{at}")
+    }
+
+    /// One request for all of `rows`, each the values of one row.
+    ///
+    /// They go as variables, so that nothing in a row can be read as part of
+    /// the query.
+    pub(crate) fn write(&self, rows: &[Vec<Json>]) -> Outgoing {
+        let mut definitions = self.definitions.clone();
+        let mut variables = self.variables.clone();
+        let mut fields = String::new();
+        for (at, row) in rows.iter().enumerate() {
+            fields.push_str(&Self::alias(at));
+            fields.push_str(": ");
+            for (part, text) in self.parts.iter().enumerate() {
+                fields.push_str(text);
+                if let (Some(value), Some(ty)) = (row.get(part), self.types.get(part)) {
+                    let name = format!("{OWN_VARIABLE}{at}_{part}");
+                    fields.push_str(&name);
+                    definitions.push(format!("${name}: {ty}"));
+                    variables.insert(name, value.clone());
+                }
+            }
+            fields.push(' ');
+        }
+        let definitions = match definitions.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", definitions.join(", ")),
+        };
+        Outgoing {
+            query: format!("query{definitions} {{{fields}}}{}", self.fragments),
+            variables,
+        }
+    }
+
+    /// The answer, in what the remote gave for the root field. A null on the
+    /// way to it is the answer.
+    pub(crate) fn read(&self, mut found: Json) -> Result<Json, &'static str> {
+        for field in &self.below {
+            found = match found {
+                Json::Null => return Ok(Json::Null),
+                Json::Object(mut fields) => fields
+                    .remove(field)
+                    .ok_or("a field that was asked for is missing")?,
+                _ => return Err("a field is not an object, against its type"),
+            };
+        }
+        Ok(found)
+    }
 }
 
 /// A variable's type as the remote knows it.
@@ -229,7 +339,70 @@ struct Writer<'a> {
     fragments: IndexSet<Name>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    fn new(model: &'a Model, operation: &'a Operation<'a>) -> Self {
+        Writer {
+            model,
+            operation,
+            out: String::new(),
+            variables: IndexSet::new(),
+            fragments: IndexSet::new(),
+        }
+    }
+
+    /// Write the fragments spread so far.
+    fn fragments(&mut self) -> Result<(), String> {
+        // One spread may lead to another, so the list grows while it is
+        // walked. Each is written once however often it is spread, which keeps
+        // the query no longer than the client's.
+        let mut next = 0;
+        while let Some(name) = self.fragments.get_index(next).cloned() {
+            next += 1;
+            let fragment = self
+                .operation
+                .fragments
+                .get(&name)
+                .ok_or_else(|| format!("fragment {name:?} is not defined"))?;
+            let on = self.condition(&fragment.node.type_condition.node.on.node)?;
+            self.out.push_str(&format!(" fragment {name} on {on} {{"));
+            self.selection_set(&fragment.node.selection_set.node, &on)?;
+            self.out.push('}');
+        }
+        Ok(())
+    }
+
+    /// The client's variables used so far: how each is declared to the remote,
+    /// and what those given are.
+    fn definitions(&self) -> Result<(Vec<String>, Map<String, Json>), String> {
+        let (model, operation) = (self.model, self.operation);
+        let mut definitions = Vec::new();
+        let mut variables = Map::new();
+        for name in &self.variables {
+            let definition = operation
+                .definitions
+                .iter()
+                .map(|definition| &definition.node)
+                .find(|definition| definition.name.node == *name)
+                .ok_or_else(|| format!("variable ${name} is not defined"))?;
+            let ty = remote_type(model, &definition.var_type.node, name)?;
+            let mut text = format!("${name}: {ty}");
+            if let Some(default) = &definition.default_value {
+                let default = default.node.clone().into_value();
+                known(model, operation, &ty, &default)?;
+                text.push_str(" = ");
+                value(&default, &mut text, &mut |_| {})?;
+            }
+            definitions.push(text);
+            // One the client left out is left out here too: absent and null
+            // are different things to give an argument.
+            if let Some(given) = operation.variables.get(name) {
+                known(model, operation, &ty, &given.clone().into_value())?;
+                variables.insert(name.to_string(), to_json(given)?);
+            }
+        }
+        Ok((definitions, variables))
+    }
+
     /// `parent` is the remote's name of the type selected from.
     fn field(&mut self, field: &Field, parent: &str) -> Result<(), String> {
         let name = field.name.node.as_str();
@@ -242,8 +415,8 @@ impl Writer<'_> {
             self.out.push(' ');
             return Ok(());
         }
-        let model = self.model;
-        let def = model
+        let def = self
+            .model
             .fields(parent)
             .and_then(|fields| fields.get(name))
             .ok_or_else(|| format!("type {parent:?} has no field {name:?}"))?;
@@ -253,32 +426,48 @@ impl Writer<'_> {
         // know.
         if !field.arguments.is_empty() || !def.presets.is_empty() {
             self.out.push('(');
-            for (name, argument) in &field.arguments {
-                // A preset argument is not in `args`, so one given by the
-                // client is refused here too.
-                let arg = def.args.get(name.node.as_str()).ok_or_else(|| {
-                    format!("\"{}\" has no argument \"{}\"", field.name.node, name.node)
-                })?;
-                known(model, self.operation, &arg.ty, &argument.node)?;
-                self.out.push_str(&name.node);
-                self.out.push_str(": ");
-                let used = &mut self.variables;
-                value(&argument.node, &mut self.out, &mut |name| {
-                    used.insert(name.clone());
-                })?;
-                self.out.push(' ');
-            }
-            for (name, preset) in &def.presets {
-                self.out.push_str(name);
-                self.out.push_str(": ");
-                preset.write(&self.operation.session, &mut self.out)?;
-                self.out.push(' ');
-            }
+            self.arguments(name, def, &field.arguments)?;
             self.out.push(')');
         }
+        self.below(def, &field.selection_set.node)
+    }
 
+    /// The arguments the client gives the field `name`, and the preset ones.
+    fn arguments(
+        &mut self,
+        field: &str,
+        def: &FieldDef,
+        given: &[(Positioned<Name>, Positioned<Value>)],
+    ) -> Result<(), String> {
+        for (name, argument) in given {
+            // A preset argument is not in `args`, so one given by the client
+            // is refused here too.
+            let arg = def
+                .args
+                .get(name.node.as_str())
+                .ok_or_else(|| format!("\"{field}\" has no argument \"{}\"", name.node))?;
+            known(self.model, self.operation, &arg.ty, &argument.node)?;
+            self.out.push_str(&name.node);
+            self.out.push_str(": ");
+            let used = &mut self.variables;
+            value(&argument.node, &mut self.out, &mut |name| {
+                used.insert(name.clone());
+            })?;
+            self.out.push(' ');
+        }
+        for (name, preset) in &def.presets {
+            self.out.push_str(name);
+            self.out.push_str(": ");
+            preset.write(&self.operation.session, &mut self.out)?;
+            self.out.push(' ');
+        }
+        Ok(())
+    }
+
+    /// What is selected from a field, if its type has anything to select.
+    fn below(&mut self, def: &FieldDef, set: &SelectionSet) -> Result<(), String> {
         let ty = def.ty.type_name();
-        let kind = model.get(ty).map(|ty| &ty.kind);
+        let kind = self.model.get(ty).map(|ty| &ty.kind);
         let is_abstract = matches!(kind, Some(Kind::Interface { .. } | Kind::Union { .. }));
         if is_abstract || matches!(kind, Some(Kind::Object { .. })) {
             self.out.push('{');
@@ -286,7 +475,7 @@ impl Writer<'_> {
                 self.out.push_str(TYPENAME_KEY);
                 self.out.push_str(": __typename ");
             }
-            self.selection_set(&field.selection_set.node, ty)?;
+            self.selection_set(set, ty)?;
             self.out.push('}');
         }
         self.out.push(' ');
@@ -389,6 +578,13 @@ pub(crate) fn value(
         }
     }
     Ok(())
+}
+
+/// The number in the object described at [`NUMBER_AS_TEXT`], for JSON that has
+/// been through async-graphql.
+pub(crate) fn number(json: &Json) -> Option<serde_json::Number> {
+    let fields = json.as_object().filter(|fields| fields.len() == 1)?;
+    fields.get(NUMBER_AS_TEXT)?.as_str()?.parse().ok()
 }
 
 /// A variable's value as JSON, with every digit of its numbers.

@@ -1,6 +1,7 @@
 //! What a remote schema is.
 
 use crate::introspection::is_name;
+use crate::relationship::RemoteRelationship;
 use crate::subset;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Url;
@@ -18,6 +19,10 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// How large an answer may be unless told otherwise: 16 MiB. The answer to the
 /// introspection query counts too, and some public schemas run to several.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// How many rows of a relationship are looked up in one request unless told
+/// otherwise. Some servers refuse a query with too many fields in it.
+pub const DEFAULT_BATCH_SIZE: usize = 100;
 
 /// A value written down, or the name of the variable it is in.
 #[derive(Clone)]
@@ -95,6 +100,8 @@ pub struct RemoteSchema {
     pub(crate) optional: bool,
     pub(crate) session_variables: bool,
     pub(crate) client_headers: bool,
+    pub(crate) relationships: Vec<RemoteRelationship>,
+    pub(crate) batch_size: usize,
 }
 
 impl RemoteSchema {
@@ -125,6 +132,8 @@ impl RemoteSchema {
             optional: false,
             session_variables: false,
             client_headers: false,
+            relationships: Vec::new(),
+            batch_size: DEFAULT_BATCH_SIZE,
         }
     }
 
@@ -267,6 +276,35 @@ impl RemoteSchema {
         self
     }
 
+    /// Put one of the remote's fields on the rows of a table. Hasura's remote
+    /// relationship.
+    ///
+    /// Who may use the remote's root field may use the relationship: an
+    /// administrator, the roles given the whole, and a role with a
+    /// [`role_schema`](Self::role_schema) that has the field and every argument
+    /// the relationship gives. Where the role's schema has a `@preset` on one
+    /// of those the role does not get the relationship. Nor does a role that
+    /// may not read the table, or a column it is answered from.
+    ///
+    /// The rows of one operation are looked up together, and never with those
+    /// of another; see [`batch_size`](Self::batch_size).
+    ///
+    /// One that does not fit the remote or the table stops the start. With
+    /// [`start_without_it`](Self::start_without_it), one that does not fit the
+    /// remote is left out and an error logged.
+    pub fn relationship(mut self, relationship: RemoteRelationship) -> Self {
+        self.relationships.push(relationship);
+        self
+    }
+
+    /// How many rows of a [`relationship`](Self::relationship) go in one
+    /// request at most. [`DEFAULT_BATCH_SIZE`] unless given. Lower it for a
+    /// remote that limits how large a query may be.
+    pub fn batch_size(mut self, rows: usize) -> Self {
+        self.batch_size = rows;
+        self
+    }
+
     /// Let everyone use every field of the remote: each role the permission
     /// document names and, on a server with no such document, every caller,
     /// an anonymous one included. A role with a
@@ -342,6 +380,18 @@ impl RemoteSchema {
             return Err(invalid(
                 "max_response_bytes is 0, so every answer is refused",
             ));
+        }
+        if self.batch_size == 0 {
+            return Err(invalid("batch_size is 0, so no row could be looked up"));
+        }
+        for relationship in &self.relationships {
+            relationship
+                .check()
+                .map_err(|reason| ConfigError::Relationship {
+                    remote: remote(),
+                    relationship: relationship.label(),
+                    reason,
+                })?;
         }
         if !self.type_prefix.is_empty() && !is_name(&self.type_prefix) {
             return Err(invalid("the type prefix cannot start a GraphQL name"));
@@ -484,6 +534,18 @@ pub enum ConfigError {
         remote: String,
         /// The role.
         role: String,
+        /// What is wrong.
+        reason: String,
+    },
+
+    /// A relationship that could not be one, whatever the remote has, or that
+    /// is declared twice.
+    #[error("relationship {relationship:?} to remote schema {remote:?} is not usable: {reason}")]
+    Relationship {
+        /// The remote.
+        remote: String,
+        /// The table and the field's name.
+        relationship: String,
         /// What is wrong.
         reason: String,
     },

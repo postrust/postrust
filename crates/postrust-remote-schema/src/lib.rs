@@ -4,7 +4,8 @@
 //! [`RemoteSchemas`] is a [`Plugin`](postrust_server::Plugin). It introspects
 //! each configured [`RemoteSchema`] at start-up, adds what it finds to the
 //! GraphQL schema of the roles it is meant for, and answers those fields by
-//! forwarding the part of the query under them.
+//! forwarding the part of the query under them. A [`RemoteRelationship`] puts
+//! one of them on the rows of a table.
 //!
 //! What it does, what it refuses and what it leaves out are in the crate's
 //! README.
@@ -17,9 +18,11 @@ mod config;
 mod document;
 mod headers;
 mod introspection;
+mod lookup;
 pub mod metadata;
 mod plugin;
 mod preset;
+mod relationship;
 mod resolve;
 mod subset;
 mod types;
@@ -28,10 +31,12 @@ mod types;
 mod tests;
 
 pub use config::{
-    ConfigError, RemoteSchema, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT, MAX_TIMEOUT,
+    ConfigError, RemoteSchema, DEFAULT_BATCH_SIZE, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT,
+    MAX_TIMEOUT,
 };
 pub use metadata::{HasuraRemoteSchemas, IgnoredSetting, MetadataError, RefusedRemote};
 pub use plugin::{RemoteSchemaError, RemoteSchemas};
+pub use relationship::RemoteRelationship;
 
 /// The README's example, compiled with the documentation tests.
 #[cfg(doctest)]

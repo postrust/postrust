@@ -2,6 +2,7 @@
 
 use crate::introspection::{Deprecated, FieldDef, InputDef, Kind, Model};
 use crate::plugin::Remote;
+use crate::relationship::Bound;
 use crate::resolve;
 use indexmap::IndexMap;
 use postrust_server::graphql::async_graphql::dynamic::{
@@ -53,7 +54,7 @@ fn input_value(model: &Model, name: &str, def: &InputDef) -> InputValue {
 }
 
 /// Every type of `remote` the schema needs.
-fn types(remote: &Arc<Remote>, model: &Arc<Model>) -> Vec<Type> {
+pub(crate) fn types(remote: &Arc<Remote>, model: &Arc<Model>) -> Vec<Type> {
     model
         .registered
         .iter()
@@ -116,6 +117,22 @@ fn object_field(remote: &Arc<Remote>, model: &Arc<Model>, name: &str, def: &Fiel
         resolve::child(&remote, &model_, &ty, ctx)
     });
     configured(model, field, def)
+}
+
+/// A relationship's field, with the arguments of the remote's that it does not
+/// give itself, as in Hasura.
+pub(crate) fn related(model: &Model, bound: &Bound, field: Field) -> Field {
+    let Some((step, def)) = bound
+        .steps
+        .last()
+        .and_then(|step| Some((step, step.def(model)?)))
+    else {
+        return field;
+    };
+    def.args.iter().filter(|(name, _)| !step.gives(name)).fold(
+        described!(field, &def.description, &def.deprecated),
+        |field, (name, arg)| field.argument(input_value(model, name, arg)),
+    )
 }
 
 fn configured(model: &Model, field: Field, def: &FieldDef) -> Field {
@@ -273,6 +290,12 @@ pub(crate) fn extend(remote: &Arc<Remote>, model: &Arc<Model>, schema: &mut Sche
             OperationType::Mutation => schema.mutation_field(field),
             _ => schema.query_field(field),
         };
+    }
+    for relationship in &remote.config.relationships {
+        // One that does not fit was reported when the remote was introspected.
+        if let Ok(bound) = relationship.bind(model) {
+            schema.table_field(relationship.field(remote, model, bound));
+        }
     }
 }
 

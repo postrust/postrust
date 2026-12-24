@@ -63,7 +63,12 @@ releases are described by their tags and the pull requests behind them.
   A remote can be sent the caller's session variables as headers and the
   client's own request headers, each only when asked for (remotes read from
   Hasura metadata get Hasura's behaviour); a client's own `x-hasura-*`
-  headers are never passed on. No subscriptions or remote relationships.
+  headers are never passed on. A table can be given a relationship to a
+  remote's query field, with arguments taken from the row's columns: the rows
+  of one request are looked up in one remote request, never shared between
+  requests, and a row with a null in a bound column is answered null without
+  asking. A remote's errors carry the code `remote-schema-error`. No
+  subscriptions to a remote.
 - **`PGRST_GRAPHQL_TRACKED_ONLY`** serves an administrator only the tables
   the GraphQL metadata names, as Hasura serves only what it tracks. Off by
   default.

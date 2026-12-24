@@ -68,6 +68,9 @@ fn code_for(error: &ServerError) -> &'static str {
                 "data-exception" => "data-exception",
                 "not-supported" => "not-supported",
                 "parse-failed" => "parse-failed",
+                // Another server's fault, or its refusal: Hasura's code for
+                // what a remote schema answered.
+                "remote-schema-error" => "remote-schema-error",
                 _ => "unexpected",
             };
         }

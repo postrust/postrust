@@ -3,6 +3,7 @@
 use crate::client::{self, Endpoint, Failure};
 use crate::config::{ConfigError, RemoteSchema};
 use crate::introspection::{self, Model};
+use crate::lookup::Lookups;
 use crate::{subset, types};
 use postrust_server::graphql::{SchemaExtender, SchemaExtension, Scope};
 use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
@@ -51,6 +52,17 @@ pub enum RemoteSchemaError {
         reason: String,
     },
 
+    /// A relationship to it that it does not have the field for.
+    #[error("relationship {relationship:?} does not fit remote schema {remote:?}: {reason}")]
+    Relationship {
+        /// The remote.
+        remote: String,
+        /// The table and the field's name.
+        relationship: String,
+        /// What does not fit.
+        reason: String,
+    },
+
     /// Two remotes have a name in common.
     #[error(
         "remote schemas {first:?} and {second:?} both have {name}; give one of them a type \
@@ -70,6 +82,7 @@ pub enum RemoteSchemaError {
 pub(crate) struct Remote {
     pub(crate) config: RemoteSchema,
     pub(crate) endpoint: Endpoint,
+    pub(crate) lookups: Lookups,
     /// Empty until the remote has been introspected.
     served: OnceLock<Served>,
 }
@@ -115,6 +128,20 @@ impl Remote {
         let model = Arc::new(model);
         types::check(self, &model).map_err(unusable)?;
 
+        for relationship in &self.config.relationships {
+            if let Err(reason) = relationship.bind(&model) {
+                let e = RemoteSchemaError::Relationship {
+                    remote: self.name().to_string(),
+                    relationship: relationship.label(),
+                    reason,
+                };
+                if !self.config.optional {
+                    return Err(e);
+                }
+                tracing::error!("{e}. It is left out");
+            }
+        }
+
         let mut parts = HashMap::new();
         for (role, sdl) in &self.config.role_schemas {
             let part = subset::part(&model, role, &sdl.0, self.config.namespace.is_some())
@@ -122,6 +149,7 @@ impl Remote {
                 .and_then(|part| types::check(self, &part).map(|()| part));
             match part {
                 Ok(part) => {
+                    self.report_withheld(role, &part);
                     parts.insert(role.clone(), part);
                 }
                 Err(reason) => {
@@ -143,6 +171,24 @@ impl Remote {
             whole: model,
             parts,
         })
+    }
+
+    /// Say which relationships a role with a part of the remote does not get
+    /// though the root field is in it. Nothing else would.
+    fn report_withheld(&self, role: &str, part: &Model) {
+        for relationship in &self.config.relationships {
+            if !relationship.is_offered(part) {
+                continue;
+            }
+            if let Err(reason) = relationship.bind(part) {
+                tracing::warn!(
+                    "Role {role:?} does not get the relationship {:?} to remote schema {:?}: \
+                     {reason}",
+                    relationship.label(),
+                    self.name()
+                );
+            }
+        }
     }
 }
 
@@ -195,6 +241,7 @@ impl RemoteSchemas {
     pub fn new(remotes: impl IntoIterator<Item = RemoteSchema>) -> Result<Self, ConfigError> {
         let client = client::http_client()?;
         let mut seen = HashSet::new();
+        let mut related = HashSet::new();
         let remotes = remotes
             .into_iter()
             .map(|config| {
@@ -202,9 +249,19 @@ impl RemoteSchemas {
                 if !seen.insert(config.name.clone()) {
                     return Err(ConfigError::DuplicateName(config.name));
                 }
+                for relationship in &config.relationships {
+                    if !related.insert(relationship.label()) {
+                        return Err(ConfigError::Relationship {
+                            remote: config.name.clone(),
+                            relationship: relationship.label(),
+                            reason: "the table has another of that name".to_string(),
+                        });
+                    }
+                }
                 Ok(Arc::new(Remote {
                     config,
                     endpoint,
+                    lookups: Lookups::default(),
                     served: OnceLock::new(),
                 }))
             })
@@ -274,6 +331,18 @@ impl RemoteSchemas {
                 }
             }
         }
+    }
+
+    /// A remote and what `role` has of it.
+    #[cfg(test)]
+    pub(crate) fn served_to(&self, role: Option<&str>) -> (Arc<Remote>, Arc<Model>) {
+        let remote = &self.remotes.all[0];
+        let served = remote.served.get().expect("introspected");
+        let part = role.and_then(|role| served.parts.get(role));
+        (
+            Arc::clone(remote),
+            Arc::clone(part.unwrap_or(&served.whole)),
+        )
     }
 
     #[cfg(test)]

@@ -5,7 +5,9 @@ use crate::client::Failure;
 use crate::document::{self, Operation, TYPENAME_KEY};
 use crate::headers;
 use crate::introspection::{Kind, Model};
+use crate::lookup::{self, Outcome};
 use crate::plugin::Remote;
+use crate::relationship::Bound;
 use postrust_server::graphql::async_graphql::dynamic::{
     FieldFuture, FieldValue, ResolverContext, TypeRef,
 };
@@ -35,17 +37,7 @@ pub(crate) fn root<'a>(
         let error = |code, message: String| error(code, &ctx, message);
 
         let caller = ctx.data_opt::<GraphQLContext>();
-        let role = caller.and_then(|caller| caller.hasura_role.as_deref());
-        if !remote.config.allows(role, model.role.as_deref()) {
-            let mut message = format!("remote schema {:?} is not open to this role", remote.name());
-            if role.is_some_and(|role| remote.config.has_part(role)) {
-                message.push_str(
-                    " here: it may use a part of it, which takes a permission document that \
-                     names the role",
-                );
-            }
-            return Err(error("access-denied", message));
-        }
+        permitted(&remote, &model, caller).map_err(|e| error("access-denied", e))?;
 
         let env = ctx.query_env;
         if operation == OperationType::Mutation
@@ -92,9 +84,7 @@ pub(crate) fn root<'a>(
                     .map(|message| error("remote-schema-error", message));
                 let first = errors.next();
                 for other in errors {
-                    let mut server_error = ServerError::new(other.message, Some(ctx.item.pos));
-                    server_error.extensions = other.extensions;
-                    ctx.add_error(server_error);
+                    add_error(&ctx, other);
                 }
                 return Err(first.unwrap_or_else(|| Error::new("the remote schema failed")));
             }
@@ -125,6 +115,97 @@ pub(crate) fn root<'a>(
             })
             .map_err(|e| error("remote-schema-error", unusable(&remote, key, &e)))
     })
+}
+
+/// Whether the caller may use the remote's fields as `model` has them: asked in
+/// each request, because one schema may answer callers who may not.
+fn permitted(
+    remote: &Remote,
+    model: &Model,
+    caller: Option<&GraphQLContext>,
+) -> Result<(), String> {
+    let role = caller.and_then(|caller| caller.hasura_role.as_deref());
+    if remote.config.allows(role, model.role.as_deref()) {
+        return Ok(());
+    }
+    let mut message = format!("remote schema {:?} is not open to this role", remote.name());
+    if role.is_some_and(|role| remote.config.has_part(role)) {
+        message.push_str(
+            " here: it may use a part of it, which takes a permission document that names the \
+             role",
+        );
+    }
+    Err(message)
+}
+
+/// Resolve a relationship for one row of a table, whose columns are `row`.
+pub(crate) fn related<'a>(
+    remote: Arc<Remote>,
+    model: Arc<Model>,
+    bound: Arc<Bound>,
+    row: Vec<(String, Json)>,
+    ctx: ResolverContext<'a>,
+) -> FieldFuture<'a> {
+    FieldFuture::new(async move {
+        let key = ctx.item.node.response_key().node.as_str();
+        let error = |code, message: String| error(code, &ctx, message);
+        let refused = |e: String| {
+            error(
+                "validation-failed",
+                format!("remote schema {:?}: {e}", remote.name()),
+            )
+        };
+
+        let caller = ctx.data_opt::<GraphQLContext>();
+        permitted(&remote, &model, caller).map_err(|e| error("access-denied", e))?;
+        let Some(arguments) = bound.values(&model, &row).map_err(refused)? else {
+            return Ok(None);
+        };
+
+        let env = ctx.query_env;
+        let given = Operation {
+            // Under a mutation or a subscription as well.
+            ty: OperationType::Query,
+            fragments: &env.fragments,
+            definitions: &env.operation.node.variable_definitions,
+            variables: &env.variables,
+            session: caller.map_or(Json::Null, GraphQLContext::hasura_session),
+        };
+        let lookup = document::lookup(&model, &given, &ctx.item.node, &bound).map_err(refused)?;
+        let (outcomes, at) = lookup::ask(&remote, caller, lookup, arguments)
+            .await
+            .map_err(refused)?;
+        match outcomes.get(at) {
+            Some(Outcome::Found(value)) => convert(&model, &bound.ty, value, &|object| {
+                FieldValue::owned_any(object.clone())
+            })
+            .map_err(|e| error("remote-schema-error", unusable(&remote, key, &e))),
+            // Added rather than returned: an error that is returned ends the
+            // other rows too, before they have said what is wrong with them.
+            Some(Outcome::Refused(messages)) => {
+                for message in messages {
+                    add_error(&ctx, error("remote-schema-error", message.clone()));
+                }
+                Ok(None)
+            }
+            // This one is every row's, and once is enough.
+            Some(Outcome::Failed(failure)) => Err(error(
+                "remote-schema-error",
+                format!("remote schema {:?} {failure}", remote.name()),
+            )),
+            None => Err(error(
+                "remote-schema-error",
+                unusable(&remote, key, "is missing"),
+            )),
+        }
+    })
+}
+
+/// Report an error beside whatever the resolver answers.
+fn add_error(ctx: &ResolverContext<'_>, error: Error) {
+    let mut server_error = ServerError::new(error.message, Some(ctx.item.pos));
+    server_error.extensions = error.extensions;
+    ctx.add_error(server_error);
 }
 
 /// Resolve a field below a root, from its parent as the remote gave it.
