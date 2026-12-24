@@ -123,6 +123,12 @@ releases are described by their tags and the pull requests behind them.
   grants, with a warning where it allows more. The schema cache now records
   column privileges: reload any stored snapshot. A role created after the
   cache loaded has only PUBLIC's grants until a reload.
+- **The rate-limit example limits by verified caller.** It keyed on a hash
+  of the unverified `Authorization` header; it now counts each user in an
+  `admit` gate, after authentication, and keeps a looser limit by address
+  in its plain layer for requests that never get that far. A gate's
+  refusal over a WebSocket is now tested: the operation gets the error and
+  the connection stays open.
 - **Storage plugin** (`postrust-storage`, unpublished): files in an
   S3-compatible store, with their rows in `storage.files`. A caller uploads,
   downloads and deletes by presigned URL if their role may insert, select

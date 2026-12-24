@@ -117,10 +117,7 @@ rate limit's:
 
 ```rust
 fn layer(&self, router: Router) -> Router {
-    router.layer(middleware::from_fn_with_state(
-        Enforcer::new(self.limiter.clone()),
-        enforce,
-    ))
+    router.layer(middleware::from_fn_with_state(self.limits.clone(), enforce))
 }
 ```
 
@@ -210,10 +207,16 @@ Over REST the refusal is the response: its status, a body in PostgREST's shape
 with the code, and `Retry-After` if given. Over GraphQL it is an error with
 `extensions.code` in a 200, for that operation alone: the other parts of a
 batch, and the other operations of a WebSocket, are asked about one by one.
+Over a WebSocket it is a `next` message with that error, then `complete`, and
+the connection stays open. GraphQL has no place for `Retry-After`, so say in the
+message when to come back.
+
 An operation whose caller was not verified is not asked about; the server
 refuses it itself. The gate is synchronous and runs on the request's task:
 decide from what is in memory. Observers are told of a refused operation as
 one that failed.
+
+The rate limit [below](#walkthrough-a-rate-limit) is built on this.
 
 ### `init`
 
@@ -565,17 +568,17 @@ own `otel` feature. The rules:
 
 ## Walkthrough: a Rate Limit
 
-[`examples/plugin-rate-limit`](../examples/plugin-rate-limit) lets each client
-make so many requests in a window of time and answers the rest with 429. It is
-teaching material rather than a production limiter: the counters are in one
-process's memory, so a restart forgets them, and three replicas allow three
-times the limit.
+[`examples/plugin-rate-limit`](../examples/plugin-rate-limit) lets each caller
+make so many requests in a window of time and refuses the rest with 429, going
+by who the server verified them to be. It is teaching material rather than a
+production limiter: the counters are in one process's memory, so a restart
+forgets them, and three replicas allow three times the limit.
 
 ```
 src/
 ├── main.rs      → Configuration, and the Builder
 ├── plugin.rs    → The plugin: its layer, status route and background task
-├── layer.rs     → The middleware: sees every request, answers 429
+├── layer.rs     → The middleware, and the gate it puts on each request
 └── limiter.rs   → The counting, with no HTTP in it
 ```
 
@@ -590,9 +593,13 @@ curl localhost:3000/_/rate-limit
 for i in 1 2 3 4 5 6; do curl -i localhost:3000/api; done
 ```
 
-The status request is counted like any other, so the fifth request of the loop
-is the first one refused, with a `Retry-After` header saying how many seconds
-are left of the window.
+The sixth request of the loop is refused, with a `Retry-After` header saying how
+many seconds are left of the window. Send a token with a `sub` or an
+`x-hasura-user-id`, and that user has a window of their own.
+
+`RATE_LIMIT_REQUESTS` is for each caller. `RATE_LIMIT_ADDRESS_REQUESTS`, ten
+times that unless it is set, is for each address; [The layer and the
+gate](#the-layer-and-the-gate) says why there are two.
 
 ### One plugin, three parts
 
@@ -602,13 +609,16 @@ task. All three use the same counters, so the plugin owns them:
 
 ```rust
 pub struct RateLimit {
-    limiter: Arc<Limiter>,
+    limits: Limits,
 }
 
 impl RateLimit {
-    pub fn new(limit: u32, window: Duration) -> Self {
+    pub fn new(per_caller: u32, per_address: u32, window: Duration) -> Self {
         RateLimit {
-            limiter: Arc::new(Limiter::new(limit, window, MAX_CLIENTS)),
+            limits: Limits {
+                callers: Arc::new(Limiter::new(per_caller, window, MAX_CLIENTS)),
+                addresses: Arc::new(Limiter::new(per_address, window, MAX_CLIENTS)),
+            },
         }
     }
 }
@@ -618,7 +628,7 @@ and `main` adds the whole of it with one call:
 
 ```rust
 let app = Builder::new(config, Host::SERVER)
-    .plugin(RateLimit::new(limit, window))
+    .plugin(RateLimit::new(limit, per_address, window))
     .build()
     .await?;
 ```
@@ -628,42 +638,70 @@ limit without its housekeeping. It has no `init`: it needs nothing of the
 database, and `main` has already refused a limit that is not a whole number
 above zero.
 
-### The layer
+### The layer and the gate
 
 `Plugin::layer`, shown [above](#layer), wraps the application in this
 middleware:
 
 ```rust
-pub async fn enforce(State(enforcer): State<Enforcer>, request: Request, next: Next) -> Response {
+pub async fn enforce(State(limits): State<Limits>, mut request: Request, next: Next) -> Response {
     if PROBES.contains(&request.uri().path()) {
         return next.run(request).await;
     }
-    let key = enforcer.key(&request);
-    match enforcer.limiter.check(key, Instant::now()) {
-        Decision::Allowed => next.run(request).await,
-        Decision::Refused { retry_after } => too_many_requests(retry_after),
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip());
+    if let Decision::Refused { retry_after } = limits.addresses.check(peer, Instant::now()) {
+        return too_many_requests(retry_after);
     }
+
+    let callers = limits.callers;
+    admit(request.extensions_mut(), move |operation| {
+        // Always there: the server asks only about a verified caller.
+        let Some(who) = &operation.identity else {
+            return Ok(());
+        };
+        match Caller::of(who, peer) {
+            Some(caller) => count(&callers, caller, Instant::now()),
+            None => Ok(()),
+        }
+    });
+    next.run(request).await
 }
 ```
+
+It keeps two limits, each where what it goes by is known:
+
+- **By caller, in the gate.** The layer runs before the token is verified, so
+  a limit it kept by token would give a new window to every made-up one. The
+  [gate](#refusing-by-the-verified-caller) is asked once the server knows who it
+  is, and goes by the verified user id, or `sub`: the same user with a refreshed
+  token is still the same user. A caller with neither is anonymous, and told
+  apart by address. The admin secret is not limited.
+- **By address, in the layer.** The gate is not asked about a caller who was
+  refused, so on its own it would let somebody guess at tokens for ever. The
+  address needs nothing the client sent to be believed. This limit is the looser
+  one, because an office of users has one address.
+
+The gate counts operations rather than requests. With the server's `graphql`
+feature, ten mutations in one batch are ten, and so are ten over one WebSocket.
 
 A plugin's layer is outside everything the server does, which has
 consequences the example deals with or points out:
 
 - **It sees health checks.** They are let through uncounted: an orchestrator
   refused its probe restarts a server that is only busy.
-- **It is outside the CORS policy.** A 429 carries no CORS headers, so a
-  browser on another origin reports a network error, and preflight requests are
-  counted too.
-- **It runs before the token is verified.** The role and claims are not
-  available, so a client is told apart by a hash of its `Authorization` header,
-  or by its address when it sends none.
+- **It is outside the CORS policy.** The layer's own 429 carries no CORS
+  headers, so a browser on another origin reports a network error, and preflight
+  requests are counted by address too. The gate's refusal is the API's response
+  and has them.
 
-That last one limits what the example protects against. A client that sends a
-different made-up token each time gets a new window each time. The number of
-windows is capped, so this cannot exhaust memory, and once the cap is reached
-every newcomer shares one window -- which also means such a client can use up
-the share of honest newcomers. Behind a reverse proxy, the address is the
-proxy's, so everybody without a token is one client.
+Behind a reverse proxy the address is the proxy's, so all anonymous callers are
+one, and everybody together shares the limit by address: keep that one at the
+proxy, and set it high here. The number of windows is capped, so addresses cannot
+exhaust memory; once the cap is reached, newcomers share one window until the
+next eviction.
 
 The address is there only because `main` serves the router with it:
 
@@ -681,8 +719,8 @@ axum::serve(listener, service).await?;
 
 ```rust
 fn routes(&self) -> Option<(String, Router<Arc<AppState>>)> {
-    let limiter = self.limiter.clone();
-    let status = move || async move { Json(status(&limiter)) };
+    let limits = self.limits.clone();
+    let status = move || async move { Json(status(&limits)) };
     Some((
         "/_/rate-limit".to_string(),
         Router::new().route("/", get(status)),
@@ -690,10 +728,15 @@ fn routes(&self) -> Option<(String, Router<Arc<AppState>>)> {
 }
 ```
 
-From a run with a limit of 3 every 5 seconds:
+From a run with a limit of 3 for each caller and 30 for each address, every 20
+seconds:
 
 ```json
-{"allowed":4,"clients":2,"limit":3,"refused":2,"window_seconds":5}
+{
+  "addresses": {"allowed": 17, "clients": 1, "limit": 30, "refused": 0},
+  "callers": {"allowed": 9, "clients": 3, "limit": 3, "refused": 4},
+  "window_seconds": 20
+}
 ```
 
 Anybody who can reach the API can read it, so it reports totals and nothing
@@ -703,19 +746,20 @@ about any one client.
 
 ```rust
 fn background(&self, _ctx: PluginContext) -> Option<BackgroundTask> {
-    let limiter = self.limiter.clone();
+    let Limits { callers, addresses } = self.limits.clone();
     Some(Box::pin(async move {
-        let mut ticks = tokio::time::interval(limiter.window());
+        let mut ticks = tokio::time::interval(callers.window());
         loop {
             ticks.tick().await;
-            let evicted = limiter.evict_stale(Instant::now());
+            let now = Instant::now();
+            let evicted = callers.evict_stale(now) + addresses.evict_stale(now);
             tracing::debug!("Rate limit: evicted {evicted} stale client(s)");
         }
     }))
 }
 ```
 
-Without it the limiter would reach its cap and stay there, with every new
+Without it a limiter would reach its cap and stay there, with every new
 client sharing one window. So `requires_background` returns `true`, and the
 plugin is refused on a host that would never run the task.
 

@@ -2,7 +2,8 @@
 //!
 //! Serves everything the `postrust` binary serves, configured from the same
 //! `PGRST_*` environment variables, and answers 429 to a client that has made
-//! too many requests. Run it with:
+//! too many requests: each user by what their verified token says, and each
+//! address besides. Run it with:
 //!
 //! ```text
 //! export PGRST_DB_URI=postgres://...
@@ -13,8 +14,9 @@
 //! ```
 //!
 //! All of it is one plugin, added with one call. `plugin` says what it is made
-//! of, `layer` sees every request and counts it, and `limiter` is the counting
-//! itself. See `docs/plugins.md` for a walkthrough.
+//! of, `layer` counts every request and has the server ask it about every
+//! caller, and `limiter` is the counting itself. See `docs/plugins.md` for a
+//! walkthrough.
 //!
 //! Teaching material, not a production limiter. The counters are in this
 //! process's memory: a restart forgets them, and three replicas allow three
@@ -43,18 +45,20 @@ async fn main() -> anyhow::Result<()> {
     let addr = format!("{}:{}", config.server_host, config.server_port);
 
     let limit = positive("RATE_LIMIT_REQUESTS", 60)?;
+    // Looser by default, since many users can be behind one address.
+    let per_address = positive("RATE_LIMIT_ADDRESS_REQUESTS", limit.saturating_mul(10))?;
     let window = Duration::from_secs(positive("RATE_LIMIT_WINDOW_SECS", 60)?.into());
 
     let app = Builder::new(config, Host::SERVER)
-        .plugin(RateLimit::new(limit, window))
+        .plugin(RateLimit::new(limit, per_address, window))
         .build()
         .await?;
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Listening on http://{}", addr);
-    // With the peer's address, which the layer tells clients without a token
-    // apart by. `axum::serve(listener, app.router)` would leave it out, and
-    // they would all share one window.
+    // With the peer's address, which the layer counts requests by.
+    // `axum::serve(listener, app.router)` would leave it out, and everybody
+    // would share one window.
     let service = app
         .router
         .into_make_service_with_connect_info::<SocketAddr>();

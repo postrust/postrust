@@ -21,6 +21,7 @@ use postrust_server::observe::{
 };
 use postrust_server::{Builder, Host};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -87,6 +88,16 @@ impl Observed {
                         false => Ok(()),
                     }
                 });
+                // The role `suspended` may do nothing at all.
+                admit(request.extensions_mut(), |operation| {
+                    let role = operation.identity.as_ref();
+                    match role.and_then(|who| who.hasura_role.as_deref()) {
+                        Some("suspended") => {
+                            Err(Refusal::new(403, "this role is suspended").code("suspended"))
+                        }
+                        _ => Ok(()),
+                    }
+                });
                 next.run(request)
             }))
             .build()
@@ -134,6 +145,15 @@ impl Observed {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    /// Serve the application on a port of its own.
+    async fn listen(&self) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = self.app.clone();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        address
     }
 
     fn take(&self) -> Vec<Operation> {
@@ -419,27 +439,7 @@ async fn a_graphql_request_is_told_of_operation_by_operation() {
 #[ignore = "requires PostgreSQL"]
 async fn an_operation_over_a_websocket_is_told_of() {
     let api = Observed::new("observe_socket").await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let app = api.app.clone();
-    tokio::spawn(async move { axum::serve(listener, app).await });
-
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    let handshake = format!(
-        "GET /v1/graphql/ws HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
-         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: graphql-transport-ws\r\n\
-         x-request-id: the-socket\r\n\r\n"
-    );
-    stream.write_all(handshake.as_bytes()).await.unwrap();
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await.unwrap());
-    }
-    let init = json!({"type": "connection_init",
-                      "payload": {"headers": {"Authorization": user()}}});
-    write_frame(&mut stream, &init).await;
-    assert_eq!(read_frame(&mut stream).await["type"], "connection_ack");
+    let mut stream = open_socket(api.listen().await, &user()).await;
     assert!(api.take().is_empty(), "opening one is not an operation");
 
     for (id, outcome) in [("1", Outcome::Succeeded), ("2", Outcome::Failed)] {
@@ -461,6 +461,97 @@ async fn an_operation_over_a_websocket_is_told_of() {
         assert_eq!(told.identity.unwrap().subject.as_deref(), Some("user-7"));
     }
     api.drop().await;
+}
+
+/// A gate is asked about each operation over a WebSocket, and its refusal is
+/// that operation's answer: the connection stays open.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_gate_refuses_an_operation_over_a_websocket() {
+    let api = Observed::new("observe_socket_gate").await;
+    let address = api.listen().await;
+    let subscription = "subscription { observe_socket_gate { id } }";
+    let query = "{ observe_socket_gate { id } }";
+    let mutation = "mutation { insert_observe_socket_gate_one(object: {id: 1}) { id } }";
+    let subscribe =
+        |id: &str, query: &str| json!({"type": "subscribe", "id": id, "payload": {"query": query}});
+
+    let suspended = bearer(json!({
+        "role": "web_user", "exp": 4_000_000_000_u64,
+        "https://hasura.io/jwt/claims": {
+            "x-hasura-default-role": "suspended",
+            "x-hasura-allowed-roles": ["suspended"],
+        },
+    }));
+    let mut refused = open_socket(address, &suspended).await;
+    // One after another on the one connection, which none of them closes.
+    for (id, document) in [("1", subscription), ("2", mutation), ("3", query)] {
+        write_frame(&mut refused, &subscribe(id, document)).await;
+        assert_eq!(
+            next_frame(&mut refused).await,
+            json!({"type": "next", "id": id, "payload": {
+                "data": null,
+                "errors": [{"message": "this role is suspended",
+                            "extensions": {"path": "$", "code": "suspended"}}],
+            }}),
+            "{document}"
+        );
+        assert_eq!(
+            next_frame(&mut refused).await,
+            json!({"type": "complete", "id": id}),
+            "{document}"
+        );
+        let told = api.one();
+        assert_eq!(told.transport, Transport::GraphQlWebSocket);
+        assert_eq!((told.outcome, told.status), (Outcome::Failed, None));
+        let who = told.identity.unwrap();
+        assert_eq!(who.hasura_role.as_deref(), Some("suspended"));
+    }
+
+    // Another role is served, and finds that the mutation wrote nothing.
+    let mut served = open_socket(address, &user()).await;
+    for (id, document) in [("1", subscription), ("2", query)] {
+        write_frame(&mut served, &subscribe(id, document)).await;
+        let answer = next_frame(&mut served).await;
+        assert_eq!(
+            (&answer["type"], &answer["id"]),
+            (&json!("next"), &json!(id))
+        );
+        assert_eq!(
+            answer["payload"],
+            json!({"data": {"observe_socket_gate": []}}),
+            "{document}"
+        );
+    }
+    api.drop().await;
+}
+
+/// A `graphql-transport-ws` connection, initialised with this token.
+async fn open_socket(address: SocketAddr, token: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let handshake = format!(
+        "GET /v1/graphql/ws HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: graphql-transport-ws\r\n\
+         x-request-id: the-socket\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    let init = json!({"type": "connection_init",
+                      "payload": {"headers": {"Authorization": token}}});
+    write_frame(&mut stream, &init).await;
+    assert_eq!(read_frame(&mut stream).await["type"], "connection_ack");
+    stream
+}
+
+/// The next text frame, or a failure where none comes.
+async fn next_frame(stream: &mut TcpStream) -> Value {
+    tokio::time::timeout(Duration::from_secs(20), read_frame(stream))
+        .await
+        .expect("an answer over the socket")
 }
 
 /// A text frame with a zero mask, which leaves the payload as it is.

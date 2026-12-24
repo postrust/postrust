@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.94"
 license = "MIT"
 publish = false
-description = "A server of your own with a plugin: an in-memory rate limit with a status route"
+description = "A server of your own with a plugin: an in-memory rate limit by verified caller, with a status route"
 
 # Not a member of the repository's workspace -- see `exclude` in ../../Cargo.toml.
 # This is what a project of yours looks like: a crate that depends on

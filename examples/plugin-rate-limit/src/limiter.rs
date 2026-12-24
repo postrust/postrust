@@ -8,21 +8,9 @@
 //! its start gets twice the limit in a moment. A token bucket does not.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-
-/// Whose requests are counted together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ClientKey {
-    /// A hash of the `Authorization` header, never the header itself: a map
-    /// of live tokens is not something to keep in memory for a counter.
-    Credential(u64),
-    /// The address of a client that sent no credential.
-    Peer(IpAddr),
-    /// Everyone there is nothing better to tell apart by.
-    Shared,
-}
 
 /// What became of one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,31 +38,36 @@ struct Window {
     count: u32,
 }
 
-#[derive(Default)]
-struct Counters {
-    windows: HashMap<ClientKey, Window>,
+struct Counters<K> {
+    /// Under `None`, everyone there is nothing better to tell apart by.
+    windows: HashMap<Option<K>, Window>,
     allowed: u64,
     refused: u64,
 }
 
-/// At most `limit` requests per client in each `window`.
-pub struct Limiter {
+/// At most `limit` requests per client in each `window`, where a client is
+/// whatever a `K` tells apart.
+pub struct Limiter<K> {
     limit: u32,
     window: Duration,
     max_clients: usize,
-    counters: Mutex<Counters>,
+    counters: Mutex<Counters<K>>,
 }
 
-impl Limiter {
+impl<K: Eq + Hash> Limiter<K> {
     /// `max_clients` bounds the memory a caller can take by inventing keys.
-    /// Past it, a client not already known is counted under
-    /// [`ClientKey::Shared`] until [`Limiter::evict_stale`] makes room.
+    /// Past it, clients not already known share one window until
+    /// [`Limiter::evict_stale`] makes room.
     pub fn new(limit: u32, window: Duration, max_clients: usize) -> Self {
         Limiter {
             limit,
             window,
             max_clients,
-            counters: Mutex::new(Counters::default()),
+            counters: Mutex::new(Counters {
+                windows: HashMap::new(),
+                allowed: 0,
+                refused: 0,
+            }),
         }
     }
 
@@ -87,13 +80,14 @@ impl Limiter {
     }
 
     /// Count a request made by `key` at `now`, and say whether to serve it.
-    pub fn check(&self, key: ClientKey, now: Instant) -> Decision {
+    /// Those with no key are counted together.
+    pub fn check(&self, key: Option<K>, now: Instant) -> Decision {
         let mut guard = self.counters();
         let counters = &mut *guard;
 
         let full = counters.windows.len() >= self.max_clients;
         let key = match full && !counters.windows.contains_key(&key) {
-            true => ClientKey::Shared,
+            true => None,
             false => key,
         };
 
@@ -147,7 +141,7 @@ impl Limiter {
 
     /// A poisoned lock is taken anyway. The worst a panic can have left behind
     /// is a miscounted request, which is no reason to fail every later one.
-    fn counters(&self) -> MutexGuard<'_, Counters> {
+    fn counters(&self) -> MutexGuard<'_, Counters<K>> {
         self.counters.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -157,9 +151,9 @@ mod tests {
     use super::*;
 
     const WINDOW: Duration = Duration::from_secs(60);
-    const ALICE: ClientKey = ClientKey::Credential(1);
-    const BOB: ClientKey = ClientKey::Credential(2);
-    const CAROL: ClientKey = ClientKey::Credential(3);
+    const ALICE: Option<&str> = Some("alice");
+    const BOB: Option<&str> = Some("bob");
+    const CAROL: Option<&str> = Some("carol");
 
     fn refused(seconds: u64) -> Decision {
         Decision::Refused {
