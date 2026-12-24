@@ -121,6 +121,18 @@ pub enum JwtKeyError {
     #[error("the JWT secret looks like a JSON Web Key but is not valid JSON: {0}")]
     NotJson(String),
 
+    /// The secret is a PEM block: a key or a certificate in the form Hasura's
+    /// `key` takes, and this does not.
+    ///
+    /// Not read as an HMAC secret, which is what its bytes would otherwise
+    /// be: a public key is public, and anyone holding it could then sign a
+    /// token this server believes.
+    #[error(
+        "the JWT secret is a PEM block ({0}), which would be used as an HMAC secret that \
+         anyone holding it can sign with; give the key as a JWK, or a JWKS URL"
+    )]
+    Pem(String),
+
     /// A JSON object that is neither a JWK nor a JWK Set.
     #[error("the JWT secret is a JSON object but neither a JWK (no \"kty\") nor a JWK Set (no \"keys\" array)")]
     NotAKey,
@@ -208,6 +220,17 @@ impl std::fmt::Debug for KeySet {
     }
 }
 
+/// What a PEM block in `text` says it holds, if `text` has one: the label of
+/// its first `-----BEGIN ...-----` line, cut short.
+fn pem_label(text: &str) -> Option<String> {
+    let after = text.split_once("-----BEGIN ")?.1;
+    let label = after.split_once("-----")?.0;
+    let known = label
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ');
+    (known && !label.is_empty()).then(|| label.chars().take(40).collect())
+}
+
 /// How long a plain secret should be, in bytes. Shorter ones are warned about.
 const MIN_SECRET_BYTES: usize = 32;
 
@@ -237,6 +260,11 @@ impl KeySet {
         if let Ok(text) = std::str::from_utf8(&bytes) {
             if text.trim_start().starts_with('{') {
                 return Self::from_jwk_json(text);
+            }
+            // A PEM block is a key in another form, and never a secret
+            // somebody made up. See `JwtKeyError::Pem`.
+            if let Some(label) = pem_label(text) {
+                return Err(JwtKeyError::Pem(label));
             }
         }
 
@@ -965,6 +993,30 @@ mod tests {
             &EncodingKey::from_secret(secret).secret_key().unwrap(),
         );
         assert!(matches!(refusal(&hs256, &config), JwtError::NoSuitableKey));
+    }
+
+    /// A public key is not a secret: anyone has it.
+    #[test]
+    fn a_pem_block_is_refused_and_not_taken_for_a_secret() {
+        let public = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----\n";
+        assert_eq!(
+            KeySet::from_secret(public, false).unwrap_err(),
+            JwtKeyError::Pem("PUBLIC KEY".to_string())
+        );
+        let certificate = format!("  \n{}", public.replace("PUBLIC KEY", "CERTIFICATE"));
+        assert!(matches!(
+            KeySet::from_secret(&certificate, false),
+            Err(JwtKeyError::Pem(_))
+        ));
+        // In base64 too, since that is undone before the secret is read.
+        let encoded = base64::engine::general_purpose::STANDARD.encode(public);
+        assert!(matches!(
+            KeySet::from_secret(&encoded, true),
+            Err(JwtKeyError::Pem(_))
+        ));
+        // Dashes alone do not make one.
+        let plain = "-----BEGIN at the beginning, a secret of more than 32 bytes-----";
+        assert!(KeySet::from_secret(plain, false).is_ok());
     }
 
     #[test]
