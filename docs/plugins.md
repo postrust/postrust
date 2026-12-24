@@ -303,8 +303,12 @@ a column of the join -- and the plugin leaves the field out. A table or column
 that does not exist is an error, and stops the start. A null in the key joins
 to nothing without asking the database. A number or boolean in the key is
 compared as text cast to the column's type, so `7` finds a text column's
-`"7"`. One query is made per object. Below a mutation that has written, the
-rows are read in its transaction, so they include what it wrote.
+`"7"`. A list or an object in the key is an error. The objects one selection
+is resolved on are read together: one query for all of them (a thousand keys
+to a statement), in which each key has its own rows, so `limit`, `order_by`
+and the role's row limit hold for each object as they would alone. Objects
+with the same key are read once. Below a mutation that has written, the rows
+are read in its transaction, so they include what it wrote.
 
 #### A field on a table's rows
 

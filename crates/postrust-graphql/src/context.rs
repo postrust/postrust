@@ -121,6 +121,9 @@ pub struct GraphQLContext {
     pub elevated: bool,
     /// The transaction every write in this operation shares. See [`SharedWrite`].
     pub write: SharedWrite,
+    /// The rows a plugin's objects are joined to, read together. See
+    /// [`crate::joined`].
+    pub(crate) joins: Arc<crate::joined::Joins>,
     /// The server's configuration, which a transaction is set up from.
     ///
     /// What [`Self::session`] reads beyond the caller: a role's own `statement_timeout` and isolation level, the server-wide
@@ -147,6 +150,7 @@ impl GraphQLContext {
             hasura_role: None,
             elevated: false,
             write: Arc::new(tokio::sync::Mutex::new(None)),
+            joins: Arc::default(),
             config: Arc::new(AppConfig::default()),
             validator: None,
             client_headers: Arc::default(),

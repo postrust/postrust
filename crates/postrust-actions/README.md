@@ -94,7 +94,7 @@ let session = ObjectType::new("Session")
 
 The rows are read as the table's own list field reads them, for whoever is asking: the role's row filter and limit apply, an array relationship takes `where`, `order_by`, `limit`, `offset` and `distinct_on`, and the table's own relationships can be selected beyond it. A role that may not read the table, or a column joined on, does not have the field and keeps the rest of the type. A null in a field joined on joins to nothing. The fields joined on need not be selected, but the handler has to answer them.
 
-One query is made for each object the field is selected on, so a relationship under an action that answers a long list is that many queries. In a mutation that has written to a table before the action, the rows are read in that transaction and see what it wrote.
+The objects of an answer are read together: one query for a relationship under an action that answers a list, however long (a thousand objects to a statement), with `limit` and `order_by` holding for each object. In a mutation that has written to a table before the action, the rows are read in that transaction and see what it wrote.
 
 ## Asynchronous actions
 

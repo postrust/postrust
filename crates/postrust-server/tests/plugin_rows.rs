@@ -101,6 +101,25 @@ impl SchemaExtension for Shelves {
             })
             .with(|field| field.argument(InputValue::new("owner", TypeRef::named(TypeRef::INT)))),
         );
+        // Many at once, for what is read for them together.
+        schema.query_field(
+            RootField::new("shelves", TypeRef::named_nn_list_nn("Shelf"), |ctx| {
+                FieldFuture::new(async move {
+                    let owners = ctx.args.try_get("owners")?.list()?;
+                    let shelves: Vec<FieldValue> = owners
+                        .iter()
+                        .map(|owner| FieldValue::owned_any(json!({ "owner": owner.i64().ok() })))
+                        .collect();
+                    Ok(Some(FieldValue::list(shelves)))
+                })
+            })
+            .with(|field| {
+                field.argument(InputValue::new(
+                    "owners",
+                    TypeRef::named_list_nn(TypeRef::INT),
+                ))
+            }),
+        );
         // The same below a mutation, which writes nothing itself.
         schema.mutation_field(
             RootField::new("touch_shelf", TypeRef::named("Shelf"), |ctx| {
@@ -270,6 +289,43 @@ async fn a_plugins_object_is_joined_to_a_tables_rows_as_the_caller_may_read_them
     assert_eq!(
         answered["data"]["shelf"],
         json!({"owner": null, "books": []}),
+        "{answered}"
+    );
+
+    // The objects of a list are read together, and each still has its own
+    // rows: its own first two, where a limit is asked for, and none where its
+    // key is null or matches nothing. The same key twice is the same rows.
+    let together = "{ shelves(owners: [2, 1, null, 9, 1]) { owner_id owner { name }
+        books(order_by: {id: desc}, limit: 2) { id }
+        named: books(where: {title: {_in: [\"a\", \"d\"]}}) { title } } }";
+    let answered = ask(&app, "admin", together).await;
+    assert_eq!(
+        answered["data"]["shelves"],
+        json!([
+            {"owner_id": 2, "owner": {"name": "bob"},
+             "books": [{"id": 5}, {"id": 4}], "named": [{"title": "d"}]},
+            {"owner_id": 1, "owner": {"name": "ada"},
+             "books": [{"id": 3}, {"id": 2}], "named": [{"title": "a"}]},
+            {"owner_id": null, "owner": null, "books": [], "named": []},
+            {"owner_id": 9, "owner": null, "books": [], "named": []},
+            {"owner_id": 1, "owner": {"name": "ada"},
+             "books": [{"id": 3}, {"id": 2}], "named": [{"title": "a"}]},
+        ]),
+        "{answered}"
+    );
+    // And as a role may read them: its filter holds for every one.
+    let answered = ask(
+        &app,
+        "reader",
+        "{ shelves(owners: [1, 2]) { owner { name } books(order_by: {id: asc}) { id } } }",
+    )
+    .await;
+    assert_eq!(
+        answered["data"]["shelves"],
+        json!([
+            {"owner": {"name": "ada"}, "books": [{"id": 1}, {"id": 2}]},
+            {"owner": null, "books": []},
+        ]),
         "{answered}"
     );
 

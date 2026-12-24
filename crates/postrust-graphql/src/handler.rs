@@ -622,8 +622,8 @@ fn rows_lookup(
         /// The row type, and the name its argument types are made from.
         row_type: String,
         local_type_name: String,
-        /// The columns this schema lets be read, each with the name it is
-        /// exposed under.
+        /// The columns this schema lets be read, each with a type a value
+        /// can be cast to to be compared with it.
         readable: HashMap<String, String>,
     }
 
@@ -648,7 +648,12 @@ fn rows_lookup(
                 .column(&field.schema_name, &field.table_name, column)
                 .unwrap_or(column);
             if object.fields.iter().any(|f| f.name == exposed) {
-                readable.insert(column.to_string(), exposed.to_string());
+                let castable = object
+                    .table
+                    .get_column(column)
+                    .map(|column| column.nominal_type.clone())
+                    .unwrap_or_else(|| "text".to_string());
+                readable.insert(column.to_string(), castable);
             }
         }
         let spec = Arc::new(QueryFieldSpec {
@@ -694,10 +699,10 @@ fn rows_lookup(
                 "the field \"{name}\" joins \"{schema}.{table}\" on no column, which is every row"
             ));
         }
-        let mut exposed = Vec::with_capacity(columns.len());
+        let mut on = Vec::with_capacity(columns.len());
         for column in columns {
             match found.readable.get(column) {
-                Some(name) => exposed.push(name.clone()),
+                Some(castable) => on.push((column.clone(), castable.clone())),
                 // A role's view of a table has no column the role may not
                 // read, so only the unrestricted schema can call one missing.
                 None if unrestricted => {
@@ -710,6 +715,11 @@ fn rows_lookup(
             }
         }
 
+        let on = Arc::new(on);
+        // What tells this field from every other, for those that wait
+        // together to be of one query.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let many = rows == Rows::Many;
         let ty = match many {
             true => TypeRef::named_nn_list_nn(&found.row_type),
@@ -717,7 +727,7 @@ fn rows_lookup(
         };
         let spec = Arc::clone(&found.spec);
         let field = Field::new(name, ty, move |ctx| {
-            let (spec, key, exposed) = (Arc::clone(&spec), Arc::clone(&key), exposed.clone());
+            let (spec, key, on) = (Arc::clone(&spec), Arc::clone(&key), Arc::clone(&on));
             FieldFuture::new(async move {
                 let nothing = || match many {
                     true => Some(FieldValue::list(Vec::<FieldValue>::new())),
@@ -730,38 +740,53 @@ fn rows_lookup(
                 // A null equals nothing, in SQL and in Hasura's joins; and a
                 // key of the wrong length is a mistake that must not become
                 // a wider question than was meant.
-                if values.len() != exposed.len() {
+                if values.len() != on.len() {
                     return Err(async_graphql::Error::new(format!(
                         "a join on {} columns was given {} values",
-                        exposed.len(),
+                        on.len(),
                         values.len()
                     )));
                 }
                 if values.iter().any(serde_json::Value::is_null) {
                     return Ok(nothing());
                 }
-                let conditions: Vec<serde_json::Value> = exposed
+                // Refused here, for this object alone: in the query it would
+                // be read as something other than one value.
+                if values
                     .iter()
-                    .zip(values)
-                    .map(|(column, value)| {
-                        // As text, which is cast to the column's type. A
-                        // number is compared as a number, and a column of
-                        // text has no such comparison: the key 7 has to find
-                        // the row whose text is "7".
-                        let value = match value {
-                            serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
-                                serde_json::Value::String(value.to_string())
-                            }
-                            other => other,
-                        };
-                        serde_json::json!({ column: { "_eq": value } })
+                    .any(|value| value.is_array() || value.is_object())
+                {
+                    return Err(async_graphql::Error::new(
+                        "a join was given a list or an object where one value belongs",
+                    ));
+                }
+
+                // With every other object this selection is resolved on: one
+                // query for them all. See `crate::joined`.
+                let gql_ctx = ctx.data::<GraphQLContext>()?;
+                let at = ctx.ctx.item.pos;
+                let joined = gql_ctx.joins.join((id, at.line, at.column), values);
+                let keys = joined.closed.await;
+                let read = joined
+                    .rows
+                    .get_or_init(|| async {
+                        let mut all = Vec::with_capacity(keys.len());
+                        // In parts, so that no one statement is without end.
+                        for part in keys.chunks(JOINED_AT_ONCE) {
+                            let join = Joined {
+                                on: on.as_slice(),
+                                keys: part,
+                                one: !many,
+                            };
+                            all.extend(query_rows_joined(&ctx, &spec, Some(join)).await?.1);
+                        }
+                        Ok(Arc::new(all))
                     })
-                    .collect();
-                let joined = Joined {
-                    predicate: serde_json::json!({ "_and": conditions }),
-                    one: !many,
+                    .await;
+                let rows = match read {
+                    Ok(rows) => rows.get(joined.at).cloned().unwrap_or_default(),
+                    Err(e) => return Err(e.clone()),
                 };
-                let rows = query_rows_joined(&ctx, &spec, Some(joined)).await?;
                 Ok(rows_as_field_value(rows, !many))
             })
         });
@@ -4446,26 +4471,45 @@ async fn query_rows(
     ctx: &ResolverContext<'_>,
     spec: &QueryFieldSpec,
 ) -> Result<Vec<serde_json::Value>, async_graphql::Error> {
-    query_rows_joined(ctx, spec, None).await
+    Ok(query_rows_joined(ctx, spec, None).await?.0)
 }
+
+/// How many keys one statement reads the rows of.
+const JOINED_AT_ONCE: usize = 1000;
+
+/// What the keys of a join are called in its statement.
+const JOINED_KEY: &str = "pgrst_key";
 
 /// A condition a field puts on the rows it reads, beside what the request
 /// asked for and what the role is allowed: the join of an extension's
 /// [`rows_field`](crate::extension::SchemaExtender::rows_field).
-struct Joined {
-    /// A boolean expression in the table's exposed names.
-    predicate: serde_json::Value,
-    /// Whether at most one row is wanted.
+///
+/// The rows of many keys are read in one statement: the query a list field
+/// makes, run once for each key by a lateral join, with the key's columns
+/// equal to it as one more condition. So what the request asked for -- its
+/// `where`, its order, its `limit` -- and what the role is allowed hold for
+/// each key as they would alone, and it is PostgreSQL that says which rows
+/// are whose: a value is compared as the column's type compares.
+struct Joined<'j> {
+    /// The columns, each with a type its value can be cast to.
+    on: &'j [(String, String)],
+    /// A value for each column, for every object. None is null, a list or
+    /// an object.
+    keys: &'j [Vec<serde_json::Value>],
+    /// Whether at most one row is wanted for each.
     one: bool,
 }
 
 /// [`query_rows`], with `joined` narrowing what is read. It can only narrow:
 /// it is one more term of the conjunction the permission is a term of.
+///
+/// With `joined`, the second of the pair is the rows of each key, in the
+/// keys' order, and the first is empty.
 async fn query_rows_joined(
     ctx: &ResolverContext<'_>,
     spec: &QueryFieldSpec,
-    joined: Option<Joined>,
-) -> Result<Vec<serde_json::Value>, async_graphql::Error> {
+    joined: Option<Joined<'_>>,
+) -> Result<(Vec<serde_json::Value>, Vec<Vec<serde_json::Value>>), async_graphql::Error> {
     let schema_name = spec.schema_name.as_str();
     let table_name = spec.table_name.as_str();
     let type_name = spec.type_name.as_str();
@@ -4549,6 +4593,31 @@ async fn query_rows_joined(
         Some(_) => postrust_sql::escape_ident(table_name),
     };
 
+    if let Some(joined) = &joined {
+        // The keys as one parameter, of JSON: `->>` gives each value as text,
+        // whatever it was written as, and the cast makes of it what the
+        // column is.
+        bound_values.push(serde_json::Value::String(
+            serde_json::Value::from(joined.keys.to_vec()).to_string(),
+        ));
+        let conditions: Vec<String> = joined
+            .on
+            .iter()
+            .enumerate()
+            .map(|(at, (column, castable))| {
+                format!(
+                    "{}.{} = ({}.v->>{})::{}",
+                    source_ref,
+                    postrust_sql::escape_ident(column),
+                    JOINED_KEY,
+                    at,
+                    castable
+                )
+            })
+            .collect();
+        where_sql = format!(" WHERE {}", conditions.join(" AND "));
+    }
+
     if is_by_pk {
         if pk_columns.is_empty() {
             return Err(async_graphql::Error::new(format!(
@@ -4590,7 +4659,6 @@ async fn query_rows_joined(
             true => None,
             false => ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v)),
         };
-        let requested = and_predicates(requested, joined.map(|joined| joined.predicate));
         let permission = permission_predicate(
             &gql_ctx.caller(),
             spec.names.as_ref(),
@@ -4825,11 +4893,24 @@ async fn query_rows_joined(
         format!("SELECT {} FROM ({}) AS src", projection, inner)
     };
 
-    let sql = format!(
-        "SELECT {} FROM ({}) t",
-        row_json("t", &row_column_types),
-        inner
-    );
+    let sql = match is_joined {
+        false => format!(
+            "SELECT {} FROM ({}) t",
+            row_json("t", &row_column_types),
+            inner
+        ),
+        // Each row with the place of its key. The keys are the first
+        // parameter that was bound.
+        true => format!(
+            "SELECT json_build_object('k', {key}.at, 'r', pgrst_rows.r) \
+             FROM json_array_elements($1::json) WITH ORDINALITY AS {key}(v, at) \
+             CROSS JOIN LATERAL (SELECT {} AS r FROM ({}) t) pgrst_rows \
+             ORDER BY {key}.at",
+            row_json("t", &row_column_types),
+            inner,
+            key = JOINED_KEY,
+        ),
+    };
 
     // One transaction for the query and any embeds hanging off it, so the role
     // applies to all of them and the parent and child rows come from a single
@@ -4856,6 +4937,17 @@ async fn query_rows_joined(
 
     // Execute query - returns Vec<serde_json::Value>
     let mut result = execute_query_on(tx, &sql, &bound_values).await?;
+    // Apart again, for what is done to the rows below.
+    let mut whose = Vec::new();
+    if is_joined {
+        for row in &mut result {
+            whose.push(row.get("k").and_then(serde_json::Value::as_u64));
+            *row = row
+                .get_mut("r")
+                .map(serde_json::Value::take)
+                .unwrap_or_default();
+        }
+    }
 
     // Anything the single-query form did not cover.
     if embed_expressions.is_empty() {
@@ -4882,7 +4974,22 @@ async fn query_rows_joined(
         own.commit().await?;
     }
 
-    Ok(result)
+    let Some(joined) = joined else {
+        return Ok((result, Vec::new()));
+    };
+    let mut of_each = vec![Vec::new(); joined.keys.len()];
+    for (row, at) in result.into_iter().zip(whose) {
+        // Counted from one, as `WITH ORDINALITY` counts.
+        let place = at
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| at.checked_sub(1))
+            .and_then(|at| of_each.get_mut(at));
+        match place {
+            Some(rows) => rows.push(row),
+            None => return Err(async_graphql::Error::new("a joined row has no key")),
+        }
+    }
+    Ok((Vec::new(), of_each))
 }
 
 /// The rows a field answers with, in the shape its type says.

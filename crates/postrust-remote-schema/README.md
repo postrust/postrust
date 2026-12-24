@@ -59,7 +59,7 @@ query ($id: ID!) {
 | `role_schema` | none | Part of the remote for one role, see [below](#part-of-a-remote-for-a-role) |
 | `public` | off | Everyone may use all of it, except a role with a `role_schema` |
 | `relationship` | none | A field on the rows of a table, see [below](#relationships-from-your-tables) |
-| `type_relationship` | none | Rows of a table on one of the remote's types, see [below](#relationships-to-your-tables). One query for each object |
+| `type_relationship` | none | Rows of a table on one of the remote's types, see [below](#relationships-to-your-tables). One query for the objects of a selection |
 | `remote_relationship` | none | A field of a remote on one of this remote's types, see [below](#relationships-between-remotes) |
 | `batch_size` | 100 | Rows or objects of a relationship to this remote looked up in one request, at most |
 | `start_without_it` | off | Start even if the remote cannot be introspected |
@@ -236,7 +236,7 @@ RemoteSchema::new("users", "https://users.example.com/graphql")
     );
 ```
 
-> **One query is made to the database for each object the remote answers with, and for each such field on it.** A remote's list of 1000 users with `orders` under each is 1000 queries, each in a transaction of its own. They are not gathered, as Hasura gathers them and as the rows of [the other kind of relationship](#how-many-requests) are here. Nothing in this crate limits how long a list the remote gives, so ask for a page at a time, and think twice before putting one on a type that comes in long lists.
+> **One query is made to the database for the objects the remote answers with, for each such field selected.** A remote's list of 1000 users with `orders` under each is one query, in which each user has its own rows: a `limit` or an `order_by` holds for each. Objects with the same key are read once, and a statement takes a thousand keys, so a longer list is as many statements as it has thousands. Nothing in this crate limits how long a list the remote gives, so ask for a page at a time.
 
 - **Names.** The type and its fields go by the remote's own names, as in Hasura: `User`, and not `Users_User`. The table and its columns go by the database's.
 - **The field** has the type of the table's rows. An `array` takes the arguments of the table's own list field (`where`, `order_by`, `limit`, `offset`, `distinct_on`), and what a client gives narrows the join and cannot widen it.
@@ -341,7 +341,6 @@ Relationships to tables, against the same version (`RemoteSchema/Metadata/Remote
 
 | | Hasura | Here |
 |---|---|---|
-| Queries | One for all the objects of a relationship | **One for each object** |
 | `<name>_aggregate` beside a list | For a role that may aggregate | Not there |
 | A null in a field joined on, for a list | The field is null | An empty list |
 | A role whose schema lacks a field joined on | Has the relationship | Does not |
@@ -380,7 +379,7 @@ A mutation field selected twice under one name in one operation is refused, beca
 ## Not supported
 
 - Subscriptions. A remote's subscription root is left out.
-- An aggregate of the rows of a relationship to a table, and reading the rows of many objects in one query.
+- An aggregate of the rows of a relationship to a table.
 - A relationship answered from a computed field.
 - An inherited role having what its roles have. It has to be listed, or given a `role_schema`, itself.
 - `@preset` on a field of an input object.

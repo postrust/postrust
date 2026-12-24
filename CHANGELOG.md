@@ -65,7 +65,9 @@ releases are described by their tags and the pull requests behind them.
   object type that is answered with a table's rows, joined on columns and
   read under the caller's permissions on the table. Action object types use
   it for Hasura's `relationships` (`TableRelationship`), read from metadata
-  as well.
+  as well. The objects one selection is resolved on are read in one query,
+  in which each has its own rows, so `limit` and `order_by` hold for each;
+  this covers action relationships and remote-to-table relationships.
 - **Remote schemas: relationships from a remote's type to a remote's query
   field** (`RemoteToRemoteRelationship`, Hasura's `to_remote_schema`), to
   another remote or the same one, read from metadata as well. The objects of
@@ -73,8 +75,8 @@ releases are described by their tags and the pull requests behind them.
 - **Remote schemas: relationships from a remote's type to a table**
   (`RemoteTypeRelationship`, Hasura's `to_source`), read from metadata as
   well. The fields joined on are asked of the remote whether or not the
-  client selects them, and are not in the client's answer. One query per
-  object; no `_aggregate` field.
+  client selects them, and are not in the client's answer. No `_aggregate`
+  field.
 - **Actions: request and response transforms** (Hasura's REST connectors,
   versions 1 and 2), in code and read from metadata, for synchronous and
   asynchronous actions. Templates are Kriti, in the new `postrust-kriti`
