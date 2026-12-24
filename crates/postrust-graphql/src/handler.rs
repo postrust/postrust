@@ -625,6 +625,10 @@ fn rows_lookup(
         /// The columns this schema lets be read, each with a type a value
         /// can be cast to to be compared with it.
         readable: HashMap<String, String>,
+        /// What answers an aggregate of the rows, where this schema has the
+        /// types of one: a role is given leave to aggregate apart from its
+        /// leave to read.
+        aggregate: Option<Arc<AggregateSpec>>,
     }
 
     let relationships = Arc::new(generated.relationship_fields.clone());
@@ -677,6 +681,17 @@ fn rows_lookup(
                     .to_string(),
                 local_type_name: field.local_type_name.clone(),
                 readable,
+                aggregate: field.aggregates.then(|| {
+                    Arc::new(AggregateSpec {
+                        schema_name: field.schema_name.clone(),
+                        table_name: field.table_name.clone(),
+                        type_name: field.type_name.clone(),
+                        max_rows,
+                        relationships: Arc::clone(&relationships),
+                        names: Arc::clone(&names),
+                        call: None,
+                    })
+                }),
             },
         );
     }
@@ -721,13 +736,24 @@ fn rows_lookup(
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let many = rows == Rows::Many;
-        let ty = match many {
-            true => TypeRef::named_nn_list_nn(&found.row_type),
-            false => TypeRef::named(&found.row_type),
+        // Withheld by absence, as the table's own aggregate root is.
+        let aggregate = match (rows, &found.aggregate) {
+            (Rows::Aggregate, None) => return Ok(None),
+            (Rows::Aggregate, Some(aggregate)) => Some(Arc::clone(aggregate)),
+            _ => None,
         };
+        let ty = match (&aggregate, many) {
+            (Some(_), _) => TypeRef::named(crate::schema::aggregate::aggregate_type_name(
+                &found.local_type_name,
+            )),
+            (None, true) => TypeRef::named_nn_list_nn(&found.row_type),
+            (None, false) => TypeRef::named(&found.row_type),
+        };
+        let with_arguments = many || aggregate.is_some();
         let spec = Arc::clone(&found.spec);
         let field = Field::new(name, ty, move |ctx| {
             let (spec, key, on) = (Arc::clone(&spec), Arc::clone(&key), Arc::clone(&on));
+            let aggregate = aggregate.clone();
             FieldFuture::new(async move {
                 let nothing = || match many {
                     true => Some(FieldValue::list(Vec::<FieldValue>::new())),
@@ -778,7 +804,21 @@ fn rows_lookup(
                                 keys: part,
                                 one: !many,
                             };
-                            all.extend(query_rows_joined(&ctx, &spec, Some(join)).await?.1);
+                            match &aggregate {
+                                None => {
+                                    all.extend(query_rows_joined(&ctx, &spec, Some(join)).await?.1)
+                                }
+                                // Kept as the one thing each key has.
+                                Some(aggregate) => {
+                                    for value in
+                                        aggregate_values(&ctx, aggregate, Some(join)).await?
+                                    {
+                                        all.push(vec![value.into_json().map_err(|e| {
+                                            async_graphql::Error::new(e.to_string())
+                                        })?]);
+                                    }
+                                }
+                            }
                         }
                         Ok(Arc::new(all))
                     })
@@ -787,10 +827,16 @@ fn rows_lookup(
                     Ok(rows) => rows.get(joined.at).cloned().unwrap_or_default(),
                     Err(e) => return Err(e.clone()),
                 };
+                if aggregate.is_some() {
+                    return Ok(rows
+                        .into_iter()
+                        .next()
+                        .map(|value| FieldValue::value(json_to_value(value))));
+                }
                 Ok(rows_as_field_value(rows, !many))
             })
         });
-        Ok(Some(match many {
+        Ok(Some(match with_arguments {
             true => with_row_arguments(field, &found.local_type_name),
             false => field,
         }))
@@ -4094,6 +4140,21 @@ async fn aggregate_value(
     ctx: &ResolverContext<'_>,
     spec: &AggregateSpec,
 ) -> Result<Value, async_graphql::Error> {
+    aggregate_values(ctx, spec, None)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| async_graphql::Error::new("an aggregate came to nothing"))
+}
+
+/// [`aggregate_value`], once for each key of `joined` and in their order:
+/// the aggregate of the rows that key is joined to, by the lateral join
+/// [`Joined`] describes. Without `joined`, the one answer.
+async fn aggregate_values(
+    ctx: &ResolverContext<'_>,
+    spec: &AggregateSpec,
+    joined: Option<Joined<'_>>,
+) -> Result<Vec<Value>, async_graphql::Error> {
     use crate::schema::aggregate as agg;
 
     let pool = ctx.data::<PgPool>()?;
@@ -4113,6 +4174,29 @@ async fn aggregate_value(
     };
 
     let mut where_sql = String::new();
+    // The keys are the first parameter, as they are where rows are read: a
+    // joined field is of a table, so no function's arguments come before.
+    let join_sql = joined.as_ref().map(|joined| {
+        bound_values.push(serde_json::Value::String(
+            serde_json::Value::from(joined.keys.to_vec()).to_string(),
+        ));
+        let conditions: Vec<String> = joined
+            .on
+            .iter()
+            .enumerate()
+            .map(|(at, (column, castable))| {
+                format!(
+                    "{}.{} = ({}.v->>{})::{}",
+                    source,
+                    postrust_sql::escape_ident(column),
+                    JOINED_KEY,
+                    at,
+                    castable
+                )
+            })
+            .collect();
+        conditions.join(" AND ")
+    });
     {
         // Counting rows is reading them, so the permission applies here in the
         // same breath as the request's own filter -- otherwise `count` would
@@ -4166,6 +4250,55 @@ async fn aggregate_value(
             }
         }
     }
+    // One more term of the conjunction: it can only narrow.
+    if let Some(join_sql) = &join_sql {
+        where_sql = match where_sql.is_empty() {
+            true => format!(" WHERE {join_sql}"),
+            false => format!(
+                " WHERE {join_sql} AND ({})",
+                where_sql.trim_start().trim_start_matches("WHERE ")
+            ),
+        };
+    }
+    // Each key's answer, as it comes.
+    let keys = joined.as_ref().map_or(1, |joined| joined.keys.len());
+    let mut results = vec![async_graphql::indexmap::IndexMap::new(); keys];
+    let keyed = |sql: String, alias: &str| match join_sql {
+        None => sql,
+        Some(_) => format!(
+            "SELECT json_build_object('k', {key}.at, 'r', {alias}.r) \
+             FROM json_array_elements($1::json) WITH ORDINALITY AS {key}(v, at) \
+             CROSS JOIN LATERAL ({sql}) {alias}",
+            key = JOINED_KEY,
+        ),
+    };
+    // Which key a row of a keyed statement is of, and the row.
+    let apart =
+        |row: serde_json::Value| -> Result<(usize, serde_json::Value), async_graphql::Error> {
+            if join_sql.is_none() {
+                return Ok((0, row));
+            }
+            let mut row = row;
+            let at = row
+                .get("k")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|at| usize::try_from(at).ok())
+                .and_then(|at| at.checked_sub(1))
+                .filter(|at| *at < keys)
+                .ok_or_else(|| async_graphql::Error::new("a joined row has no key"))?;
+            Ok((
+                at,
+                row.get_mut("r")
+                    .map(serde_json::Value::take)
+                    .unwrap_or_default(),
+            ))
+        };
+    // Below a mutation that has written, in its transaction; see
+    // `query_rows_joined`.
+    let mut shared = match joined.is_some() {
+        true => Some(gql_ctx.write.lock().await).filter(|write| write.is_some()),
+        false => None,
+    };
 
     let order_sql = build_order_by_clause(
         ctx,
@@ -4284,8 +4417,6 @@ async fn aggregate_value(
         }
     }
 
-    let mut result = async_graphql::indexmap::IndexMap::new();
-
     // Whatever `aggregate` names -- even if that is only `__typename` -- it is
     // an object, so it is answered rather than left null.
     if wants_aggregate {
@@ -4337,16 +4468,26 @@ async fn aggregate_value(
             ));
         }
 
-        let sql = format!(
-            "SELECT json_build_object({}) FROM ({}) AS pgrst_agg",
-            parts.join(", "),
-            counted
+        let sql = keyed(
+            format!(
+                "SELECT json_build_object({}) AS r FROM ({}) AS pgrst_agg",
+                parts.join(", "),
+                counted
+            ),
+            "pgrst_each",
         );
-        let mut conn = begin_with_session(pool, gql_ctx).await?;
-        let rows = execute_query_on(&mut conn, &sql, &bound_values).await?;
-        conn.commit().await?;
-        if let Some(first) = rows.into_iter().next() {
-            if let Value::Object(map) = json_to_value(first) {
+        let rows = match shared.as_deref_mut() {
+            Some(Some(write)) => execute_query_on(write, &sql, &bound_values).await?,
+            _ => {
+                let mut conn = begin_with_session(pool, gql_ctx).await?;
+                let rows = execute_query_on(&mut conn, &sql, &bound_values).await?;
+                conn.commit().await?;
+                rows
+            }
+        };
+        for row in rows {
+            let (at, row) = apart(row)?;
+            if let (Some(result), Value::Object(map)) = (results.get_mut(at), json_to_value(row)) {
                 result.insert(async_graphql::Name::new("aggregate"), Value::Object(map));
             }
         }
@@ -4432,23 +4573,38 @@ async fn aggregate_value(
             )
         };
 
-        let sql = format!(
-            "SELECT {} FROM (SELECT {} FROM ({}) AS src) AS pgrst_nodes",
-            row_json("pgrst_nodes", &row_column_types),
-            projection,
-            inner
+        let sql = keyed(
+            format!(
+                "SELECT {} AS r FROM (SELECT {} FROM ({}) AS src) AS pgrst_nodes",
+                row_json("pgrst_nodes", &row_column_types),
+                projection,
+                inner
+            ),
+            "pgrst_each",
         );
-        let mut conn = begin_with_session(pool, gql_ctx).await?;
-        let rows = execute_query_on(&mut conn, &sql, &node_values).await?;
-        conn.commit().await?;
-        result.insert(
-            async_graphql::Name::new("nodes"),
-            Value::List(rows.into_iter().map(json_to_value).collect()),
-        );
+        let rows = match shared.as_deref_mut() {
+            Some(Some(write)) => execute_query_on(write, &sql, &node_values).await?,
+            _ => {
+                let mut conn = begin_with_session(pool, gql_ctx).await?;
+                let rows = execute_query_on(&mut conn, &sql, &node_values).await?;
+                conn.commit().await?;
+                rows
+            }
+        };
+        let mut nodes = vec![Vec::new(); keys];
+        for row in rows {
+            let (at, row) = apart(row)?;
+            if let Some(nodes) = nodes.get_mut(at) {
+                nodes.push(json_to_value(row));
+            }
+        }
+        for (result, nodes) in results.iter_mut().zip(nodes) {
+            result.insert(async_graphql::Name::new("nodes"), Value::List(nodes));
+        }
     }
 
     let _ = &spec.type_name;
-    Ok(Value::Object(result))
+    Ok(results.into_iter().map(Value::Object).collect())
 }
 
 /// Resolve a query field.
@@ -4900,12 +5056,13 @@ async fn query_rows_joined(
             inner
         ),
         // Each row with the place of its key. The keys are the first
-        // parameter that was bound.
+        // parameter that was bound. Not sorted by key: a sort need not keep
+        // the order the rows of one key were asked for in, and they are put
+        // with their key by its place, wherever they come.
         true => format!(
             "SELECT json_build_object('k', {key}.at, 'r', pgrst_rows.r) \
              FROM json_array_elements($1::json) WITH ORDINALITY AS {key}(v, at) \
-             CROSS JOIN LATERAL (SELECT {} AS r FROM ({}) t) pgrst_rows \
-             ORDER BY {key}.at",
+             CROSS JOIN LATERAL (SELECT {} AS r FROM ({}) t) pgrst_rows",
             row_json("t", &row_column_types),
             inner,
             key = JOINED_KEY,

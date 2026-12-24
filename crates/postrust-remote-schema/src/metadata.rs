@@ -387,7 +387,6 @@ fn customized(mut remote: RemoteSchema, given: &Object) -> Result<RemoteSchema, 
 const UNREADABLE: &str = "it is left out: its definition cannot be read";
 const NOT_POSTGRES: &str = "it is left out: its source is not PostgreSQL";
 const NO_REMOTE: &str = "it is left out: there is no such remote schema";
-const NO_AGGREGATE: &str = "the `_aggregate` field that Hasura has beside it is not there";
 const NOT_MERGED: &str = "Hasura lets a client add to an argument it gives in part, and here it \
                           is not the client's to give at all";
 
@@ -429,7 +428,14 @@ fn type_relationships(
             match type_relationship(type_name, field, relationship, metadata, remotes) {
                 Ok((relationship, less)) => {
                     remote = match relationship {
-                        OnType::Table(relationship) => remote.type_relationship(relationship),
+                        // With the aggregate Hasura has beside a list, for
+                        // a role that may aggregate the table.
+                        OnType::Table(relationship) => match relationship.beside() {
+                            Some(beside) => remote
+                                .type_relationship(relationship)
+                                .type_relationship(beside),
+                            None => remote.type_relationship(relationship),
+                        },
                         OnType::Remote(relationship) => remote.remote_relationship(relationship),
                     };
                     if let Some(effect) = less {
@@ -483,15 +489,9 @@ fn type_relationship(
         to.get("source").and_then(Value::as_str).ok_or(UNREADABLE)?,
     )?;
     let (schema, table) = table_name(to.get("table"));
-    let (relationship, is_list) = match to.get("relationship_type").and_then(Value::as_str) {
-        Some("object") => (
-            RemoteTypeRelationship::object(type_name, name, schema, table),
-            false,
-        ),
-        Some("array") => (
-            RemoteTypeRelationship::array(type_name, name, schema, table),
-            true,
-        ),
+    let relationship = match to.get("relationship_type").and_then(Value::as_str) {
+        Some("object") => RemoteTypeRelationship::object(type_name, name, schema, table),
+        Some("array") => RemoteTypeRelationship::array(type_name, name, schema, table),
         _ => return Err(UNREADABLE),
     };
     let relationship = object(to, "", "field_mapping")
@@ -503,7 +503,7 @@ fn type_relationship(
         })
         .ok_or(UNREADABLE)?;
     relationship.check().map_err(|_| UNREADABLE)?;
-    Ok((OnType::Table(relationship), is_list.then_some(NO_AGGREGATE)))
+    Ok((OnType::Table(relationship), None))
 }
 
 /// Where a definition says which remote it leads to, and the key it has what
@@ -1147,13 +1147,12 @@ mod tests {
                 RemoteTypeRelationship::array("User", "orders", "shop", "orders")
                     .on("id", "user_id")
                     .on("org", "org_id"),
+                RemoteTypeRelationship::aggregate("User", "orders_aggregate", "shop", "orders")
+                    .on("id", "user_id")
+                    .on("org", "org_id"),
             ]
         );
-        let [ignored] = read.ignored.as_slice() else {
-            panic!("{:?}", read.ignored)
-        };
-        assert!(ignored.key.contains("\"orders\" of type User"), "{ignored}");
-        assert!(ignored.effect.contains("_aggregate"), "{ignored}");
+        assert!(read.ignored.is_empty(), "{:?}", read.ignored);
         RemoteSchemas::new(read.remotes).unwrap();
     }
 

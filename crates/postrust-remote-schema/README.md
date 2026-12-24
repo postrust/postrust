@@ -332,7 +332,7 @@ What would give a caller more than in Hasura, or a client a wrong answer, is an 
 - **Session variables** are sent to every remote read from metadata, as Hasura does: `send_session_variables` is on for each. A remote that is itself a Hasura, reached with its admin secret, is told the caller's role with it and answers as that role.
 - **A remote with no `permissions`** is for administrators only. Hasura gives it to every role unless `HASURA_GRAPHQL_ENABLE_REMOTE_SCHEMA_PERMISSIONS` is on, which the metadata does not say. Call `roles` or `public` on it for that.
 - **Tables**: those of every PostgreSQL source are taken to be in this server's database. A relationship on or to one that is not stops the start. **With more than one such source, look at what `to_source` leads to**: a table of another database whose name this one has too is read from this one. A document with no `sources` has the source `default` and no other.
-- **An array relationship to a table** has a second field in Hasura, `<name>_aggregate`, which is not there. The relationship is loaded, and this is listed.
+- **An array relationship to a table** has its `<name>_aggregate` beside it, as in Hasura, for a role that may aggregate the table. In code it is a relationship of its own, `RemoteTypeRelationship::aggregate`, there only where it is added.
 - **An object given in part** by a relationship (`{"where": {"order": {"_eq": "$id"}}}`) is one a client may add to in Hasura. Here the argument is not the client's at all. The relationship is loaded, and this is listed.
 
 Stricter than Hasura, on purpose, in what is sent (checked against the source of 2.48.1, `GraphQL/RemoteServer.hs` and `Authentication/Session.hs`): session variables are off for a remote configured in code; one that cannot be a header refuses the request; a client's `x_hasura_...` header is dropped as its `x-hasura-...` is; and the hop-by-hop headers, `Sec-WebSocket-*`, `Content-Encoding` and `Expect` are not forwarded.
@@ -341,7 +341,7 @@ Relationships to tables, against the same version (`RemoteSchema/Metadata/Remote
 
 | | Hasura | Here |
 |---|---|---|
-| `<name>_aggregate` beside a list | For a role that may aggregate | Not there |
+| `<name>_aggregate` beside a list | For a role that may aggregate | The same from metadata; in code, where `RemoteTypeRelationship::aggregate` adds it |
 | A null in a field joined on, for a list | The field is null | An empty list |
 | A role whose schema lacks a field joined on | Has the relationship | Does not |
 | A field with arguments, to join on | Refused | Refused if one is required |
@@ -379,7 +379,6 @@ A mutation field selected twice under one name in one operation is refused, beca
 ## Not supported
 
 - Subscriptions. A remote's subscription root is left out.
-- An aggregate of the rows of a relationship to a table.
 - A relationship answered from a computed field.
 - An inherited role having what its roles have. It has to be listed, or given a `role_schema`, itself.
 - `@preset` on a field of an input object.

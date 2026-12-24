@@ -601,6 +601,10 @@ fn joined(url: &str) -> RemoteSchema {
         .type_relationship(
             RemoteTypeRelationship::object("User", "ranked", "public", ORDERS).on("rank", "amount"),
         )
+        .type_relationship(
+            RemoteTypeRelationship::aggregate("User", "orders_aggregate", "public", ORDERS)
+                .on("id", "customer_id"),
+        )
         .relationship(
             RemoteRelationship::new("public", ORDERS, "customer", "user")
                 .column("id", "customer_id"),
@@ -657,6 +661,27 @@ async fn a_remotes_object_is_joined_to_the_rows_of_a_table() {
         answer,
         json!({"data": {"user": {"id": "11", "last": [{"id": 3}], "b": [{"id": 3}], "none": []}}})
     );
+
+    // Numbers about them, for each of a list in one statement.
+    let answer = ask(
+        &app,
+        None,
+        r#"{ user(id: "11") { orders_aggregate { aggregate { count } nodes { id } }
+               friends { orders_aggregate(where: {id: {_gt: 0}}) { aggregate { count } } } } }"#,
+    )
+    .await;
+    assert_eq!(
+        answer["data"]["user"]["orders_aggregate"],
+        json!({"aggregate": {"count": 2}, "nodes": [{"id": 1}, {"id": 3}]}),
+        "{answer}"
+    );
+    assert!(answer["errors"].is_null(), "{answer}");
+    for friend in answer["data"]["user"]["friends"].as_array().unwrap() {
+        assert!(
+            friend["orders_aggregate"]["aggregate"]["count"].is_number(),
+            "{answer}"
+        );
+    }
 
     // By way of a fragment, on what is behind a union, and with no row.
     let answer = ask(

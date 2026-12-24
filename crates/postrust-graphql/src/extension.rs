@@ -287,6 +287,12 @@ pub enum Rows {
     /// Every row that matches: a list, with the arguments a table's own list
     /// field takes (`where`, `order_by`, `limit`, `offset`, `distinct_on`).
     Many,
+    /// Numbers about the rows that match, and the rows: the table's
+    /// `<table>_aggregate` type, nullable, with the arguments of [`Many`].
+    /// There is no such field for a role that may not aggregate the table.
+    ///
+    /// [`Many`]: Rows::Many
+    Aggregate,
 }
 
 /// Makes the field [`SchemaExtender::rows_field`] asks for, from the schema

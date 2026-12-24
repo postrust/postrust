@@ -43,16 +43,16 @@ use std::sync::Arc;
 /// asking: a role is answered what its permissions on the table allow, and
 /// does not have the field if it may not read the table or a column joined on.
 ///
-/// **One query is made to the database for each object the remote answers
-/// with.** A list of a thousand of them is a thousand queries. They are not
-/// gathered as the rows of a [`RemoteRelationship`](crate::RemoteRelationship)
-/// are.
+/// The objects the remote answers with are read together: one query for a
+/// list of them, in which each has its own rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RemoteTypeRelationship {
     pub(crate) type_name: String,
     name: String,
     many: bool,
+    /// Numbers about the rows, and not the rows alone.
+    aggregate: bool,
     schema: String,
     table: String,
     /// A field of the type, and the column it equals.
@@ -72,6 +72,7 @@ impl RemoteTypeRelationship {
             type_name: type_name.into(),
             name: name.into(),
             many: false,
+            aggregate: false,
             schema: schema.into(),
             table: table.into(),
             on: Vec::new(),
@@ -92,6 +93,38 @@ impl RemoteTypeRelationship {
             many: true,
             ..Self::object(type_name, name, schema, table)
         }
+    }
+
+    /// Numbers about the matching rows of `schema.table`, and the rows: a
+    /// field called `name`, of the table's `<table>_aggregate` type, on the
+    /// remote's type `type_name`. It takes the arguments of
+    /// [`array`](Self::array). Hasura has one beside each array relationship,
+    /// called `<name>_aggregate`; here it is a relationship of its own, so it
+    /// is there where it is asked for and called what it is given.
+    ///
+    /// A role has the field only if it may aggregate the table
+    /// (`allow_aggregations`).
+    pub fn aggregate(
+        type_name: impl Into<String>,
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table: impl Into<String>,
+    ) -> Self {
+        RemoteTypeRelationship {
+            many: true,
+            aggregate: true,
+            ..Self::object(type_name, name, schema, table)
+        }
+    }
+
+    /// The aggregate Hasura has beside an array relationship: the same join,
+    /// under `<name>_aggregate`. None beside anything else.
+    pub(crate) fn beside(&self) -> Option<Self> {
+        (self.many && !self.aggregate).then(|| RemoteTypeRelationship {
+            name: format!("{}_aggregate", self.name),
+            aggregate: true,
+            ..self.clone()
+        })
     }
 
     /// Join where `field` of the remote's type equals `column` of the table.
@@ -491,9 +524,10 @@ impl Join {
                     .map_err(|(field, reason)| resolve::unusable(&remote, field, &reason))
             })
         };
-        let rows = match of.many {
-            true => Rows::Many,
-            false => Rows::One,
+        let rows = match (of.aggregate, of.many) {
+            (true, _) => Rows::Aggregate,
+            (false, true) => Rows::Many,
+            (false, false) => Rows::One,
         };
         schema
             .rows_field(&of.schema, &of.table, &of.name, rows, &columns, key)

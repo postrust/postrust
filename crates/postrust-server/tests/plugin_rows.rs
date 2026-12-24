@@ -58,6 +58,7 @@ impl SchemaExtension for Shelves {
         for (table, name, rows, columns) in [
             (AUTHOR, "owner", Rows::One, &id[..]),
             (BOOK, "books", Rows::Many, &author_id[..]),
+            (BOOK, "books_aggregate", Rows::Aggregate, &author_id[..]),
         ] {
             if let Some(field) =
                 schema.rows_field("public", table, name, rows, columns, Arc::clone(&key))?
@@ -197,6 +198,8 @@ async fn a_plugins_object_is_joined_to_a_tables_rows_as_the_caller_may_read_them
                 "columns": "*", "filter": {"id": {"_eq": "X-Hasura-User-Id"}}}}}},
             format!("public.{BOOK}"): {"permissions": {
                 "reader": {"select": {"columns": "*", "filter": {"id": {"_lt": 3}}}},
+                "counter": {"select": {"columns": "*", "filter": {"id": {"_lt": 5}},
+                                       "allow_aggregations": true}},
                 "narrow": {"select": {"columns": ["id", "title"], "filter": {}}}}}}})
         .to_string(),
     );
@@ -326,6 +329,54 @@ async fn a_plugins_object_is_joined_to_a_tables_rows_as_the_caller_may_read_them
             {"owner": {"name": "ada"}, "books": [{"id": 1}, {"id": 2}]},
             {"owner": null, "books": []},
         ]),
+        "{answered}"
+    );
+
+    // Numbers about each one's rows, and the rows, in one statement apiece:
+    // what is asked for holds for each, and a null key has no aggregate.
+    let counted = "{ shelves(owners: [2, 1, null, 9]) { books_aggregate(where: {id: {_gt: 1}}) {
+        aggregate { count max { id } } nodes { id } }
+        first: books_aggregate(order_by: {id: asc}, limit: 1) { aggregate { count } nodes { id } } } }";
+    let answered = ask(&app, "admin", counted).await;
+    assert_eq!(
+        answered["data"]["shelves"],
+        json!([
+            {"books_aggregate": {"aggregate": {"count": 2, "max": {"id": 5}},
+                                 "nodes": [{"id": 4}, {"id": 5}]},
+             "first": {"aggregate": {"count": 1}, "nodes": [{"id": 4}]}},
+            {"books_aggregate": {"aggregate": {"count": 2, "max": {"id": 3}},
+                                 "nodes": [{"id": 2}, {"id": 3}]},
+             "first": {"aggregate": {"count": 1}, "nodes": [{"id": 1}]}},
+            {"books_aggregate": null, "first": null},
+            {"books_aggregate": {"aggregate": {"count": 0, "max": {"id": null}}, "nodes": []},
+             "first": {"aggregate": {"count": 0}, "nodes": []}},
+        ]),
+        "{answered}"
+    );
+    // A role counts what it may read, where it may aggregate at all.
+    let answered = ask(
+        &app,
+        "counter",
+        "{ shelves(owners: [2, 1]) { books_aggregate { aggregate { count } } } }",
+    )
+    .await;
+    assert_eq!(
+        answered["data"]["shelves"],
+        json!([
+            {"books_aggregate": {"aggregate": {"count": 1}}},
+            {"books_aggregate": {"aggregate": {"count": 3}}},
+        ]),
+        "{answered}"
+    );
+    let answered = ask(
+        &app,
+        "reader",
+        "{ shelves(owners: [1]) { books_aggregate { aggregate { count } } } }",
+    )
+    .await;
+    assert!(answered["data"].is_null(), "{answered}");
+    assert!(
+        answered["errors"].to_string().contains("books_aggregate"),
         "{answered}"
     );
 
