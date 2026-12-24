@@ -6021,10 +6021,7 @@ async fn execute_query_on(
     trace!("Executing SQL: {}", sql);
 
     // Execute query
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-    for param in params {
-        query = bind_json_value(query, param);
-    }
+    let query = statement(sql, params);
     let rows = query.fetch_all(&mut *conn).await.map_err(database_error)?;
 
     // Return raw JSON values - don't convert to async_graphql::Value
@@ -6832,14 +6829,7 @@ fn insert_row<'life>(
                 ),
                 check_sql
             );
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for value in &conflict_values {
-                query = bind_json_value(query, value);
-            }
-            for value in &check_values {
-                query = bind_json_value(query, value);
-            }
-            query
+            statement(sql, conflict_values.iter().chain(&check_values))
                 .fetch_optional(&mut *conn)
                 .await
                 // A constraint the write violated is reported against the rows
@@ -6879,24 +6869,22 @@ fn insert_row<'life>(
                 check_sql
             );
             trace!("Executing INSERT SQL: {}", sql);
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for column in &names {
-                if let Some(value) = columns.get(*column) {
-                    query = bind_json_value(query, &write_operand(&column_types, column, value));
-                }
-            }
-            for value in &conflict_values {
-                query = bind_json_value(query, value);
-            }
-            for value in &check_values {
-                query = bind_json_value(query, value);
-            }
-            query
-                .fetch_optional(&mut *conn)
-                .await
-                // A constraint the write violated is reported against the rows
-                // the statement was given, which is where Hasura reports it.
-                .map_err(|error| at_path(database_error(error), &context.objects))?
+            let written: Vec<serde_json::Value> = names
+                .iter()
+                .filter_map(|column| {
+                    let value = columns.get(*column)?;
+                    Some(write_operand(&column_types, column, value))
+                })
+                .collect();
+            statement(
+                sql,
+                written.iter().chain(&conflict_values).chain(&check_values),
+            )
+            .fetch_optional(&mut *conn)
+            .await
+            // A constraint the write violated is reported against the rows
+            // the statement was given, which is where Hasura reports it.
+            .map_err(|error| at_path(database_error(error), &context.objects))?
         };
 
         // `DO NOTHING` writes nothing and returns nothing, which is the answer
@@ -7297,6 +7285,45 @@ fn mutation_result<'a>(rows: Vec<Value>, affected: usize, by_key: bool) -> Optio
 /// or from this module, never from the request: identifiers, each quoted with
 /// `postrust_sql::escape_ident` first, the catalog's type names, and SQL
 /// written here.
+/// `sql` with `values` bound, each as the type its JSON has.
+///
+/// sqlx keeps each statement it prepares, on the connection, under its text
+/// alone, and a prepared statement has the parameter types it was prepared
+/// with. `total: 5` and then `total: 5.5` are the same text with an `int8`
+/// and then a `float8` behind the same `$1`; the second was sent to the
+/// statement prepared for the first, and PostgreSQL read its bytes as the
+/// other type: 5.5 stored as 4617878467915022336. So the text says which
+/// types it was prepared with, where they are not all text, and a statement
+/// is only ever sent the types it has.
+fn statement<'v>(
+    sql: impl AsRef<str>,
+    values: impl IntoIterator<Item = &'v serde_json::Value>,
+) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    let values: Vec<&serde_json::Value> = values.into_iter().collect();
+    let types: String = values.iter().map(|value| bound_as(value)).collect();
+    let sql = sql.as_ref();
+    let mut query = match types.chars().any(|ty| ty != 't') {
+        true => sqlx::query(AssertSqlSafe(format!("{sql}\n/* {types} */"))),
+        false => sqlx::query(AssertSqlSafe(sql.to_string())),
+    };
+    for value in values {
+        query = bind_json_value(query, value);
+    }
+    query
+}
+
+/// The type [`bind_json_value`] binds a value as, as one letter. The two
+/// change together.
+fn bound_as(value: &serde_json::Value) -> char {
+    match value {
+        serde_json::Value::Bool(_) => 'b',
+        serde_json::Value::Number(n) if n.as_i64().is_some() => 'i',
+        serde_json::Value::Number(n) if n.as_f64().is_some() => 'f',
+        // A null is an absent string, and everything else is written out.
+        _ => 't',
+    }
+}
+
 fn bind_json_value<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     value: &serde_json::Value,
@@ -7536,23 +7563,12 @@ async fn execute_update(
 
     trace!("Executing UPDATE SQL: {}", sql);
 
-    // Build query with parameters
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-
-    // Bind SET values
-    for val in &set_values {
-        query = bind_json_value(query, val);
-    }
-
-    // Bind WHERE values
-    for val in &where_values {
-        query = bind_json_value(query, val);
-    }
-
-    // And the check's, last, because `RETURNING` is.
-    for val in &check_values {
-        query = bind_json_value(query, val);
-    }
+    // What is set, then what narrows it, and the check's last, because
+    // `RETURNING` is.
+    let query = statement(
+        sql,
+        set_values.iter().chain(&where_values).chain(&check_values),
+    );
 
     let mut guard = write_tx(gql_ctx, pool).await?;
     let conn = guard.as_mut().expect("write_tx opens one");
@@ -7777,10 +7793,7 @@ async fn execute_delete(
 
     trace!("Executing DELETE SQL: {}", sql);
 
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-    for val in &values {
-        query = bind_json_value(query, val);
-    }
+    let query = statement(sql, &values);
 
     let mut guard = write_tx(gql_ctx, pool).await?;
     let conn = guard.as_mut().expect("write_tx opens one");

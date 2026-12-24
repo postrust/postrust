@@ -2264,6 +2264,82 @@ async fn to_one_relationship_is_embedded() {
     drop_schema(&pool, &schema).await;
 }
 
+/// The same operation with a whole number and then a fraction, on one
+/// connection. Each is the same SQL text with a value of another type behind
+/// the same parameter, and the statement the connection kept from the first
+/// was sent the second: `price: 5.5` was stored as 4617878467915022336.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_number_is_the_number_sent_whatever_was_sent_before_it() {
+    // One connection, so that every statement finds what the last one left.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url())
+        .await
+        .expect("failed to connect to test database");
+    let schema = unique_schema_name("numbers");
+    create_widgets_schema(&pool, &schema).await;
+    let state = build_state(&pool, &schema, None, false).await;
+
+    let sent = [
+        ("5", "5.00"),
+        ("5.5", "5.50"),
+        ("\"1234567.25\"", "1234567.25"),
+        ("7", "7.00"),
+    ];
+    for round in 0..2 {
+        for (at, (price, stored)) in sent.iter().enumerate() {
+            let said = format!("{round}-{at}");
+            // Written, changed, added to and compared, each with the value.
+            let data = execute_ok(
+                &state,
+                &pool,
+                &schema,
+                &format!(
+                    "mutation {{ \
+                       insert_widgets_one(object: {{name: \"{said}\", category: \"n\", \
+                         price: {price}, stock: 1}}) {{ price }} \
+                       update_widgets(where: {{name: {{_eq: \"{said}\"}}}}, \
+                         _set: {{price: {price}}}) {{ returning {{ price }} }} \
+                     }}"
+                ),
+            )
+            .await;
+            let wanted: f64 = stored.parse().unwrap();
+            assert_eq!(
+                data["insert_widgets_one"]["price"].as_f64(),
+                Some(wanted),
+                "{said}"
+            );
+            assert_eq!(
+                data["update_widgets"]["returning"][0]["price"].as_f64(),
+                Some(wanted),
+                "{said}"
+            );
+            let data = execute_ok(
+                &state,
+                &pool,
+                &schema,
+                &format!(
+                    "{{ widgets(where: {{name: {{_eq: \"{said}\"}}, price: {{_eq: {price}}}}}) \
+                       {{ price }} }}"
+                ),
+            )
+            .await;
+            assert_eq!(data["widgets"].as_array().map(Vec::len), Some(1), "{said}");
+            let kept: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT price::text FROM {schema}.widgets WHERE name = '{said}'"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(&kept, stored, "{said}");
+        }
+    }
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// A table with no columns is a table PostgreSQL allows and a type GraphQL
 /// does not. It is left out, and the tables beside it are served.
 #[tokio::test]
