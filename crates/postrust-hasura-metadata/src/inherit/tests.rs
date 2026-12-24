@@ -424,7 +424,7 @@ fn a_write_the_parents_may_agree_on_is_withheld_and_reported() {
 fn a_write_with_a_key_that_is_not_read_is_not_handed_on() {
     let (given, warnings) = heir(
         "delete",
-        &[("a", json!({"filter": {}, "backend_only": true}))],
+        &[("a", json!({"filter": {}, "a_later_key": true}))],
     );
     assert_eq!(given, None);
     assert_eq!(warnings.len(), 2);
@@ -432,8 +432,23 @@ fn a_write_with_a_key_that_is_not_read_is_not_handed_on() {
     warned(
         &warnings[1..],
         "public.t delete_permissions[heir]",
-        "says backend_only",
+        "says a_later_key",
     );
+}
+
+/// On an update and a delete as on an insert: the heir's is backend-only too,
+/// and two parents that differ over it do not agree.
+#[test]
+fn a_backend_only_write_is_inherited_as_one() {
+    for verb in ["update", "delete"] {
+        let open = json!({"filter": {}});
+        let closed = json!({"filter": {}, "backend_only": true});
+        let (given, warnings) = heir(verb, &[("a", closed.clone())]);
+        assert_eq!(given.unwrap()["backend_only"], true, "{verb}");
+        assert_eq!(warnings, [], "{verb}");
+        let (given, _) = heir(verb, &[("a", closed), ("b", open)]);
+        assert_eq!(given, None, "{verb}");
+    }
 }
 
 #[test]

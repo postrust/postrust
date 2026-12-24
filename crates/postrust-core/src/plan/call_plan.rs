@@ -462,6 +462,7 @@ mod tests {
                     type_max_length: "uuid".into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 },
                 crate::schema_cache::RoutineParam {
                     name: "p_ts".into(),
@@ -469,6 +470,7 @@ mod tests {
                     type_max_length: "timestamp with time zone".into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 },
             ],
             ..make_routine()

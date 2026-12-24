@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Tests of scripts/hasura-names.py on inherited roles and the allowlist.
+Tests of scripts/hasura-names.py on inherited roles, the allowlist and
+functions.
 
     python scripts/test_hasura_names.py
 
@@ -57,7 +58,7 @@ class HasuraNames(unittest.TestCase):
     def assert_notes(self, notes, starts):
         """These notes and no others, but for the summary."""
         said = [note for note in notes if "need a name written down" not in note
-                and "are exposed on a root" not in note]
+                and "function(s) are written down" not in note]
         self.assertEqual(len(said), len(starts), said)
         for note, start in zip(said, starts):
             self.assertTrue(note.startswith(f"note: {start}"), note)
@@ -150,6 +151,61 @@ class HasuraNames(unittest.TestCase):
     def test_the_forms_a_command_comes_in(self):
         notes = self.assert_expected("forms", "--commands", "commands/4_forms.yaml")
         self.assert_notes(notes, ["public.memo untrack_table: this command is not applied"])
+
+    def computed_field_and_function(self, definition, configuration):
+        status, printed, notes = self.convert({"version": 3, "sources": [{
+            "tables": [{
+                "table": "t",
+                "computed_fields": [{"name": "c", "definition": definition}],
+                "select_permissions": [
+                    {"role": "u", "permission": {"columns": "*", "filter": {}}}],
+            }],
+            "functions": [{"function": "f", "configuration": configuration}],
+        }]})
+        self.assertEqual(status, 0, notes)
+        return json.loads(printed)["functions"], notes
+
+    def test_a_session_argument_is_named_unless_the_server_knows_it(self):
+        for argument, expected in (
+            ("hasura_session", {"public.f": {}}),
+            ("claims", {"public.f": {"session_argument": "claims"},
+                        "app.c": {"session_argument": "claims"}}),
+        ):
+            functions, notes = self.computed_field_and_function(
+                {"function": {"schema": "app", "name": "c"}, "session_argument": argument},
+                {"session_argument": argument})
+            self.assertEqual(functions, expected)
+            self.assert_notes(notes, [])
+
+    def test_a_computed_fields_session_argument_joins_what_is_said_of_its_function(self):
+        definition = {"function": "f", "session_argument": "claims"}
+        functions, notes = self.computed_field_and_function(
+            definition, {"exposed_as": "query", "session_argument": "hasura_session"})
+        self.assertEqual(functions,
+                         {"public.f": {"exposed_as": "query", "session_argument": "claims"}})
+        self.assert_notes(notes, [])
+
+        functions, notes = self.computed_field_and_function(
+            definition, {"session_argument": "caller"})
+        self.assertEqual(functions, {"public.f": {"session_argument": "caller"}})
+        self.assert_notes(notes, [
+            'public.t computed_fields[c] names "claims" as the session argument of public.f'])
+
+    def test_a_function_tracked_again_has_the_last_session_argument(self):
+        def track(configuration):
+            return {"type": "pg_track_function",
+                    "args": {"function": "f", "configuration": configuration}}
+
+        for last, expected in (("caller", {"session_argument": "caller"}),
+                               ("hasura_session", {})):
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "commands.yaml")
+                with open(path, "w") as fh:
+                    json.dump([track({"session_argument": "claims"}),
+                               track({"session_argument": last})], fh)
+                document, notes = self.converted("--commands", path)
+            self.assertEqual(document["functions"], {"public.f": expected})
+            self.assert_notes(notes, [])
 
     def test_an_export_that_withholds_introspection(self):
         self.assert_expected("introspection", "--file", "export/introspection.json")

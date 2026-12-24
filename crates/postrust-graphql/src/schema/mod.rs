@@ -293,6 +293,53 @@ fn type_name_of(rendered: &str) -> (Option<String>, String) {
     (schema, name.trim_matches('"').to_string())
 }
 
+/// Take out of `view` the functions that take a row of a table `view` has
+/// lost.
+///
+/// A function taking a table's row is that table's computed field. Which
+/// functions those are was asked of the tables a schema shows, so to a role
+/// that cannot read `account`, `account_open_tasks(account_row account)` was
+/// a function like any other and was served as a root field -- one whose
+/// argument is a row the client writes out itself.
+pub(crate) fn without_functions_of_hidden_tables(full: &SchemaCache, view: &mut SchemaCache) {
+    let hidden: std::collections::HashSet<&str> = full
+        .tables
+        .iter()
+        .filter(|(key, _)| !view.tables.contains_key(key))
+        .map(|(_, table)| table.name.as_str())
+        .collect();
+    if hidden.is_empty() {
+        return;
+    }
+    // By name alone, as the catalogue gives a row type; a table of that name
+    // that is still shown keeps what is its own.
+    let shown: std::collections::HashSet<&str> = view
+        .tables
+        .values()
+        .map(|table| table.name.as_str())
+        .collect();
+    let takes_hidden_row = |routine: &postrust_core::schema_cache::Routine| {
+        routine.params.iter().any(|param| {
+            let (_, named) = type_name_of(&param.param_type);
+            hidden.contains(named.as_str()) && !shown.contains(named.as_str())
+        })
+    };
+    let gone: Vec<_> = view
+        .routines
+        .iter()
+        .filter(|(_, overloads)| overloads.iter().any(takes_hidden_row))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in gone {
+        if let Some(overloads) = view.routines.get_mut(&key) {
+            overloads.retain(|routine| !takes_hidden_row(routine));
+            if overloads.is_empty() {
+                view.routines.remove(&key);
+            }
+        }
+    }
+}
+
 /// Base name used to derive a table's GraphQL type and field names.
 ///
 /// Tables in the default schema keep their bare name, so a single-schema
@@ -744,11 +791,60 @@ pub(crate) fn computed_caller_arguments(
 
 /// Whether a parameter is the one Hasura fills from the session.
 ///
-/// Recognised by name and type, which is the only thing the database records:
-/// Hasura writes `session_argument: hasura_session` into metadata, and every
-/// function that has one calls it that.
-fn is_session_argument(param: &postrust_core::schema_cache::RoutineParam) -> bool {
-    param.name == "hasura_session" && matches!(param.param_type.as_str(), "json" | "jsonb")
+/// The one metadata names (see [`with_session_arguments`]), or one
+/// recognised by Hasura's usual name and type where metadata says nothing --
+/// which is all the database records.
+pub(crate) fn is_session_argument(param: &postrust_core::schema_cache::RoutineParam) -> bool {
+    param.session
+        || (param.name == "hasura_session" && matches!(param.param_type.as_str(), "json" | "jsonb"))
+}
+
+/// The cache with the session arguments the document names marked as such.
+///
+/// Hasura's `session_argument` may name any argument. Only `hasura_session`
+/// was known, so `claims json` on a function that trusts it was an argument
+/// like any other: asked of the client, who could write there that it was
+/// anyone at all, and withheld from the caller who left it to the server.
+///
+/// One the function does not have, or that cannot hold a session, is said
+/// and left: the function is then served as the catalogue describes it.
+pub(crate) fn with_session_arguments(
+    cache: std::sync::Arc<SchemaCache>,
+    names: &crate::names::NameOverrides,
+) -> std::sync::Arc<SchemaCache> {
+    if names.session_arguments().next().is_none() {
+        return cache;
+    }
+    let mut marked = (*cache).clone();
+    for (schema, function, argument) in names.session_arguments() {
+        let key = QualifiedIdentifier::new(schema, function);
+        let mut found = false;
+        for routine in marked.routines.get_mut(&key).into_iter().flatten() {
+            for param in &mut routine.params {
+                if param.name != argument {
+                    continue;
+                }
+                if matches!(param.param_type.as_str(), "json" | "jsonb") {
+                    param.session = true;
+                    found = true;
+                } else {
+                    tracing::warn!(
+                        "GraphQL: {schema}.{function} is given \"{argument}\" as its session \
+                         argument, which is {} and cannot hold a session; it is left to the client",
+                        param.param_type
+                    );
+                    found = true;
+                }
+            }
+        }
+        if !found && marked.routines.contains_key(&key) {
+            tracing::warn!(
+                "GraphQL: {schema}.{function} is given \"{argument}\" as its session argument \
+                 and has no argument of that name"
+            );
+        }
+    }
+    std::sync::Arc::new(marked)
 }
 
 impl GeneratedSchema {
@@ -1769,6 +1865,16 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             if !config.is_schema_exposed(&routine.schema) || routine.is_procedure {
                 continue;
             }
+            // Where only what the metadata names is served, that goes for a
+            // function as for a table, and for a role as for an
+            // administrator: a role's permission to call one is inferred from
+            // the rows it returns, so nothing else would keep a function
+            // Hasura never tracked from being a field of every role that
+            // reads its table.
+            if config.tracked_only && !config.names.tracks_function(&routine.schema, &routine.name)
+            {
+                continue;
+            }
             let postrust_core::schema_cache::RetType::SetOf(returned) = &routine.return_type else {
                 continue;
             };
@@ -1776,6 +1882,8 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             // not a root field: `fetch_articles(author_row author)` is asked
             // of an author, and a row type is not something a client can send
             // as an argument. It is already exposed where it belongs.
+            // The functions of a table this schema does not show were taken
+            // out with it: see [`without_functions_of_hidden_tables`].
             if routine.params.iter().any(|param| {
                 let (_, named) = type_name_of(&param.param_type);
                 base_names.keys().any(|(_, table)| table == &named)
@@ -2106,6 +2214,7 @@ mod tests {
                     type_max_length: (*ptype).into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 })
                 .collect(),
             return_type: RetType::SetOf("users".into()),

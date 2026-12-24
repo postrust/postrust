@@ -217,6 +217,7 @@ pub(crate) fn cache_for_database(cache: &SchemaCache, names: &NameOverrides) -> 
     });
     view.relationships
         .retain(|(source, _), _| view.tables.contains_key(source));
+    crate::schema::without_functions_of_hidden_tables(cache, &mut view);
     view
 }
 

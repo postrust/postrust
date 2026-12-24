@@ -2340,6 +2340,214 @@ async fn a_number_is_the_number_sent_whatever_was_sent_before_it() {
     drop_schema(&pool, &schema).await;
 }
 
+/// What a role is served of the functions beside its tables, as a real
+/// Hasura serves them: the first comparison with one found three ways a role
+/// here was offered more.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
+    let pool = connect().await;
+    let schema = unique_schema_name("fnroles");
+    create_widgets_schema(&pool, &schema).await;
+    pool.execute(AssertSqlSafe(format!(
+        r#"
+        CREATE TABLE {schema}.vault (id int PRIMARY KEY);
+        INSERT INTO {schema}.vault VALUES (1);
+        -- Trusts what it is handed: the server is to hand it the session.
+        CREATE FUNCTION {schema}.mine(claims json) RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$
+            SELECT * FROM {schema}.widgets
+            WHERE id = (claims ->> 'x-hasura-artist-id')::int $$;
+        CREATE FUNCTION {schema}.never_tracked() RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+        CREATE FUNCTION {schema}.vault_widgets(vault_row {schema}.vault)
+            RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+        "#
+    )))
+    .await
+    .expect("create functions failed");
+
+    let names = format!(
+        r#"{{
+          "tables": {{
+            "{schema}.widgets": {{"permissions": {{"listener": {{
+                "select": {{"columns": "*", "filter": {{}}}}}}}}}},
+            "{schema}.vault": {{"computed_fields": {{"vault_widgets": "vault_widgets"}}}}
+          }},
+          "functions": {{"{schema}.mine": {{"session_argument": "claims"}}}}
+        }}"#
+    );
+    let schemas = vec![schema.to_string()];
+    let cache = SchemaCache::load(&pool, &schemas).await.expect("load");
+    let mut config = SchemaConfig::default();
+    config.exposed_schemas = schemas;
+    config.names = postrust_graphql::names::NameOverrides::parse(&names).expect("names");
+    config.tracked_only = true;
+    let state = Arc::new(GraphQLState::new(pool.clone(), Arc::new(cache), config).expect("schema"));
+
+    // The session argument is the server's: the caller is who the session
+    // says (`artist_id` 1), and has nowhere to say otherwise.
+    let data = execute_as(&state, &pool, &schema, "{ mine { id } }").await;
+    assert_eq!(ids_of(&data, "mine"), vec![1]);
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        r#"{ mine(args: {claims: "{\"x-hasura-artist-id\": \"2\"}"}) { id } }"#,
+    )
+    .await;
+    assert!(refused.contains("args"), "{refused}");
+
+    // A function the metadata does not name is not a field because the role
+    // can read what it returns.
+    let refused = execute_as_err(&state, &pool, &schema, "{ never_tracked { id } }").await;
+    assert!(refused.contains("never_tracked"), "{refused}");
+    // Nor is the computed field of a table the role cannot read, with a row
+    // the client writes out for itself.
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        r#"{ vault_widgets(args: {vault_row: "(1)"}) { id } }"#,
+    )
+    .await;
+    assert!(refused.contains("vault_widgets"), "{refused}");
+
+    // To an administrator too, the tracked function and no other.
+    let served = state.schema.sdl();
+    assert!(served.contains("mine("), "{served}");
+    assert!(!served.contains("never_tracked"), "{served}");
+    assert!(!served.contains("claims"), "{served}");
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A value that is more than text is compared as what it is. A `uuid` key
+/// read back after a write and a document compared with a document each
+/// went over as text and met `uuid = text` and `jsonb = text`, neither of
+/// which PostgreSQL has; the first rolled the write back.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_key_and_a_document_are_compared_as_their_own_types() {
+    let pool = connect().await;
+    let schema = unique_schema_name("typed");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.notes (
+             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+             body text NOT NULL, meta jsonb, tags text[])"
+    )))
+    .await
+    .expect("create failed");
+    // A renamed column is one of the things that has written rows read again.
+    let names =
+        format!(r#"{{"tables": {{"{schema}.notes": {{"columns": {{"body": "content"}}}}}}}}"#);
+    let state = build_federated_state_with_names(&pool, &schema, &names).await;
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        r#"mutation { insert_notes_one(object: {content: "b", meta: {kind: "b"},
+             tags: ["x", "y"]}) { id content } }"#,
+    )
+    .await;
+    assert_eq!(data["insert_notes_one"]["content"], "b");
+    let id = data["insert_notes_one"]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        &format!(
+            r#"mutation {{ update_notes(where: {{id: {{_eq: "{id}"}}}}, _set: {{content: "c"}})
+                 {{ returning {{ id content }} }} }}"#
+        ),
+    )
+    .await;
+    assert_eq!(data["update_notes"]["returning"][0]["content"], "c");
+
+    for filter in [
+        r#"meta: {_eq: {kind: "b"}}"#,
+        r#"meta: {_neq: {kind: "a"}}"#,
+    ] {
+        let data = execute_ok(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ notes(where: {{{filter}}}) {{ content }} }}"),
+        )
+        .await;
+        assert_eq!(data["notes"].as_array().map(Vec::len), Some(1), "{filter}");
+    }
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        r#"{ notes(where: {meta: {_eq: {kind: "a"}}}) { content } }"#,
+    )
+    .await;
+    assert_eq!(data["notes"].as_array().map(Vec::len), Some(0));
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A foreign key promises a row, and a permission may keep that row back.
+/// The relationship was declared non-null on the key's word, so one project
+/// whose owner the role is not shown failed the whole query; Hasura answers
+/// `owner: null`.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_parent_the_role_is_not_shown_is_null_and_the_rest_is_answered() {
+    let pool = connect().await;
+    let schema = unique_schema_name("withheld");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.owner (id int PRIMARY KEY, name text NOT NULL);
+         CREATE TABLE {schema}.project (id int PRIMARY KEY,
+             owner_id int NOT NULL REFERENCES {schema}.owner);
+         INSERT INTO {schema}.owner VALUES (1, 'one'), (2, 'two');
+         INSERT INTO {schema}.project VALUES (10, 1), (20, 2);"
+    )))
+    .await
+    .expect("create failed");
+    let names = format!(
+        r#"{{"tables": {{
+            "{schema}.owner": {{"permissions": {{"listener": {{"select": {{
+                "columns": "*", "filter": {{"id": {{"_eq": "X-Hasura-Artist-Id"}}}}}}}}}}}},
+            "{schema}.project": {{"permissions": {{"listener": {{"select": {{
+                "columns": "*", "filter": {{}}}}}}}}}}
+        }}}}"#
+    );
+    let state = build_federated_state_with_names(&pool, &schema, &names).await;
+
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ project(order_by: {id: asc}) { id owner { name } } }",
+    )
+    .await;
+    assert_eq!(
+        data["project"],
+        serde_json::json!([
+            {"id": 10, "owner": {"name": "one"}},
+            {"id": 20, "owner": null},
+        ])
+    );
+    // Where nothing can keep it back, the key's promise stands.
+    assert!(
+        state.schema.sdl().contains("owner: owner!"),
+        "{}",
+        state.schema.sdl()
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// A table with no columns is a table PostgreSQL allows and a type GraphQL
 /// does not. It is left out, and the tables beside it are served.
 #[tokio::test]

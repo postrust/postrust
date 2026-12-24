@@ -108,6 +108,11 @@ pub struct RoutineParam {
     pub required: bool,
     /// Whether this is a VARIADIC parameter
     pub variadic: bool,
+    /// Whether metadata says the server fills this one from the caller's
+    /// session. Not something the catalogue records: it is `false` as loaded,
+    /// and set by whoever read the metadata.
+    #[serde(default)]
+    pub session: bool,
 }
 
 /// Function return type.

@@ -187,8 +187,9 @@ curl localhost:3000/v1/graphql \
 
 That request is answered as `user`, and `x-hasura-user-id` becomes a session
 variable a row-level policy can read as `current_setting('hasura.user_id')` —
-or that a function taking `hasura_session json` receives whole, alongside
-`x-hasura-role`. The role is also available on its own as
+or that a function taking `hasura_session json` (or the argument
+[`session_argument`](#where-a-function-is-exposed) names) receives whole,
+alongside `x-hasura-role`. The role is also available on its own as
 `current_setting('hasura.role')`.
 
 A Hasura role is not a database role. `Artist` and `anonymous` need not exist
@@ -654,7 +655,7 @@ nothing depends on time. See [Realtime](./realtime.md).
 |----------|-------------|---------|
 | `PGRST_GRAPHQL_METADATA` | Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; and Apollo Federation table metadata. A JSON document, or a path to a file holding one. Also read as `PGRST_GRAPHQL_NAMES`, which is what it was called when names were all it carried. | unset (every name derived, no permission layer) |
 | `PGRST_GRAPHQL_HASURA_METADATA` | Hasura's own metadata, translated at start-up into the document above: a path to an export or to a metadata directory, or `database` for `hdb_catalog.hdb_metadata`. Needs a build with the `hasura-metadata` feature, and cannot be set beside `PGRST_GRAPHQL_METADATA`. See [Reading Hasura metadata directly](#reading-hasura-metadata-directly). | unset |
-| `PGRST_GRAPHQL_TRACKED_ONLY` | Serve an administrator only the tables the GraphQL metadata names, as Hasura serves only tracked tables. Needs a metadata document. | `false` |
+| `PGRST_GRAPHQL_TRACKED_ONLY` | Serve an administrator only the tables the GraphQL metadata names, and every role only the [functions](#which-functions-are-served) it names, as Hasura serves only what it tracks. Recommended for a project moved from Hasura. Needs a metadata document. | `false` |
 | `PGRST_GRAPHQL_ENABLE_ALLOWLIST` | Run only the operations the metadata's `allowlist` names, for every role but `admin` (alias: `HASURA_GRAPHQL_ENABLE_ALLOWLIST`). See [The allowlist](#the-allowlist). | `false` |
 | `PGRST_GRAPHQL_HASURA_METADATA_STRICT` | Refuse to start, or to accept a reload, when the Hasura metadata asks for something this server does not enforce. | `false` |
 | `PGRST_GRAPHQL_FEDERATION` | Expose this GraphQL API as an Apollo Federation subgraph, adding `_service`, `_entities` and Federation SDL. | `false` |
@@ -842,9 +843,10 @@ default — a role the document says nothing about has no access at all.
   aggregate of a relationship to it. With Apollo Federation on, a role without
   `select_by_pk` on the query root cannot resolve the table through `_entities`
   either, which is stricter than Hasura. Any other name in a list is an error.
-- **`backend_only`** hides a mutation from anything but a caller that proved it
-  holds the admin secret (see [Hasura Authentication](#hasura-authentication)),
-  whatever role it then claims.
+- **`backend_only`** on an `insert`, `update` or `delete` permission hides the
+  mutation from anything but a caller that proved it holds the admin secret
+  (see [Hasura Authentication](#hasura-authentication)), whatever role it then
+  claims.
 - **`validate_input`** on an `insert`, `update` or `delete` permission names a
   webhook that is asked before the write is made, in Hasura's shape:
 
@@ -943,13 +945,44 @@ is still read:
     "public.author": { "name": "Authors" }
   },
   "functions": {
-    "public.volatile_func1": { "exposed_as": "query" }
+    "public.volatile_func1": { "exposed_as": "query" },
+    "public.my_tasks": { "session_argument": "claims" },
+    "public.search_articles": {}
   }
 }
 ```
 
 Keys are `schema.function`. `exposed_as` is `query` or `mutation`; a function
 absent from the section is placed by its volatility as before.
+
+`session_argument` names the `json` or `jsonb` argument the server fills with
+the caller's session. The client is not offered it and cannot write it. An
+argument called `hasura_session` is known without being named; one called
+anything else is an argument like any other until it is named here, and a client
+that may write the session a function trusts is whoever it says it is. It is
+read for the function behind a computed field too, under the same key.
+
+An empty entry says only that the function is there to be served, which matters
+under the setting below.
+
+#### Which functions are served
+
+**Without `PGRST_GRAPHQL_TRACKED_ONLY=true`, a function does not have to be named
+to be served.** Every query function in an exposed schema that returns rows of a
+table a role can read is a root field for that role, whether or not the document
+mentions it. This differs from Hasura, which serves a function only once it is
+tracked: a function nobody tracked there is a field here. The rows it returns
+are still held to the role's select permission on their table; what the
+function does on the way is not. A mutation function is not
+inferred this way where there is a permission layer: a role calls one only where
+the function's `roles` names it.
+
+With `PGRST_GRAPHQL_TRACKED_ONLY=true` a function is a root field, for a role and
+for an administrator alike, only if `functions` has an entry for it, and `{}` is
+enough. Set it for a project moved from Hasura: the converted document has an
+entry for every function Hasura tracks. A document converted by an earlier
+version left out those it had nothing else to say about, so convert it again
+before turning the setting on. Computed fields do not need an entry.
 
 Set the variable to the document itself, or to a path:
 
@@ -976,7 +1009,7 @@ word is carried as `name`, because it names the generated *types* as well and a
 client reads those too; whatever the word cannot account for is written down
 root by root.
 
-It converts names, descriptions, function placement,
+It converts names, descriptions, function placement and session arguments,
 [permissions](#what-each-role-may-do), inherited roles and
 [the allowlist](#the-allowlist), which is taken from `query_collections` and
 `allowlist` in an export and from `query_collections.yaml` and `allow_list.yaml`
@@ -985,7 +1018,9 @@ allow them (`create_query_collection`, `add_collection_to_allowlist` and the
 rest). The script refuses a file that is not metadata, as the crate does. Actions,
 remote schemas and event triggers are not converted, and neither is the
 tracked-table list as such: a tracked table is written down only as something
-that has permissions.
+that has permissions. Every tracked function is written down, as `{}` where
+there is nothing else to say about it, and is held to that list only with
+[`PGRST_GRAPHQL_TRACKED_ONLY=true`](#which-functions-are-served).
 
 Relationships can be keyed by constraint name, by the foreign key column, or by
 `table.column` on the far side. That is what lets the converter work from the
@@ -1016,7 +1051,7 @@ script, and everything on this page about that document then applies. Set it
 or `PGRST_GRAPHQL_METADATA`, not both: each says what a role may see, and the
 server refuses to start rather than pick one.
 
-Four things to know:
+Five things to know:
 
 - **What does not carry over is logged, once, at start-up.** A permission key
   this server does not read, actions, remote schemas and
@@ -1034,6 +1069,10 @@ Four things to know:
   returning its rows. It is about GraphQL only: REST serves what the
   database's grants allow. The server does not start with the setting on and
   no table named.
+- **Every role is served functions Hasura never tracked**, where they return
+  rows of a table the role can read, unless `PGRST_GRAPHQL_TRACKED_ONLY=true`.
+  Set it for a project moved from Hasura; see
+  [Which functions are served](#which-functions-are-served).
 - **It is read again on a reload.** `NOTIFY pgrst, 'reload schema'` re-reads
   the metadata along with the schema, so a permission changed in it takes a
   notification and not a restart; that needs `PGRST_DB_CHANNEL_ENABLED`, and a

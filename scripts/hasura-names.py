@@ -318,6 +318,16 @@ def tables_from_commands(paths):
             # A tracked function is not about a table, so it is collected
             # before the table entries are.
             if kind == "track_function":
+                # Tracked again with another session argument, it has that one
+                # and not both.
+                if "session_argument" in (args.get("configuration") or {}):
+                    again = qualified(args.get("function") or args.get("name"))
+                    for earlier in functions:
+                        if qualified(earlier["function"]) == again and earlier.get("configuration"):
+                            earlier["configuration"] = {
+                                key: value for key, value in earlier["configuration"].items()
+                                if key != "session_argument"
+                            }
                 functions.append({
                     "function": args.get("function") or args.get("name"),
                     "configuration": args.get("configuration"),
@@ -704,8 +714,8 @@ PERMISSION_KEYS = {
     "select": {"columns", "filter", "limit", "allow_aggregations", "computed_fields",
                "query_root_fields", "subscription_root_fields"},
     "insert": {"columns", "check", "set", "backend_only", "validate_input"},
-    "update": {"columns", "filter", "check", "set", "validate_input"},
-    "delete": {"filter", "validate_input"},
+    "update": {"columns", "filter", "check", "set", "backend_only", "validate_input"},
+    "delete": {"filter", "backend_only", "validate_input"},
 }
 
 # Keys metadata may carry that Hasura itself discards, so that leaving them out
@@ -1261,6 +1271,44 @@ def convert_allowlist(metadata):
     return allowed
 
 
+# The session argument the server knows without being told. Any other has to be
+# named in the document, or it is one more argument for a client to fill in,
+# who may write any session there.
+SESSION_ARGUMENT = "hasura_session"
+
+
+def convert_session_arguments(tables, functions, placed):
+    """Name the argument each function takes the session in, for a tracked
+    function and for one behind a computed field alike: the server looks both
+    up among the functions.
+
+    One called `hasura_session` is filled in whether or not it is written
+    down, so it is not, and it contradicts nothing.
+    """
+    said = [(entry.get("function"), None, entry.get("configuration")) for entry in functions]
+    for entry in tables:
+        for field in entry.get("computed_fields") or []:
+            definition = field.get("definition")
+            at = "{}.{} computed_fields[{}]".format(
+                *qualified(entry.get("table")), named(field, "name") or "?")
+            said.append((value_of(definition, "function"), at, definition))
+    for function, at, holder in said:
+        schema, name = qualified(function)
+        argument = named(holder, "session_argument")
+        if not name or not argument or argument == SESSION_ARGUMENT:
+            continue
+        key = f"{schema}.{name}"
+        kept = placed.setdefault(key, {}).setdefault("session_argument", argument)
+        if kept != argument:
+            print(
+                f"note: {at or f'{key} configuration.session_argument'} names \"{argument}\" "
+                f"as the session argument of {key}, which is already \"{kept}\"; \"{kept}\" "
+                f"is kept, and \"{argument}\" is asked of the client, who may write any "
+                f"session in it",
+                file=sys.stderr,
+            )
+
+
 def convert_functions(functions, inheritance=()):
     """What metadata says about a function that reflection cannot derive.
 
@@ -1276,10 +1324,11 @@ def convert_functions(functions, inheritance=()):
     side effects, and permission to read a table is not permission to change
     it. `pg_create_function_permission` is the only thing that says so.
 
-    A function whose placement matches what volatility would give is left out,
-    for the same reason a derived name is -- but that cannot be checked here
-    without a database, so what is written down is every `exposed_as` metadata
-    actually carries.
+    Whether a placement matches what volatility would give cannot be checked
+    here without a database, so what is written down is every `exposed_as`
+    metadata actually carries. A function with nothing to say about it is
+    written down as `{}`, which says that it is tracked: with
+    `PGRST_GRAPHQL_TRACKED_ONLY` the server serves those the document names.
     """
     given = {}
     for entry in functions:
@@ -1316,9 +1365,7 @@ def convert_functions(functions, inheritance=()):
             if role not in callers and any(parent != ADMIN and parent in callers
                                            for parent in parents):
                 callers.append(role)
-    # A function nothing was actually said about is left out, for the same
-    # reason a derived name is.
-    return {key: placed for key, placed in given.items() if placed}
+    return given
 
 
 def main():
@@ -1381,6 +1428,7 @@ def main():
 
     names = convert(tables, inheritance)
     placed = convert_functions(functions, inheritance)
+    convert_session_arguments(tables, functions, placed)
     # The sectioned shape only where there is a second section to write. The
     # flat one came first, is still read, and is shorter for the schemas that
     # need nothing but names.
@@ -1408,8 +1456,8 @@ def main():
         )
     if placed:
         print(
-            f"note: {len(placed)} function(s) are exposed on a root their "
-            f"volatility would not put them on",
+            f"note: {len(placed)} function(s) are written down: every tracked one, and "
+            f"any a computed field hands the session to",
             file=sys.stderr,
         )
 

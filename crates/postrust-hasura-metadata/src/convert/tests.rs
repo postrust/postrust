@@ -257,7 +257,8 @@ fn a_function_is_placed_and_granted() {
         json!({"tables": {}, "functions": {
             "public.q": {"exposed_as": "query"},
             "public.m": {"roles": ["a", "b"]},
-            "public.revoked": {"roles": []}
+            "public.revoked": {"roles": []},
+            "public.plain": {}
         }})
     );
 }
@@ -265,7 +266,7 @@ fn a_function_is_placed_and_granted() {
 #[test]
 fn a_function_option_that_is_not_read_is_reported() {
     let converted = functions(json!([
-        {"function": "f", "configuration": {"session_argument": "s", "custom_name": null}}
+        {"function": "f", "configuration": {"custom_name": "g", "exposed_as": null}}
     ]));
     let about_f: Vec<_> = converted
         .warnings
@@ -273,7 +274,102 @@ fn a_function_option_that_is_not_read_is_reported() {
         .filter(|w| w.at.starts_with("public.f"))
         .map(|w| w.at.as_str())
         .collect();
-    assert_eq!(about_f, ["public.f configuration.session_argument"]);
+    assert_eq!(about_f, ["public.f configuration.custom_name"]);
+}
+
+/// A computed field on `public.t` whose function is `function`, beside these
+/// tracked functions.
+fn with_computed_field(definition: Value, functions: Value) -> Converted {
+    convert(
+        &json!({
+            "version": 3,
+            "sources": [{
+                "tables": [{
+                    "table": "t",
+                    "computed_fields": [{"name": "c", "definition": definition}],
+                    "select_permissions": [
+                        {"role": "u", "permission": {"columns": "*", "filter": {}}}
+                    ],
+                }],
+                "functions": functions,
+            }]
+        }),
+        "public",
+    )
+    .unwrap()
+}
+
+/// One the document did not name would be asked of the client, which is
+/// letting a client say who it is.
+#[test]
+fn a_session_argument_is_named_unless_the_server_knows_it() {
+    let named = |argument: &str| {
+        let converted = with_computed_field(
+            json!({
+                "function": {"schema": "app", "name": "c"}, "session_argument": argument
+            }),
+            json!([{"function": "f", "configuration": {"session_argument": argument}}]),
+        );
+        assert_eq!(converted.warnings, []);
+        converted.document["functions"].clone()
+    };
+    assert_eq!(named("hasura_session"), json!({"public.f": {}}));
+    // Nothing but the argument is said of the computed field's.
+    assert_eq!(
+        named("claims"),
+        json!({
+            "public.f": {"session_argument": "claims"},
+            "app.c": {"session_argument": "claims"}
+        })
+    );
+}
+
+#[test]
+fn a_computed_fields_session_argument_joins_what_is_said_of_its_function() {
+    let definition = json!({"function": "f", "session_argument": "claims"});
+    let converted = with_computed_field(
+        definition.clone(),
+        json!([{"function": "f", "permissions": [{"role": "u"}],
+            "configuration": {"exposed_as": "query", "session_argument": "hasura_session"}}]),
+    );
+    assert_eq!(converted.warnings, []);
+    assert_eq!(
+        converted.document["functions"],
+        json!({"public.f": {
+            "exposed_as": "query", "roles": ["u"], "session_argument": "claims"
+        }})
+    );
+
+    let converted = with_computed_field(
+        definition,
+        json!([{"function": "f", "configuration": {"session_argument": "caller"}}]),
+    );
+    assert_eq!(
+        converted.document["functions"],
+        json!({"public.f": {"session_argument": "caller"}})
+    );
+    assert_eq!(converted.warnings.len(), 1);
+    warned(
+        &converted.warnings,
+        "public.t computed_fields[c]",
+        "\"caller\" is kept, and \"claims\" is asked of the client",
+    );
+}
+
+#[test]
+fn backend_only_is_carried_on_every_write() {
+    let (given, warnings) = table(json!({
+        "insert_permissions": [{"role": "a", "permission": {
+            "check": {}, "columns": "*", "backend_only": true}}],
+        "update_permissions": [{"role": "a", "permission": {
+            "filter": {}, "columns": "*", "backend_only": true}}],
+        "delete_permissions": [{"role": "a", "permission": {
+            "filter": {}, "backend_only": true}}],
+    }));
+    assert_eq!(warnings, []);
+    for verb in ["insert", "update", "delete"] {
+        assert_eq!(given["permissions"]["a"][verb]["backend_only"], true);
+    }
 }
 
 #[test]

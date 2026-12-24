@@ -899,6 +899,7 @@ fn parse_routine_params(value: serde_json::Value) -> Vec<RoutineParam> {
                     .get("variadic")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                session: false,
             })
         })
         .collect()

@@ -277,6 +277,7 @@ impl GraphQLState {
         config: SchemaConfig,
     ) -> Result<Self, GraphQLError> {
         let schema_cache = with_something_in_every_table(schema_cache);
+        let schema_cache = crate::schema::with_session_arguments(schema_cache, &config.names);
         let unrestricted = unrestricted_view(&schema_cache, &config);
         let generated_schema = build_schema(&unrestricted, &config);
         let subscription_fields = if config.enable_subscriptions {
@@ -1178,11 +1179,29 @@ fn build_dynamic_schema(
                 ));
             }
         }
+        // A foreign key promises a row and a permission may keep it back:
+        // a project whose owner this role is not shown has no owner to give
+        // it. Declared non-null, that one absence failed the whole query
+        // ("non-null types require a return value"), where Hasura answers
+        // `owner: null`.
+        let may_be_withheld = |rel: &RelationshipField| {
+            let Some(role) = role else { return false };
+            let target = rel.relationship.foreign_table();
+            names
+                .permissions(&target.schema, &target.name, role)
+                .and_then(|granted| granted.select.as_ref())
+                .is_some_and(|select| match &select.filter {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::Object(filter) => !filter.is_empty(),
+                    _ => true,
+                })
+        };
         let table_obj = create_object_type(
             obj,
             relationships,
             generated.federation_entities.get(type_name),
             added,
+            &may_be_withheld,
         )
         .map_err(GraphQLError::SchemaGeneration)?;
         object_types.insert(type_name.clone(), table_obj);
@@ -2367,6 +2386,9 @@ fn create_object_type(
     // name of anything else on the type is an error: unlike a relationship,
     // nothing derived it, so there is no sensible loser to leave out.
     added: Vec<(String, String, Field)>,
+    // Whether the row at the end of a relationship may be one this schema's
+    // role is not shown.
+    may_be_withheld: &dyn Fn(&RelationshipField) -> bool,
 ) -> Result<Object, String> {
     let mut object = Object::new(&obj.name);
     let entity_is_shared = federation_entity.is_some_and(|entity| entity.shared);
@@ -2505,7 +2527,7 @@ fn create_object_type(
         }
         let field_type = if rel.is_list {
             TypeRef::named_nn_list_nn(&rel.target_type)
-        } else if always_present(rel, &obj.table) {
+        } else if always_present(rel, &obj.table) && !may_be_withheld(rel) {
             TypeRef::named_nn(&rel.target_type)
         } else {
             TypeRef::named(&rel.target_type)
@@ -7137,10 +7159,22 @@ async fn reread_returning(
             let Some(value) = map.get(&async_graphql::Name::new(column)) else {
                 return Ok(rows);
             };
+            // Cast to the key's own type: a `uuid` key comes back as text,
+            // and `uuid = text` is not a comparison PostgreSQL has -- the
+            // write failed, and was rolled back, for wanting its own row.
+            // Only a key that came back as text, as a comparison is cast
+            // anywhere else here.
+            let cast = match table.columns.get(column) {
+                Some(key) if value_to_json(value).is_string() => {
+                    format!("::{}", key.nominal_type)
+                }
+                _ => String::new(),
+            };
             parts.push(format!(
-                "{} = ${}",
+                "{} = ${}{}",
                 postrust_sql::escape_ident(column),
-                param_idx
+                param_idx,
+                cast
             ));
             values.push(value_to_json(value));
             param_idx += 1;
@@ -9221,7 +9255,15 @@ fn comparison_sql(
         // a JSON string, which is not the same text as `latest`. Binding the
         // bare string answered `invalid input syntax for type json`, so what
         // goes over the wire is the value as it is written in JSON.
+        //
+        // A document column compared with a document is the same: `meta:
+        // {_eq: {kind: "b"}}` went over as text with nothing to say it was
+        // more, and `jsonb = text` is no operator.
+        let whole_document = matches!(column_type, Some("json" | "jsonb"))
+            && matches!(op, "_eq" | "_neq" | "_gt" | "_gte" | "_lt" | "_lte")
+            && !operand.is_null();
         values.push(match op {
+            _ if whole_document => serde_json::Value::String(operand.to_string()),
             "_contains" | "_contained_in" => match operand {
                 serde_json::Value::String(_)
                 | serde_json::Value::Number(_)
@@ -9242,6 +9284,9 @@ fn comparison_sql(
         // name the type the operator needs; everything else names the
         // column's, which is the type it is being compared against.
         let cast = match op {
+            _ if whole_document => {
+                format!("::{}", column_type.expect("a column of a known type"))
+            }
             "_contains" | "_contained_in" => "::jsonb".to_string(),
             "_has_key" => "::text".to_string(),
             // Only where inference would otherwise pick text and be wrong. A
@@ -10475,9 +10520,7 @@ fn computed_session_argument(
         .find(|routine| routine.name == function.name)?
         .params
         .iter()
-        .find(|param| {
-            param.name == "hasura_session" && matches!(param.param_type.as_str(), "json" | "jsonb")
-        })
+        .find(|param| crate::schema::is_session_argument(param))
         .map(|param| param.name.clone())
 }
 
@@ -10514,10 +10557,7 @@ fn computed_arguments(
             routine
                 .params
                 .iter()
-                .find(|param| {
-                    param.name == "hasura_session"
-                        && matches!(param.param_type.as_str(), "json" | "jsonb")
-                })
+                .find(|param| crate::schema::is_session_argument(param))
                 .map(|param| param.name.clone())
         });
     if relationship.arguments.is_empty() && session.is_none() {
@@ -13192,7 +13232,8 @@ mod tests {
     fn test_create_object_type() {
         let table = create_test_table("users");
         let obj = TableObjectType::from_table(&table);
-        let _gql_obj = create_object_type(&obj, &[], None, Vec::new()).expect("the type builds");
+        let _gql_obj =
+            create_object_type(&obj, &[], None, Vec::new(), &|_| false).expect("the type builds");
     }
 
     #[test]

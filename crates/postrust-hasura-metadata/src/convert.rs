@@ -7,7 +7,9 @@
 //!
 //! Only names that differ from what the server derives on its own are written.
 //! Permissions are the exception, and are always written: nothing derives a
-//! permission, so one that is not in the document does not exist.
+//! permission, so one that is not in the document does not exist. Every
+//! tracked function is written too, if only as `{}`: with
+//! `PGRST_GRAPHQL_TRACKED_ONLY` the server serves those the document names.
 
 use crate::inherit::Inheritance;
 use crate::value::{list, name, object, qualified, says_something, text};
@@ -50,6 +52,11 @@ const NOT_CARRIED: &[(&str, &str)] = &[
     ("remote_schemas", "remote schemas are not converted"),
     ("cron_triggers", "cron triggers are not converted"),
 ];
+
+/// The session argument the server knows without being told. Any other has to
+/// be named in the document, or it is one more argument for a client to fill
+/// in, who may write any session there.
+const SESSION_ARGUMENT: &str = "hasura_session";
 
 /// Translate exported metadata (version 3, or the `{"metadata": ...}` wrapper
 /// an API reply puts around it) into the document.
@@ -117,7 +124,8 @@ pub fn convert(metadata: &Value, default_schema: &str) -> Result<Converted, Erro
         }
     }
 
-    let placed = out.functions(&functions);
+    let mut placed = out.functions(&functions);
+    out.session_arguments(&tables, &functions, &mut placed);
     let introspection_disabled: BTreeSet<&str> = object(metadata, "graphql_schema_introspection")
         .and_then(|options| options.get("disabled_for_roles"))
         .and_then(Value::as_array)
@@ -325,9 +333,16 @@ pub(crate) const PERMISSION_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "update",
-        &["columns", "filter", "check", "set", "validate_input"],
+        &[
+            "columns",
+            "filter",
+            "check",
+            "set",
+            "backend_only",
+            "validate_input",
+        ],
     ),
-    ("delete", &["filter", "validate_input"]),
+    ("delete", &["filter", "backend_only", "validate_input"]),
 ];
 
 /// Keys metadata may carry that Hasura itself discards, as `(verb, key)`.
@@ -655,7 +670,9 @@ impl Conversion<'_> {
     /// the table it returns; a mutation's is only ever granted by name.
     ///
     /// Whether `exposed_as` agrees with the volatility cannot be checked
-    /// without a database, so every one is written down.
+    /// without a database, so every one is written down. A function with
+    /// nothing to say about it is written down as `{}`, which says that it is
+    /// tracked.
     fn functions(&mut self, functions: &[&Value]) -> Map<String, Value> {
         let mut given: Map<String, Value> = Map::new();
         for entry in functions {
@@ -677,6 +694,8 @@ impl Conversion<'_> {
                     ("exposed_as", Some("query" | "mutation")) => {
                         placed.insert(option.clone(), value.clone());
                     }
+                    // See `session_arguments`.
+                    ("session_argument", Some(_)) => {}
                     _ if says_something(value) => self.warn(
                         format!("{key} configuration.{option}"),
                         "this server does not read it; the function is exposed without it",
@@ -710,10 +729,67 @@ impl Conversion<'_> {
                 self.inheritance.extend_callers(callers);
             }
         }
-        // A function nothing was actually said about is left out, for the same
-        // reason a derived name is.
-        given.retain(|_, placed| says_something(placed));
         given
+    }
+
+    /// Name the argument each function takes the session in, for a tracked
+    /// function and for one behind a computed field alike: the server looks
+    /// both up among the functions.
+    ///
+    /// One called [`SESSION_ARGUMENT`] is filled in whether or not it is
+    /// written down, so it is not, and it contradicts nothing.
+    fn session_arguments(
+        &mut self,
+        tables: &[&Value],
+        functions: &[&Value],
+        placed: &mut Map<String, Value>,
+    ) {
+        // Where it is said, about which function, and by what.
+        let mut said = Vec::new();
+        for entry in functions {
+            if let Some((schema, function)) = qualified(entry.get("function"), self.default_schema)
+            {
+                let key = format!("{schema}.{function}");
+                let at = format!("{key} configuration.session_argument");
+                said.push((at, key, entry.get("configuration")));
+            }
+        }
+        for entry in tables {
+            let Some((schema, table)) = qualified(entry.get("table"), self.default_schema) else {
+                continue;
+            };
+            for field in list(entry, "computed_fields") {
+                let definition = field.get("definition");
+                let function = definition.and_then(|definition| definition.get("function"));
+                if let Some((of, function)) = qualified(function, self.default_schema) {
+                    let field = name(field, "name").unwrap_or("?");
+                    let at = format!("{schema}.{table} computed_fields[{field}]");
+                    said.push((at, format!("{of}.{function}"), definition));
+                }
+            }
+        }
+
+        for (at, key, holder) in said {
+            let Some(argument) = holder
+                .and_then(|holder| name(holder, "session_argument"))
+                .filter(|argument| *argument != SESSION_ARGUMENT)
+            else {
+                continue;
+            };
+            let function = placed.entry(key.as_str()).or_insert_with(|| json!({}));
+            match name(function, "session_argument") {
+                None => function["session_argument"] = argument.into(),
+                Some(kept) if kept == argument => {}
+                Some(kept) => {
+                    let message = format!(
+                        "names \"{argument}\" as the session argument of {key}, which is \
+                         already \"{kept}\"; \"{kept}\" is kept, and \"{argument}\" is asked of \
+                         the client, who may write any session in it"
+                    );
+                    self.warn(at, message);
+                }
+            }
+        }
     }
 }
 

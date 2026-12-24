@@ -10,6 +10,7 @@
 //! python scripts/hasura-names.py --file $F/export/permissions.yaml > $F/expected/permissions.json
 //! python scripts/hasura-names.py --file $F/export/root_fields.yaml > $F/expected/root_fields.json
 //! python scripts/hasura-names.py --file $F/export/version2.json > $F/expected/version2.json
+//! python scripts/hasura-names.py --file $F/real-hasura/metadata.json > $F/expected/real_hasura.json
 //! python scripts/hasura-names.py --metadata-dir $F/directory > $F/expected/directory.json
 //! python scripts/hasura-names.py --commands $F/commands/1_schema.yaml \
 //!     $F/commands/2_changes.yaml > $F/expected/commands.json
@@ -124,6 +125,52 @@ fn a_version_2_export() {
     agrees(&metadata, "version2");
 }
 
+/// What a running Hasura exported, rather than what someone thought it would.
+/// Every warning is about something the server truly does not do; see the
+/// fixture's README for each.
+#[test]
+fn an_export_a_running_hasura_made() {
+    let metadata = source::from_export(&fixture("real-hasura/metadata.json")).unwrap();
+    let converted = agrees(&metadata, "real_hasura");
+    let said: Vec<(&str, bool)> = converted
+        .warnings
+        .iter()
+        .map(|w| (w.at.as_str(), w.message.contains("stricter than Hasura")))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            // Columns only one parent grants, in rows only the other admits.
+            ("public.account select_permissions[emp_boss]", true),
+            ("public.account select_permissions[chief]", true),
+            ("public.project select_permissions[user_viewer]", true),
+            ("public.task select_permissions[user_viewer]", true),
+            ("public.task select_permissions[chief]", true),
+        ]
+    );
+
+    let names = NameOverrides::parse(&converted.document.to_string()).unwrap();
+    let mut sessions: Vec<_> = names.session_arguments().collect();
+    sessions.sort_unstable();
+    assert_eq!(
+        sessions,
+        [
+            ("public", "account_relation", "claims"),
+            ("public", "claimed_tasks", "claims"),
+        ]
+    );
+    // Tracked, with nothing else to say about it.
+    assert!(names.tracks_function("public", "search_projects"));
+    assert!(!names.tracks_function("public", "untracked_projects"));
+    // The second inherits all three from the first.
+    for role in ["backend", "backend_quiet"] {
+        let granted = names.permissions("public", "tenant", role).unwrap();
+        assert!(granted.insert.as_ref().unwrap().backend_only, "{role}");
+        assert!(granted.update.as_ref().unwrap().backend_only, "{role}");
+        assert!(granted.delete.as_ref().unwrap().backend_only, "{role}");
+    }
+}
+
 #[test]
 fn a_metadata_directory() {
     let reading = source::from_directory(&fixture("directory")).unwrap();
@@ -182,6 +229,7 @@ fn the_expected_files_are_what_the_script_prints() {
         ("permissions", "--file", vec!["export/permissions.yaml"]),
         ("root_fields", "--file", vec!["export/root_fields.yaml"]),
         ("version2", "--file", vec!["export/version2.json"]),
+        ("real_hasura", "--file", vec!["real-hasura/metadata.json"]),
         ("directory", "--metadata-dir", vec!["directory"]),
         (
             "commands",

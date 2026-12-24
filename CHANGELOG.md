@@ -7,6 +7,39 @@ releases are described by their tags and the pull requests behind them.
 
 ### Security
 
+- **A function's session argument is the server's, whatever it is called.**
+  Hasura's `session_argument` may name any `json` argument. Only one called
+  `hasura_session` was filled from the caller's session; any other was an
+  argument of the GraphQL field, so a client could write there the session
+  the function trusts and be answered as another user. It affected servers
+  given Hasura metadata that sets `session_argument` to another name on a
+  tracked function or a computed field, in every release that reads such
+  metadata, up to 4.0.0; the role's own row filter still applied to what
+  came back. The document now carries the name
+  (`functions["schema.fn"].session_argument`), both converters write it,
+  and the argument is filled by the server and absent from the schema.
+  **Convert Hasura metadata again** to pick it up.
+- **`backend_only` is read on an update and a delete permission.** It was
+  read on an insert alone, so a role's backend-only update or delete was
+  open to any caller speaking as that role, without the admin secret. The
+  converters warned of it and strict mode refused to start. It affected
+  servers with a permission document converted from Hasura metadata using
+  the flag on those writes, up to 4.0.0.
+- **The computed field of a table a role cannot read is not a root field.**
+  A function taking a table's row was recognised as that table's computed
+  field only among the tables a role's schema shows, so for a role with no
+  permission on the table it was served as a query field whose argument is
+  a row the client writes out. The rows it returned were still filtered by
+  the role's permission on their own table.
+- **`PGRST_GRAPHQL_TRACKED_ONLY` covers functions, and roles.** A function
+  returning rows of a table is served to every role that may read that
+  table, tracked in Hasura or not; with the setting on, only a function the
+  document names under `functions` is served, to a role as to an
+  administrator. A document converted before this release names only the
+  functions something was said about: convert it again before relying on
+  the setting. Without the setting nothing changes, and
+  [configuration.md](docs/configuration.md) now says what is served.
+
 - **A PEM block as the JWT secret is refused at start-up.** A PEM public key
   or certificate in `PGRST_JWT_SECRET` -- the form Hasura's `key` takes --
   was used as an HS256 secret, so anyone holding the public key could sign a
@@ -305,6 +338,20 @@ releases are described by their tags and the pull requests behind them.
   conflict is governed by the update permission.
 
 ### Fixed
+
+- **A write to a table with a `uuid` key is answered.** Where the written
+  rows are read again -- a `returning` with a relationship or a computed
+  field, or a table with a renamed column -- the key was compared as text,
+  `uuid = text` is not a comparison PostgreSQL has, and the write was rolled
+  back.
+- **A `json` or `jsonb` column can be compared with a document.**
+  `where: {meta: {_eq: {kind: "b"}}}` answered `operator does not exist:
+  jsonb = text`.
+- **A parent row a role is not shown is `null`.** A to-one relationship over
+  a `NOT NULL` foreign key was declared non-null, so one row whose parent
+  the role's permission keeps back failed the whole query with "non-null
+  types require a return value". It is nullable in the schema of a role
+  whose select permission on the parent has a filter, as Hasura answers it.
 
 - **A number sent after a number of another kind is the number stored.** The
   same statement sent on one connection with a whole number and then a
