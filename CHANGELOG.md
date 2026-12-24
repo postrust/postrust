@@ -75,6 +75,11 @@ releases are described by their tags and the pull requests behind them.
   well. The fields joined on are asked of the remote whether or not the
   client selects them, and are not in the client's answer. One query per
   object; no `_aggregate` field.
+- **Metadata converters read the allowlist from commands**
+  (`create_query_collection`, `add_query_to_collection`,
+  `add_collection_to_allowlist` and those that take away), and the Python
+  script refuses input that is not metadata instead of printing an empty
+  document.
 - **Plugins: a `rows_field` below a mutation reads in the mutation's
   transaction**, so it sees what was written and takes no second connection.
 - **Actions: an inherited role has the actions of its roles** when read

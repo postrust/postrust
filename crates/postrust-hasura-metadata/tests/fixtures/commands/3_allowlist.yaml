@@ -1,0 +1,62 @@
+# Query collections and the allowlist, as commands: what is taken away is
+# folded as well as what is added.
+- type: bulk
+  args:
+    - type: pg_track_table
+      args:
+        table: {schema: public, name: note}
+    - type: create_query_collection
+      args:
+        name: app
+        definition:
+          queries:
+            - name: notes
+              query: "query { note { id } }"
+            - name: gone
+              query: "query { note { body } }"
+    - type: add_query_to_collection
+      args:
+        collection_name: app
+        query_name: one
+        query: "query ($id: Int!) { note_by_pk(id: $id) { id } }"
+    - type: drop_query_from_collection
+      args:
+        collection_name: app
+        query_name: gone
+    - type: create_query_collection
+      args:
+        name: staff
+        definition:
+          queries:
+            - name: all
+              query: "query { note { id body } }"
+    - type: create_query_collection
+      args:
+        name: dropped
+        definition:
+          queries:
+            - name: any
+              query: "query { note { __typename } }"
+    - type: add_collection_to_allowlist
+      args:
+        collection: app
+    - type: add_collection_to_allowlist
+      args:
+        collection: staff
+        scope: {global: true}
+    - type: update_scope_of_collection_in_allowlist
+      args:
+        collection: staff
+        scope: {global: false, roles: [editor]}
+    - type: add_collection_to_allowlist
+      args:
+        collection: dropped
+    - type: drop_query_collection
+      args:
+        collection: dropped
+        cascade: true
+    - type: add_query_to_collection
+      args:
+        collection_name: nowhere
+        query_name: lost
+        query: "query { note { id } }"

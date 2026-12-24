@@ -971,7 +971,9 @@ It converts names, descriptions, function placement,
 [permissions](#what-each-role-may-do), inherited roles and
 [the allowlist](#the-allowlist), which is taken from `query_collections` and
 `allowlist` in an export and from `query_collections.yaml` and `allow_list.yaml`
-in a metadata directory. Commands that build an allowlist are not read. Actions,
+in a metadata directory, and from the commands that make collections and
+allow them (`create_query_collection`, `add_collection_to_allowlist` and the
+rest). The script refuses a file that is not metadata, as the crate does. Actions,
 remote schemas and event triggers are not converted, and neither is the
 tracked-table list as such: a tracked table is written down only as something
 that has permissions.

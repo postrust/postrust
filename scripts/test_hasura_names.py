@@ -131,6 +131,22 @@ class HasuraNames(unittest.TestCase):
             self.assertEqual((status, printed), (1, ""), inherited)
             self.assertTrue(notes[-1].startswith(error), notes)
 
+    def test_what_is_not_metadata_is_refused(self):
+        for metadata in ([], {"error": "no"}, {"version": 9, "sources": []}, "text"):
+            status, printed, notes = self.convert(metadata)
+            self.assertEqual((status, printed), (1, ""), metadata)
+            self.assertTrue(notes[0].startswith("error: not Hasura metadata"), notes)
+        status, printed, _ = self.convert({"version": 3, "sources": []})
+        self.assertEqual((status, json.loads(printed)), (0, {}))
+
+    def test_allowlist_from_commands(self):
+        notes = self.assert_expected(
+            "allowlist_commands", "--commands", "commands/3_allowlist.yaml")
+        self.assert_notes(notes, [
+            "add_query_to_collection: the collection it names was not created",
+            "no table grants any role anything",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

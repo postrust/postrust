@@ -18,8 +18,9 @@
 //! - **Inherited roles.** [`convert`](crate::convert()) resolves them into
 //!   ordinary permissions, whichever source they came from, and
 //!   [`from_commands`] applies `add_inherited_role` and `drop_inherited_role`.
-//!   The script ignores all of it, and its document says nothing about such a
-//!   role. The two agree on metadata with no inherited roles.
+//!   The script does the same.
+//! - **The allowlist.** [`from_commands`] folds the commands about query
+//!   collections and the allowlist, those that take away included.
 
 use crate::convert::Warning;
 use crate::value::{list, name, qualified, says_something, text};
@@ -392,6 +393,8 @@ pub fn from_commands<P: AsRef<Path>>(paths: &[P], default_schema: &str) -> Resul
         functions: Keyed::default(),
         introspection_disabled: Vec::new(),
         inherited_roles: Vec::new(),
+        collections: Vec::new(),
+        allowlist: Vec::new(),
         warnings: Vec::new(),
     };
     for path in paths {
@@ -413,6 +416,12 @@ pub fn from_commands<P: AsRef<Path>>(paths: &[P], default_schema: &str) -> Resul
     }
     if !fold.inherited_roles.is_empty() {
         metadata["inherited_roles"] = json!(fold.inherited_roles);
+    }
+    if !fold.collections.is_empty() {
+        metadata["query_collections"] = json!(fold.collections);
+    }
+    if !fold.allowlist.is_empty() {
+        metadata["allowlist"] = json!(fold.allowlist);
     }
     Ok(Reading {
         metadata,
@@ -456,10 +465,75 @@ struct Fold<'a> {
     functions: Keyed,
     introspection_disabled: Vec<Value>,
     inherited_roles: Vec<Value>,
+    /// As an export has them: `{name, definition: {queries}}`.
+    collections: Vec<Value>,
+    /// As an export has it: `{collection, scope}`.
+    allowlist: Vec<Value>,
     warnings: Vec<Warning>,
 }
 
 impl Fold<'_> {
+    /// The commands about query collections and the allowlist. These are
+    /// folded whole, the ones that take away included: a query that was
+    /// dropped and stayed allowed would be one more than Hasura runs.
+    fn collection(&mut self, kind: &str, given: &Value) -> bool {
+        let is = |entry: &Value, key: &str, name: Option<&Value>| {
+            name.is_some() && entry.get(key) == name
+        };
+        match kind {
+            "create_query_collection" => {
+                let name = given.get("name");
+                self.collections.retain(|entry| !is(entry, "name", name));
+                self.collections.push(given.clone());
+            }
+            "drop_query_collection" => {
+                // Hasura refuses this while the collection is allowed, unless
+                // it is told to cascade; either way it is allowed no longer.
+                let name = given.get("collection");
+                self.collections.retain(|entry| !is(entry, "name", name));
+                self.allowlist
+                    .retain(|entry| !is(entry, "collection", name));
+            }
+            "add_query_to_collection" | "drop_query_from_collection" => {
+                let name = given.get("collection_name");
+                let query = given.get("query_name");
+                let Some(queries) = self
+                    .collections
+                    .iter_mut()
+                    .find(|entry| is(entry, "name", name))
+                    .and_then(|entry| entry.get_mut("definition"))
+                    .and_then(|definition| definition.get_mut("queries"))
+                    .and_then(Value::as_array_mut)
+                else {
+                    self.warnings.push(Warning {
+                        at: kind.to_string(),
+                        message: "the collection it names was not created by these commands, \
+                                  so it changes nothing"
+                            .to_string(),
+                    });
+                    return true;
+                };
+                queries.retain(|entry| !is(entry, "name", query));
+                if kind == "add_query_to_collection" {
+                    queries.push(json!({"name": query, "query": given.get("query")}));
+                }
+            }
+            "add_collection_to_allowlist" | "update_scope_of_collection_in_allowlist" => {
+                let name = given.get("collection");
+                self.allowlist
+                    .retain(|entry| !is(entry, "collection", name));
+                self.allowlist.push(given.clone());
+            }
+            "drop_collection_from_allowlist" => {
+                let name = given.get("collection");
+                self.allowlist
+                    .retain(|entry| !is(entry, "collection", name));
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn document(&mut self, document: &Value) {
         match document {
             Value::Array(items) => items.iter().for_each(|item| self.document(item)),
@@ -516,6 +590,9 @@ impl Fold<'_> {
         if kind == "set_graphql_schema_introspection_options" {
             self.introspection_disabled
                 .extend_from_slice(list(given, "disabled_for_roles"));
+            return;
+        }
+        if self.collection(kind, given) {
             return;
         }
         if matches!(kind, "add_inherited_role" | "drop_inherited_role") {

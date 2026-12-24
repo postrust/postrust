@@ -134,6 +134,24 @@ def sections_from_document(document):
     return document.get("metadata", document)
 
 
+def check_shape(document):
+    """Refuse what is not metadata.
+
+    The document made from nothing is empty, and an empty document has no
+    permission layer. So an error reply saved to a file, or a list where a
+    mapping belongs, must not be read as metadata with nothing in it.
+    """
+    metadata = document.get("metadata", document) if isinstance(document, dict) else document
+    if not isinstance(metadata, dict):
+        die(f"not Hasura metadata this script can read: the metadata is not an object")
+    if "version" in metadata:
+        version = metadata["version"]
+        if isinstance(version, bool) or version not in (1, 2, 3):
+            die(f"not Hasura metadata this script can read: version {json.dumps(version)}")
+    elif not any(key in metadata for key in ("sources", "tables", "functions")):
+        die('not Hasura metadata this script can read: it has no "version", "sources" or "tables"')
+
+
 def tables_from_document(document):
     """Walk an exported document, whichever version it is."""
     tables = []
@@ -169,6 +187,49 @@ def tables_from_commands(paths):
     functions = []
     introspection_disabled = []
     inherited_roles = []
+    # As an export has them: `{name, definition: {queries}}` and
+    # `{collection, scope}`.
+    collections = []
+    allowlist = []
+
+    def without(entries, key, name):
+        return [entry for entry in entries
+                if name is None or value_of(entry, key) != name]
+
+    def collection_command(kind, given):
+        """The commands about query collections and the allowlist. Folded
+        whole, those that take away included: a query that was dropped and
+        stayed allowed would be one more than Hasura runs."""
+        nonlocal collections, allowlist
+        if kind == "create_query_collection":
+            collections = without(collections, "name", value_of(given, "name"))
+            collections.append(given)
+        elif kind == "drop_query_collection":
+            name = value_of(given, "collection")
+            collections = without(collections, "name", name)
+            allowlist = without(allowlist, "collection", name)
+        elif kind in ("add_query_to_collection", "drop_query_from_collection"):
+            name = value_of(given, "collection_name")
+            query = value_of(given, "query_name")
+            found = next((entry for entry in collections
+                          if name is not None and value_of(entry, "name") == name), None)
+            queries = value_of(value_of(found, "definition"), "queries")
+            if not isinstance(queries, list):
+                print(f"note: {kind}: the collection it names was not created by "
+                      f"these commands, so it changes nothing", file=sys.stderr)
+                return True
+            queries[:] = without(queries, "name", query)
+            if kind == "add_query_to_collection":
+                queries.append({"name": query, "query": value_of(given, "query")})
+        elif kind in ("add_collection_to_allowlist",
+                      "update_scope_of_collection_in_allowlist"):
+            allowlist = without(allowlist, "collection", value_of(given, "collection"))
+            allowlist.append(given)
+        elif kind == "drop_collection_from_allowlist":
+            allowlist = without(allowlist, "collection", value_of(given, "collection"))
+        else:
+            return False
+        return True
 
     def entry_for(table):
         schema, name = qualified(table)
@@ -195,6 +256,8 @@ def tables_from_commands(paths):
             kind = (command.get("type") or "")
             if kind.startswith("pg_"):
                 kind = kind[len("pg_"):]
+            if collection_command(kind, command.get("args")):
+                continue
             # About roles alone. Adding one that is there replaces it.
             if kind in ("add_inherited_role", "drop_inherited_role"):
                 definition = command.get("args")
@@ -276,7 +339,8 @@ def tables_from_commands(paths):
                 if "is_enum" in args:
                     entry["is_enum"] = bool(args["is_enum"])
 
-    return list(entries.values()), functions, introspection_disabled, inherited_roles
+    return (list(entries.values()), functions, introspection_disabled, inherited_roles,
+            collections, allowlist)
 
 
 def value_of(of, key):
@@ -1233,13 +1297,18 @@ def main():
     introspection_disabled = []
     if args.url:
         document = export_from_engine(args.url, args.admin_secret)
+        check_shape(document)
         tables, functions = tables_from_document(document)
         metadata = sections_from_document(document)
     elif args.commands:
-        tables, functions, introspection_disabled, inherited_roles = (
+        tables, functions, introspection_disabled, inherited_roles, collections, allowed = (
             tables_from_commands(args.commands)
         )
-        metadata = {"inherited_roles": inherited_roles}
+        metadata = {
+            "inherited_roles": inherited_roles,
+            "query_collections": collections,
+            "allowlist": allowed,
+        }
     elif args.metadata_dir:
         tables, functions = tables_from_metadata_dir(args.metadata_dir)
         metadata = sections_from_metadata_dir(args.metadata_dir)
@@ -1250,6 +1319,7 @@ def main():
             document = json.loads(head)
         except json.JSONDecodeError:
             document = load_yaml(args.file)
+        check_shape(document)
         tables, functions = tables_from_document(document)
         metadata = sections_from_document(document)
 

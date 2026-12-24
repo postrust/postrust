@@ -149,6 +149,17 @@ fn commands_applied_in_order() {
 }
 
 #[test]
+fn the_allowlist_from_commands() {
+    let commands =
+        source::from_commands(&[fixture("commands/3_allowlist.yaml")], "public").unwrap();
+    let places: Vec<&str> = commands.warnings.iter().map(|w| w.at.as_str()).collect();
+    assert_eq!(places, ["add_query_to_collection"]);
+    let converted = agrees(&commands.metadata, "allowlist_commands");
+    // The one table has no permissions, which is said.
+    assert_eq!(self::places(&converted), ["tables"]);
+}
+
+#[test]
 #[ignore = "needs Python 3 with PyYAML"]
 fn the_expected_files_are_what_the_script_prints() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/hasura-names.py");
@@ -162,6 +173,11 @@ fn the_expected_files_are_what_the_script_prints() {
             "commands",
             "--commands",
             vec!["commands/1_schema.yaml", "commands/2_changes.yaml"],
+        ),
+        (
+            "allowlist_commands",
+            "--commands",
+            vec!["commands/3_allowlist.yaml"],
         ),
     ] {
         let output = Command::new("python")
