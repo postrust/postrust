@@ -2801,6 +2801,8 @@ dependencies = [
  "axum",
  "chrono",
  "indexmap",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "postrust-auth",
  "postrust-core",
  "postrust-server",
@@ -2814,6 +2816,30 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "postrust-audit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "http",
+ "jsonwebtoken 9.3.1",
+ "postrust-core",
+ "postrust-server",
+ "postrust-sql",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "url",
  "uuid",
 ]
 
@@ -2889,6 +2915,8 @@ dependencies = [
  "chrono",
  "croner",
  "jsonwebtoken 9.3.1",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "postrust-auth",
  "postrust-core",
  "postrust-server",

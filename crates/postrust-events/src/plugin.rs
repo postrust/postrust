@@ -2,7 +2,8 @@
 
 use crate::admin;
 use crate::config::{ConfigError, EventTrigger};
-use crate::delivery;
+use crate::delivery::Kind;
+use crate::metrics;
 use crate::preflight;
 use crate::retention::{self, Retention};
 use crate::schedule::CronTrigger;
@@ -279,6 +280,8 @@ impl Plugin for EventTriggers {
     }
 
     fn init<'a>(&'a self, ctx: &'a PluginContext) -> Init<'a> {
+        // Here and not in `new`, which may well run before there is a meter.
+        metrics::start();
         Box::pin(preflight::check(
             &ctx.state.pool,
             &self.triggers,
@@ -295,15 +298,17 @@ impl Plugin for EventTriggers {
         let events = self.names().into_iter();
         let cron = self.cron.iter().map(|trigger| trigger.name.clone());
         let one_off = self.one_off.iter().map(|_| String::new());
-        let queues = events
-            .map(|name| (&delivery::EVENTS, name))
-            .chain(cron.chain(one_off).map(|name| (&delivery::SCHEDULED, name)))
+        let queues: Vec<(Kind, String)> = events
+            .map(|name| (Kind::Event, name))
+            .chain(cron.map(|name| (Kind::Cron, name)))
+            .chain(one_off.map(|name| (Kind::OneOff, name)))
             .collect();
+        let count = metrics::watch(pool.clone(), queues.clone());
         let clean = retention::run(pool, queues, self.retention);
         Some(Box::pin(async move {
             // Each ends when the pool is closed, or at once when there is
             // nothing for it to do.
-            tokio::join!(deliver, schedule, clean);
+            tokio::join!(deliver, schedule, clean, count);
         }))
     }
 }

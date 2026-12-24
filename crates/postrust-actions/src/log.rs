@@ -219,15 +219,45 @@ pub(crate) async fn settle(
 
 /// Give the calls whose worker is gone the error `errors`, of whichever action
 /// they are: that nobody will settle one does not depend on who looks.
-pub(crate) async fn abandon(pool: &PgPool, errors: &Json) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
+pub(crate) async fn abandon(
+    pool: &PgPool,
+    errors: &Json,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
         "UPDATE postrust.action_log
          SET status = 'error', errors = $1::json, request_headers = NULL,
              locked_until = NULL, settled_at = now()
          WHERE status = 'processing' AND locked_until < now()
-         RETURNING id",
+         RETURNING id, action_name",
     )
     .bind(errors.to_string())
+    .fetch_all(pool)
+    .await
+}
+
+/// How many calls each of `actions` has that wait to be made, up to `at_most`.
+///
+/// Read from the partial index that claiming uses, which has waiting calls
+/// only; the order is the index's, and is what has the planner use it.
+#[cfg(feature = "otel")]
+pub(crate) async fn waiting(
+    pool: &PgPool,
+    actions: &[String],
+    at_most: i64,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT name, (
+             SELECT count(*) FROM (
+                 SELECT FROM postrust.action_log
+                 WHERE action_name = name AND status = 'created'
+                 ORDER BY created_at
+                 LIMIT $2
+             ) AS waiting
+         )
+         FROM unnest($1::text[]) AS name",
+    )
+    .bind(actions)
+    .bind(at_most)
     .fetch_all(pool)
     .await
 }

@@ -6,7 +6,8 @@
 //! time. Order across rows is not promised; Hasura makes the same choice.
 
 use crate::config::{self, ConfigError, EventTrigger};
-use crate::delivery::{self, lease, Claimed, Queue, Statements, Target};
+use crate::delivery::{self, lease, Claimed, Kind, Queue, Target};
+use crate::metrics;
 use crate::outbound;
 use crate::payload::Event;
 use chrono::{DateTime, Utc};
@@ -71,6 +72,8 @@ impl Worker {
             info!("No event triggers configured, so no events to deliver");
             return;
         }
+        // For a worker that runs without the plugin.
+        metrics::start();
 
         let mut wakes = HashMap::with_capacity(self.queues.len());
         // Aborts what it holds when it is dropped, so the loops end with this.
@@ -147,8 +150,8 @@ impl Queue for EventQueue {
         &self.name
     }
 
-    fn statements(&self) -> &'static Statements {
-        &delivery::EVENTS
+    fn kind(&self) -> Kind {
+        Kind::Event
     }
 
     async fn claim(&self, pool: &PgPool, limit: usize) -> Result<Vec<Claimed>, sqlx::Error> {

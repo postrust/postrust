@@ -291,6 +291,61 @@ The time counts from the delivery, or from the last attempt of a dead event, and
 
 Every attempt that fails, every event given up on and every cleanup that deleted something is logged through `tracing`, with the fields `trigger`, `event_id`, `attempt` and `status`. Deliveries are logged at debug.
 
+## Metrics
+
+With the cargo feature `otel` this crate records metrics through OpenTelemetry's global meter, so they are exported with [the server's own](../../docs/observability.md#metrics): over OTLP, and as Prometheus text at `/metrics` on the admin router. The feature is off by default, and without it nothing is measured and OpenTelemetry is not compiled in. It turns on `otel` of `postrust-server` too.
+
+```toml
+postrust-events = { version = "0.1", features = ["otel"] }
+```
+
+**Call `init_metrics` before `Builder::build`.** An instrument belongs to the meter provider there was when it was made, and this crate makes its own while the application is built. Built first, it never records anything, and nothing says so.
+
+```rust,no_run
+use postrust_server::{custom, Builder, Host};
+
+# #[cfg(feature = "otel")]
+async fn start(plugin: postrust_events::EventTriggers) -> anyhow::Result<postrust_server::App> {
+    let config = postrust_core::AppConfig::try_from_env()?;
+    // First. True is for `/metrics`; OTLP is on where the environment says so.
+    postrust_server::otel::init_metrics(true);
+    let app = Builder::new(config, Host::SERVER).plugin(plugin).build().await?;
+
+    // `/metrics` is on the admin router, which is yours to serve, on a port of
+    // its own.
+    let admin = custom::admin_router().with_state(app.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3001").await?;
+    tokio::spawn(async move { axum::serve(listener, admin).await });
+    Ok(app)
+}
+# fn main() {}
+```
+
+A meter provider of your own, set with `opentelemetry::global::set_meter_provider` before the application is built, does as well, if it is of the same `opentelemetry` version (0.33).
+
+| Metric | In Prometheus | Type, unit | Labels |
+|---|---|---|---|
+| `postrust.events.deliveries` | `postrust_events_deliveries_total` | counter, `{delivery}` | `kind`, `trigger`, `outcome` |
+| `postrust.events.delivery.duration` | `postrust_events_delivery_duration_seconds` | histogram, `s` | `kind`, `trigger`, `outcome` |
+| `postrust.events.backlog` | `postrust_events_backlog` | gauge, `{event}` | `kind`, `trigger` |
+| `postrust.events.deleted` | `postrust_events_deleted_total` | counter, `{event}` | `kind`, `trigger`, `status` (`delivered`, `dead`, `cancelled`) |
+| `postrust.events.manual_invocations` | `postrust_events_manual_invocations_total` | counter, `{invocation}` | `trigger` |
+
+`kind` is `event`, `cron` or `scheduled`, which is a one-off event and has no `trigger`. No label holds an event's id, a URL, a status code or anything a webhook said, so there are as many series as your configuration has triggers, times the outcomes.
+
+| `outcome` | |
+|---|---|
+| `delivered` | Answered with a 2xx |
+| `retried` | Failed, and will be tried again |
+| `dead` | Given up on: out of retries, a request that could not be made, or a scheduled delivery past its tolerance |
+| `unrecorded` | The attempt was made and the outbox does not have it, because the database failed or the row was no longer this server's. The event may be delivered again |
+
+- **Deliveries are attempts**: an event delivered at the third is two `retried` and one `delivered`.
+- **The duration** is from sending the request to the end of what is read of the answer. An attempt that sent nothing has none.
+- **The backlog** of an event trigger is every event not settled yet, one waiting for its next attempt included. That of a cron trigger, and of one-off events, is what is due now: a cron trigger always has its next 100 occurrences written down. Every server reports the backlog of the database they share, so take the `max` over servers and not the `sum`.
+- **What the backlog costs**: one query on the index that claiming uses, every 15 seconds and never in a scrape, and only while the metrics are being read (within the last 5 minutes). So the first scrape has no backlog, a figure is up to 15 seconds old, and one that could not be renewed for a minute is left out. It stops counting at 100000 for each trigger, which then means "at least". It is counted by the plugin, not by a `Worker` run on its own.
+- **Deletions** are retention's only.
+
 ## The webhook sees the whole token
 
 `event.session_variables` holds Hasura's session variables for a write made over GraphQL. For one made over REST it holds **every claim of the verified token**: `sub`, `email`, `exp` and whatever private claims the issuer adds. The signature is not in it, so a webhook cannot act as the user, but it reads everything the token says about them. The same document is kept in `postrust.event_log` and in the log of every attempt.

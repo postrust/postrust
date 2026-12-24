@@ -86,6 +86,14 @@
 //! repeats the URL, a header or what a variable held as it was sent has it
 //! masked, unless it is shorter than 8 bytes.
 //!
+//! # What is measured
+//!
+//! With the `otel` feature, deliveries, how long they took, the backlog,
+//! deletions and events made by hand, through OpenTelemetry's global meter. Call
+//! `postrust_server::otel::init_metrics` before building the application: what
+//! is built without a meter provider in place is never measured. The README
+//! lists the metrics.
+//!
 //! # What is an event
 //!
 //! An update that changes nothing is not an event. See
@@ -113,6 +121,11 @@ mod admin;
 pub mod config;
 mod delivery;
 pub mod metadata;
+#[cfg(feature = "otel")]
+mod metrics;
+#[cfg(not(feature = "otel"))]
+#[path = "metrics_off.rs"]
+mod metrics;
 mod outbound;
 pub mod payload;
 mod plugin;

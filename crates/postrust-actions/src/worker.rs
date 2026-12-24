@@ -13,6 +13,7 @@
 
 use crate::headers;
 use crate::log::{self, Claimed, Room};
+use crate::metrics::{self, Call};
 use crate::plugin::{stored_error, Bound};
 use serde_json::{json, Value as Json};
 use sqlx::PgPool;
@@ -65,7 +66,11 @@ pub(crate) async fn run(pool: PgPool, actions: Vec<Arc<Bound>>, keep: Option<Dur
         .iter()
         .map(|action| action.config.name.clone())
         .collect();
-    tokio::join!(call_all(&pool, actions), clean_up(&pool, &names, keep));
+    tokio::join!(
+        call_all(&pool, actions),
+        clean_up(&pool, &names, keep),
+        metrics::watch(&pool, &names)
+    );
 }
 
 async fn call_all(pool: &PgPool, actions: Vec<Arc<Bound>>) {
@@ -82,7 +87,7 @@ async fn call_all(pool: &PgPool, actions: Vec<Arc<Bound>>) {
     loop {
         if abandon_at <= Instant::now() {
             abandon_at = Instant::now() + ABANDON_EVERY;
-            abandon(pool).await;
+            abandon(pool, &queues).await;
         }
         let room: Vec<Room<'_>> = queues
             .values()
@@ -167,6 +172,7 @@ async fn make(pool: &PgPool, action: &Bound, claimed: Claimed) {
 async fn call(action: &Bound, claimed: Claimed) -> Result<Json, Json> {
     let config = &action.config;
     let unusable = |e: String| {
+        Call::start(config).not_sent();
         error!(action = %config.name, id = %claimed.id, "A stored call cannot be made: {e}");
         let message = format!("action {:?}: its stored call cannot be read", config.name);
         stored_error(&message, None)
@@ -196,16 +202,17 @@ async fn call(action: &Bound, claimed: Claimed) -> Result<Json, Json> {
         .map_err(|refusal| stored_error(&refusal.message, refusal.extensions.as_ref()))
 }
 
-async fn abandon(pool: &PgPool) {
+async fn abandon(pool: &PgPool, queues: &HashMap<String, Queue>) {
     let errors = stored_error(
         "the server stopped while the action's handler was being called: \
          whether the handler did its work is not known",
         None,
     );
     match log::abandon(pool, &errors).await {
-        Ok(ids) => {
-            for id in ids {
-                error!(%id, "Gave up on a call of an asynchronous action whose server is gone");
+        Ok(abandoned) => {
+            for (id, action) in abandoned {
+                metrics::abandoned(queues.contains_key(&action).then_some(action.as_str()));
+                error!(action, %id, "Gave up on a call of an asynchronous action whose server is gone");
             }
         }
         // The claim that follows says it, or ends this.

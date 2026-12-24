@@ -711,6 +711,7 @@ async fn invoke(
     wake(&mut tx, &trigger).await?;
     tx.commit().await?;
 
+    crate::metrics::invoked(&trigger);
     info!(%trigger, event_id = %id, "Event trigger invoked by an administrator");
     Ok((StatusCode::CREATED, Json(json!({"event_id": id}))).into_response())
 }

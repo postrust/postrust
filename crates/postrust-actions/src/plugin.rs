@@ -1,12 +1,13 @@
 //! The plugin a binary adds, and the fields it adds to a schema.
 
 use crate::answer;
-use crate::client::{self, Endpoint, Failure};
+use crate::client::{self, Direction, Endpoint, Failure};
 use crate::config::{Action, ActionKind, ConfigError, Resolved};
 use crate::custom::TableRelationship;
 use crate::custom::{CustomType, FieldDef, Kind, Types, RESULT_ID};
 use crate::headers;
 use crate::log;
+use crate::metrics::{self, Call, Outcome};
 use crate::payload::{self, Operation};
 use crate::preflight;
 use crate::worker;
@@ -197,6 +198,9 @@ impl Plugin for Actions {
     }
 
     fn init<'a>(&'a self, ctx: &'a PluginContext) -> Init<'a> {
+        // Here and not in `new`, which may well run before there is a meter.
+        // Also on a host that runs no background work.
+        metrics::start();
         Box::pin(async move {
             match self.asynchronous().is_empty() {
                 true => Ok(()),
@@ -376,12 +380,15 @@ impl Bound {
         headers: HeaderMap,
     ) -> Result<(Json, Vec<HeaderValue>), Refusal> {
         let name = self.config.name.as_str();
+        let call = Call::start(&self.config);
         let message = match self.endpoint.call(payload, headers).await {
             Ok((value, cookies)) => {
                 let output = &self.resolved.output;
                 let Err(e) = answer::check(&self.types, output, &value) else {
+                    call.end(Outcome::Ok);
                     return Ok((value, cookies));
                 };
+                call.end(Outcome::BadAnswer);
                 tracing::warn!("Action {name:?} was answered against its type {output}: {e}");
                 format!("action {name:?} was answered against its output type: {e}")
             }
@@ -390,12 +397,17 @@ impl Bound {
                 message,
                 extensions,
             }) => {
+                call.end(Outcome::Refused);
                 return Err(Refusal {
                     message,
                     extensions: Some(extensions),
-                })
+                });
             }
             Err(failure) => {
+                match failure {
+                    Failure::Transform(Direction::Request, _) => call.not_sent(),
+                    _ => call.end(failure.outcome()),
+                }
                 tracing::warn!("Action {name:?}: {failure}: {}", failure.detail());
                 format!("action {name:?}: {failure}")
             }

@@ -11,6 +11,7 @@
 //! operator can configure one.
 
 use crate::config::ConfigError;
+use crate::metrics::Outcome;
 use postrust_webhook_transform::{Call, Outgoing, Request, Response};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, SET_COOKIE, USER_AGENT};
 use reqwest::{StatusCode, Url};
@@ -45,9 +46,13 @@ pub(crate) enum Failure {
     Unreachable(String),
     #[error("its handler's answer cannot be used")]
     Unusable(String),
+    /// The handler broke: it answered with neither a 2xx nor a 4xx. Told apart
+    /// from an answer that is wrong only when calls are counted.
+    #[error("its handler's answer cannot be used")]
+    Broken(String),
     /// A template, of the request or of the response, and why.
     #[error("its {0} transform failed")]
-    Transform(&'static str, String),
+    Transform(Direction, String),
     /// The handler's own refusal, which was written for the client.
     #[error("{message}")]
     Refused {
@@ -56,14 +61,43 @@ pub(crate) enum Failure {
     },
 }
 
+/// Which way a transform was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Request,
+    Response,
+}
+
+impl std::fmt::Display for Direction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Direction::Request => "request",
+            Direction::Response => "response",
+        })
+    }
+}
+
 impl Failure {
     pub(crate) fn detail(&self) -> String {
         match self {
             Failure::TimedOut(timeout) => format!("no answer within {timeout:?}"),
             Failure::Unreachable(detail)
             | Failure::Unusable(detail)
+            | Failure::Broken(detail)
             | Failure::Transform(_, detail) => detail.clone(),
             Failure::Refused { message, .. } => message.clone(),
+        }
+    }
+
+    /// What it is counted as.
+    pub(crate) fn outcome(&self) -> Outcome {
+        match self {
+            Failure::TimedOut(_) => Outcome::TimedOut,
+            Failure::Refused { .. } => Outcome::Refused,
+            Failure::Unusable(_) | Failure::Transform(Direction::Response, _) => Outcome::BadAnswer,
+            Failure::Unreachable(_)
+            | Failure::Broken(_)
+            | Failure::Transform(Direction::Request, _) => Outcome::Failed,
         }
     }
 }
@@ -119,7 +153,7 @@ impl Endpoint {
         let mut outgoing = match &self.request {
             Some(transform) => transform
                 .apply(&call, headers)
-                .map_err(|e| Failure::Transform("request", e.to_string()))?,
+                .map_err(|e| Failure::Transform(Direction::Request, e.to_string()))?,
             None => Outgoing::untransformed(&call, headers),
         };
         // The timeout covers the body too: it runs until the last byte.
@@ -164,7 +198,7 @@ impl Endpoint {
                 transform
                     .apply(&call, sent, status, answer, self.max_bytes)
                     .map(Some)
-                    .map_err(|e| Failure::Transform("response", e.to_string()))
+                    .map_err(|e| Failure::Transform(Direction::Response, e.to_string()))
             }
             None => Ok(answer),
         };
@@ -190,20 +224,21 @@ fn read(
     bytes: &[u8],
     transformed: impl FnOnce(Option<Value>) -> Result<Option<Value>, Failure>,
 ) -> Result<Value, Failure> {
-    let unusable = |what: &str| {
+    let detail = |what: &str| {
         let start = bytes.get(..MAX_LOGGED).unwrap_or(bytes);
-        Failure::Unusable(format!(
+        format!(
             "HTTP status {} and {what}: {:?}",
             status.as_u16(),
             String::from_utf8_lossy(start)
-        ))
+        )
     };
+    let unusable = |what: &str| Failure::Unusable(detail(what));
     let answer = transformed(serde_json::from_slice(bytes).ok())?;
     if status.is_success() {
         return answer.ok_or_else(|| unusable("a body that is not JSON"));
     }
     if !status.is_client_error() {
-        return Err(unusable("neither a 2xx nor a 4xx"));
+        return Err(Failure::Broken(detail("neither a 2xx nor a 4xx")));
     }
     let Some(Value::Object(mut body)) = answer else {
         return Err(unusable("a body that is not a JSON object"));

@@ -13,6 +13,11 @@
 //! background task, and its result asked for with the id. The table is the
 //! operator's to create, with [`sql`].
 //!
+//! With the `otel` feature, calls, how long they took, the queue and abandoned
+//! calls are measured through OpenTelemetry's global meter. Call
+//! `postrust_server::otel::init_metrics` before building the application: what
+//! is built without a meter provider in place is never measured.
+//!
 //! What it does, what it refuses and where it differs from Hasura are in the
 //! crate's README.
 
@@ -26,6 +31,11 @@ mod custom;
 mod headers;
 mod log;
 pub mod metadata;
+#[cfg(feature = "otel")]
+mod metrics;
+#[cfg(not(feature = "otel"))]
+#[path = "metrics_off.rs"]
+mod metrics;
 mod payload;
 mod plugin;
 mod preflight;

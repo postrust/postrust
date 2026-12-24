@@ -133,6 +133,57 @@ it was given.
 For something only the plugin's own routes need, put the layer on the router
 that `routes` returns instead.
 
+#### Who the caller turned out to be
+
+A layer that needs to know who a request was for, or what a GraphQL request
+asked, does not verify the token or read the body itself. It asks to be told,
+with `postrust_server::observe::observe`, on the request it passes on:
+
+```rust
+use postrust_server::observe::{observe, OperationKind};
+
+async fn log_writes(mut request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    observe(request.extensions_mut(), move |operation| {
+        if operation.kind == OperationKind::Write {
+            let role = operation.identity.as_ref().map(|who| who.role.as_str());
+            tracing::info!(path, role, outcome = ?operation.outcome, "a write");
+        }
+    });
+    next.run(request).await
+}
+```
+
+The function is called once for each `Operation` the API answered:
+
+| Field | |
+|---|---|
+| `transport` | `Rest`, `GraphQl` or `GraphQlWebSocket` |
+| `kind` | `Read`, `Write`, `Subscription`, or `Unknown` for a GraphQL document that could not be read. A REST call of a function is a write unless it is a `GET`, or the function is declared `STABLE` or `IMMUTABLE` |
+| `identity` | The database role, the Hasura role, the token's `sub`, `x-hasura-user-id`, and whether the admin secret was given. `None` for a caller who was refused. No token and no other claims |
+| `name`, `fields` | Of GraphQL: the operation's name and its root fields |
+| `outcome`, `status` | `Succeeded`, `Failed` or `Unanswered`, and the HTTP status where there is one |
+| `duration`, `request_id`, `trace_id` | |
+
+- **One request can be several operations.** Each part of a GraphQL batch is
+  one, and so is each operation over a WebSocket, told of when it is answered
+  and long after the request that opened the connection was.
+- **An operation nobody got an answer to is told of too**, as `Unanswered`: a
+  client that hangs up while its write is being committed does not go unseen.
+- **It is for telling, not for deciding.** By then the operation is over. The
+  function is called on the request's own task before the answer goes out, so
+  note what it was told and return, and never panic in it.
+- **Only the API is observed**: not `/_/health`, not the admin UI, and not the
+  routes of a plugin or a nest, which know their own caller. Nor is what was
+  refused before the API had it: a GraphQL body that is not a GraphQL request,
+  a WebSocket whose `connection_init` is refused, whatever another layer turned
+  away.
+- **It costs nothing on a request nobody observes.** One that is observed has
+  its GraphQL document parsed once more, and over REST its token checked once
+  more, which counts as a second lookup in the token cache's statistics.
+
+`crates/postrust-audit`, an audit log, is built on this.
+
 ### `init`
 
 Called once, after the database is connected and the schema cache is loaded,
@@ -307,7 +358,11 @@ compared as text cast to the column's type, so `7` finds a text column's
 is resolved on are read together: one query for all of them (a thousand keys
 to a statement), in which each key has its own rows, so `limit`, `order_by`
 and the role's row limit hold for each object as they would alone. Objects
-with the same key are read once. Below a mutation that has written, the rows
+with the same key are read once. `Rows::Aggregate` makes the field the
+table's `<table>_aggregate` type instead -- numbers about the rows each
+object is joined to, and the rows -- with the same arguments; it is null for
+a null key, and there is no such field for a role that may not aggregate the
+table. Below a mutation that has written, the rows
 are read in its transaction, so they include what it wrote.
 
 #### A field on a table's rows
@@ -442,6 +497,28 @@ impl Plugin for TableCount {
 Reloads are counted, not queued: two in quick succession may be seen as one.
 That is right for "read the cache again" and wrong for anything that needs each
 one. With `db_channel_enabled` off, neither ever fires.
+
+## Metrics From a Plugin
+
+A plugin records metrics through OpenTelemetry's global meter:
+`opentelemetry::global::meter("my-plugin")`. With the server's `otel` feature,
+`postrust_server::otel::init_metrics` installs the server's provider there, so
+a plugin's metrics appear at `/metrics` and over OTLP beside the server's.
+`crates/postrust-events` and `crates/postrust-actions` do this behind their
+own `otel` feature. The rules:
+
+- Make instruments in [`init`](#init) or later, and call `init_metrics` before
+  `Builder::build`. An instrument made before the provider is installed never
+  records, and nothing says so.
+- Depend on the same `opentelemetry` version as the server. Another version
+  has a global meter of its own; `cargo tree -i opentelemetry` should show
+  one.
+- `/metrics` does not show the scope, so give metrics names of their own:
+  `my_plugin.*`.
+- Labels are names from configuration and fixed words, never what a caller
+  sent.
+- An observable gauge's callback is not async and runs while a scrape waits.
+  Have it read a figure a background task keeps, not ask the database.
 
 ## Walkthrough: a Rate Limit
 
@@ -629,10 +706,10 @@ code of your own: written or reviewed by you.
 - A plugin cannot ask for the GraphQL schema to be rebuilt. A resolver it adds
   can read the request's headers from `GraphQLContext::client_headers`, and
   those include the caller's credentials: pass on only what was asked for.
-- There is no hook for reading a verified request's claims. A plugin's own
-  routes can take a `User`, but neither a plugin nor a layer is told who the
-  caller of a REST or GraphQL request turned out to be: a layer runs before the
-  token is verified. That is why the rate limit is not per role.
+- A plugin cannot decide about a request by its verified caller. A layer runs
+  before the token is verified, and [`observe`](#who-the-caller-turned-out-to-be)
+  tells who it was once the request is over. That is why the rate limit is not
+  per role. A plugin's own routes can take a `User`.
 - There is no shutdown signal, by design for now. See [Stopping](#stopping).
 
 ## Next Steps

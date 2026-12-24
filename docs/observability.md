@@ -150,6 +150,9 @@ Notes:
 - The pool, cache, JWKS and subscription figures are read when metrics are
   collected, not recorded as they change.
 - Prometheus also gets `target_info`, carrying the resource attributes.
+- The event-trigger and action plugins add their own with their `otel`
+  feature: deliveries, calls, durations and backlogs. Their READMEs list
+  them (`crates/postrust-events`, `crates/postrust-actions`).
 
 ### Prometheus
 
@@ -224,4 +227,6 @@ builds its own subscriber. `postrust_server::otel::layer()` is the exporting
 layer, filtered as the server's is, or `None` when no endpoint is set;
 `postrust_server::otel::init_metrics(prometheus)` starts metrics, and
 `custom::admin_router()` serves `/metrics`. Spans of your own routes, at
-debug or above, are exported with the rest.
+debug or above, are exported with the rest. Call `init_metrics` before
+`Builder::build`: a plugin makes its instruments while the application is
+built, and one made before there is a provider never records.

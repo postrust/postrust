@@ -11,6 +11,13 @@ description = "Hasura actions for Postrust: GraphQL fields answered by an HTTP w
 homepage.workspace = true
 publish = false
 
+[features]
+default = []
+# Metrics, through OpenTelemetry's global meter. The server's feature comes with
+# it because that is what installs a meter provider: without one, everything here
+# would compile and record nothing.
+otel = ["dep:opentelemetry", "postrust-server/otel"]
+
 [dependencies]
 postrust-server = { workspace = true, features = ["graphql"] }
 # What an administrator is called.
@@ -35,9 +42,19 @@ chrono.workspace = true
 # What `Plugin::init` returns.
 anyhow.workspace = true
 
+# The server's version, by way of the workspace: with another one there would be
+# two global meters, and these would record into the one nobody reads.
+opentelemetry = { workspace = true, optional = true }
+
 [dev-dependencies]
+# Reads the metrics back in unit tests.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 postrust-core.workspace = true
 pretty_assertions.workspace = true
 axum.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["full"] }
+
+[[test]]
+name = "metrics"
+required-features = ["otel"]

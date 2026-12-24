@@ -26,7 +26,7 @@
 //! A row that was attempted is finished under the configuration there is.
 
 use crate::config::{ConfigError, Header, RetryPolicy};
-use crate::delivery::{self, Claimed, Endpoint, Queue, Statements, Target, LEASE_SLACK};
+use crate::delivery::{self, Claimed, Endpoint, Kind, Queue, Target, LEASE_SLACK};
 use crate::outbound;
 use crate::payload::Occurrence;
 use crate::schedule::{self, too_late, CronTrigger, Schedule, ScheduledEvent, ONE_OFF};
@@ -319,8 +319,8 @@ impl Queue for CronQueue {
         &self.trigger.name
     }
 
-    fn statements(&self) -> &'static Statements {
-        &delivery::SCHEDULED
+    fn kind(&self) -> Kind {
+        Kind::Cron
     }
 
     async fn claim(&self, pool: &PgPool, limit: usize) -> Result<Vec<Claimed>, sqlx::Error> {
@@ -361,8 +361,8 @@ impl Queue for OneOffQueue {
         ONE_OFF
     }
 
-    fn statements(&self) -> &'static Statements {
-        &delivery::SCHEDULED
+    fn kind(&self) -> Kind {
+        Kind::OneOff
     }
 
     async fn claim(&self, pool: &PgPool, limit: usize) -> Result<Vec<Claimed>, sqlx::Error> {

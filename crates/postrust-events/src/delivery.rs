@@ -26,6 +26,7 @@
 //!   and tried again.
 
 use crate::config::{self, ConfigError, EventTrigger, Header, RetryPolicy};
+use crate::metrics::{self, Clock, Took};
 use crate::outbound;
 use crate::template;
 use chrono::{DateTime, Utc};
@@ -134,7 +135,7 @@ macro_rules! statements {
     };
 }
 
-pub(crate) const EVENTS: Statements = statements!(
+const EVENTS: Statements = statements!(
     "postrust.event_log",
     "postrust.event_invocation_log",
     "trigger_name"
@@ -142,11 +143,44 @@ pub(crate) const EVENTS: Statements = statements!(
 
 /// One-off events have no trigger, and are the queue named `''`: no trigger
 /// can have that name, and an index can answer for it.
-pub(crate) const SCHEDULED: Statements = statements!(
+const SCHEDULED: Statements = statements!(
     "postrust.scheduled_event",
     "postrust.scheduled_event_invocation_log",
     "coalesce(trigger_name, '')"
 );
+
+/// What a queue's rows are deliveries of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Kind {
+    /// Changes captured for an event trigger.
+    Event,
+    /// Occurrences of a cron trigger.
+    Cron,
+    /// One-off events, which have no trigger.
+    OneOff,
+}
+
+impl Kind {
+    pub(crate) fn statements(self) -> &'static Statements {
+        match self {
+            Kind::Event => &EVENTS,
+            Kind::Cron | Kind::OneOff => &SCHEDULED,
+        }
+    }
+}
+
+/// What an attempt came to, as it is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Delivered,
+    /// It failed, and there will be another.
+    Retried,
+    /// Given up on.
+    Dead,
+    /// The outbox does not have it: it could not be written there, or the row
+    /// was no longer this worker's.
+    Unrecorded,
+}
 
 /// Rows that are due one after another and delivered independently of every
 /// other queue's.
@@ -154,7 +188,7 @@ pub(crate) trait Queue: Send + Sync + 'static {
     /// What the log calls it, in the field `trigger`.
     fn name(&self) -> &str;
 
-    fn statements(&self) -> &'static Statements;
+    fn kind(&self) -> Kind;
 
     /// Take up to `limit` due rows, each for as long as its [`lease`].
     fn claim(
@@ -677,15 +711,24 @@ async fn deliver<Q: Queue>(pool: PgPool, client: reqwest::Client, queue: Arc<Q>,
             attempt = claimed.tries,
             "Later than its tolerance allows; giving up without another attempt"
         );
-        if let Err(e) = settle(&pool, queue.as_ref(), &claimed, claimed.tries, Next::Dead).await {
-            error!(%trigger, %event_id, "Could not give up on a late delivery: {e}");
+        match settle(&pool, queue.as_ref(), &claimed, claimed.tries, Next::Dead).await {
+            Ok(true) => metrics::attempted(queue.kind(), trigger, Outcome::Dead, Took::NOTHING),
+            // Another worker's to give up on.
+            Ok(false) => {}
+            Err(e) => error!(%trigger, %event_id, "Could not give up on a late delivery: {e}"),
         }
         return;
     }
 
+    let clock = Clock::start();
     let attempt = match &claimed.target {
         Ok(target) => post(&client, target, &claimed.body).await,
         Err(reason) => Attempt::unanswered(reason.clone()),
+    };
+    let took = match claimed.target.is_ok() && !matches!(attempt.fault, Some(Fault::Request(_))) {
+        true => clock.stop(),
+        // Nothing was sent, so no webhook took any time.
+        false => Took::NOTHING,
     };
     let next = next(&attempt, claimed.tries, &claimed.retry);
 
@@ -724,17 +767,28 @@ async fn deliver<Q: Queue>(pool: PgPool, client: reqwest::Client, queue: Arc<Q>,
         ),
     }
 
-    if let Err(e) = record(&pool, queue.as_ref(), &claimed, number, &attempt, next).await {
-        // The lease runs out and the event is attempted again, also when this
-        // attempt was answered. That is the "at least" of at least once.
-        error!(
-            %trigger,
-            %event_id,
-            attempt = number,
-            status,
-            "Could not record an attempt: {e}; it will be repeated"
-        );
-    }
+    let outcome = match record(&pool, queue.as_ref(), &claimed, number, &attempt, next).await {
+        Ok(true) => match next {
+            Next::Delivered => Outcome::Delivered,
+            Next::Retry { .. } => Outcome::Retried,
+            Next::Dead => Outcome::Dead,
+        },
+        Ok(false) => Outcome::Unrecorded,
+        Err(e) => {
+            // The lease runs out and the event is attempted again, also when
+            // this attempt was answered. That is the "at least" of at least
+            // once.
+            error!(
+                %trigger,
+                %event_id,
+                attempt = number,
+                status,
+                "Could not record an attempt: {e}; it will be repeated"
+            );
+            Outcome::Unrecorded
+        }
+    };
+    metrics::attempted(queue.kind(), trigger, outcome, took);
 }
 
 /// What the log has of a request: the names of the headers and not their
@@ -857,7 +911,8 @@ async fn post(client: &reqwest::Client, target: &Target, body: &Value) -> Attemp
     }
 }
 
-/// Log the attempt and settle its row, both or neither.
+/// Log the attempt and settle its row, both or neither. Whether the row was
+/// still there to be told.
 async fn record(
     pool: &PgPool,
     queue: &impl Queue,
@@ -865,7 +920,7 @@ async fn record(
     number: u32,
     attempt: &Attempt,
     next: Next,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let request = match (&attempt.request, &claimed.target) {
         (Some(request), _) => request.clone(),
         (None, Ok(target)) => logged_request(&target.headers, &claimed.body),
@@ -873,7 +928,7 @@ async fn record(
     };
 
     let mut tx = pool.begin().await?;
-    sqlx::query(queue.statements().log)
+    sqlx::query(queue.kind().statements().log)
         .bind(claimed.id)
         .bind(column(number))
         .bind(attempt.status.map(i32::from))
@@ -892,7 +947,7 @@ async fn record(
             "The claim on an event ran out before its attempt was recorded"
         );
     }
-    Ok(())
+    Ok(held)
 }
 
 /// Have the row say what became of it after `tries` attempts. Whether it was
@@ -907,7 +962,7 @@ async fn settle(
     let (status, after) = match next {
         // Whoever holds the row now: it has been delivered.
         Next::Delivered => {
-            let settled = sqlx::query(queue.statements().delivered)
+            let settled = sqlx::query(queue.kind().statements().delivered)
                 .bind(claimed.id)
                 .bind(column(tries))
                 .execute(executor)
@@ -919,7 +974,7 @@ async fn settle(
     };
     // A failure only counts while the claim is still this one. After it ran
     // out another worker may have delivered the event.
-    let settled = sqlx::query(queue.statements().failed)
+    let settled = sqlx::query(queue.kind().statements().failed)
         .bind(claimed.id)
         .bind(column(tries))
         .bind(claimed.locked_until)

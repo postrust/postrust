@@ -321,6 +321,61 @@ Different about asynchronous actions:
 - A call under way when its server stops becomes an error. Hasura makes it again after an orderly stop, and leaves it `processing` for ever after a crash.
 - The table is `postrust.action_log`, not `hdb_catalog.hdb_action_log`, and what is in Hasura's is not read.
 
+## Metrics
+
+With the cargo feature `otel` this crate records metrics through OpenTelemetry's global meter, so they are exported with [the server's own](../../docs/observability.md#metrics): over OTLP, and as Prometheus text at `/metrics` on the admin router. The feature is off by default, and without it nothing is measured and OpenTelemetry is not compiled in. It turns on `otel` of `postrust-server` too.
+
+```toml
+postrust-actions = { version = "0.1", features = ["otel"] }
+```
+
+**Call `init_metrics` before `Builder::build`.** An instrument belongs to the meter provider there was when it was made, and this crate makes its own while the application is built. Built first, it never records anything, and nothing says so.
+
+```rust,no_run
+use postrust_server::{custom, Builder, Host};
+
+# #[cfg(feature = "otel")]
+async fn start(plugin: postrust_actions::Actions) -> anyhow::Result<postrust_server::App> {
+    let config = postrust_core::AppConfig::try_from_env()?;
+    // First. True is for `/metrics`; OTLP is on where the environment says so.
+    postrust_server::otel::init_metrics(true);
+    let app = Builder::new(config, Host::SERVER).plugin(plugin).build().await?;
+
+    // `/metrics` is on the admin router, which is yours to serve, on a port of
+    // its own.
+    let admin = custom::admin_router().with_state(app.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3001").await?;
+    tokio::spawn(async move { axum::serve(listener, admin).await });
+    Ok(app)
+}
+# fn main() {}
+```
+
+A meter provider of your own, set with `opentelemetry::global::set_meter_provider` before the application is built, does as well, if it is of the same `opentelemetry` version (0.33).
+
+| Metric | In Prometheus | Type, unit | Labels |
+|---|---|---|---|
+| `postrust.actions.calls` | `postrust_actions_calls_total` | counter, `{call}` | `action`, `kind`, `outcome` |
+| `postrust.actions.call.duration` | `postrust_actions_call_duration_seconds` | histogram, `s` | `action`, `kind`, `outcome` |
+| `postrust.actions.backlog` | `postrust_actions_backlog` | gauge, `{call}` | `action` |
+| `postrust.actions.abandoned` | `postrust_actions_abandoned_total` | counter, `{call}` | `action` |
+
+`kind` is `sync` or `async`. No label holds a call's id, a URL, a status code, a role or anything a handler said, so there are as many series as you have actions, times the outcomes.
+
+| `outcome` | |
+|---|---|
+| `ok` | An answer of the action's type |
+| `refused` | A 4xx with a `message`: the handler said no |
+| `failed` | The handler could not be reached, or answered with neither a 2xx nor a 4xx, or the request could not be made |
+| `timed_out` | No complete answer within the action's `timeout` |
+| `bad_answer` | An answer that cannot be used: no JSON, too large, not of the action's type, a 4xx without a `message`, or a response transform that failed |
+| `cancelled` | The call was dropped before its answer came, as when the client hangs up. The handler may have done its work |
+
+- **Only calls are counted.** A request refused before one is made, for a role that may not use the action say, is not. An asynchronous action is counted when its handler is called and not when it is queued.
+- **The duration** is from sending the request to the end of the answer, or until the call was dropped. A call that sent nothing has none.
+- **The backlog** is the calls of an asynchronous action that no server has taken yet. Every server reports that of the database they share, so take the `max` over servers and not the `sum`. It is one query on the index that claiming uses, every 15 seconds and never in a scrape, and only while the metrics are being read (within the last 5 minutes). So the first scrape has none, a figure is up to 15 seconds old, and one that could not be renewed for a minute is left out. It stops counting at 100000 for each action, which then means "at least".
+- **Abandoned calls** are those [lost to a crash](#what-happens-to-a-call), counted by the server that finds them. One of an action that this server does not have goes under the action `_OTHER`.
+
 ## Mutations
 
 What the handler of a synchronous action does is not part of the database transaction. If an operation writes to your tables and calls an action, and either fails, your rows are rolled back and what the handler did stays done. If the database write came first, its transaction, and the locks it holds, stay open while the handler answers, so keep the timeout of such an action short.

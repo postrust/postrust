@@ -19,8 +19,8 @@ pub mod subscription;
 
 pub mod context;
 pub mod handler;
-pub(crate) mod joined;
 pub mod hasura;
+pub(crate) mod joined;
 pub mod names;
 pub mod role;
 

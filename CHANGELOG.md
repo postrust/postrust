@@ -61,6 +61,24 @@ releases are described by their tags and the pull requests behind them.
   request or response transform are left out and listed, never run in a
   changed way. See the crate's README for the
   differences from Hasura.
+- **Audit log plugin** (`postrust-audit`, unpublished): a row in
+  `postrust.audit_log` for every write the API answers -- REST, and GraphQL
+  mutations over HTTP (each part of a batch) and over a WebSocket -- with who
+  made it, what it was called, how it ended and how long it took. Reads too
+  with `.reads(true)`, and old rows deleted with `.keep_for`. Never the body,
+  variables, query string, token or secret. Best effort: rows wait in a
+  bounded queue and are dropped, counted and logged when it is full. See the
+  crate's README for what is not logged.
+- **Metrics for event triggers and actions.** With their `otel` feature,
+  `postrust-events` and `postrust-actions` record deliveries, calls,
+  durations, backlogs, deletions and abandoned calls, exported with the
+  server's own over OTLP and at `/metrics`. Call
+  `postrust_server::otel::init_metrics` before building the application.
+- **Plugins: `postrust_server::observe`** tells a plugin's layer what each
+  operation of a request turned out to be: the verified caller (roles,
+  `sub`, user id, whether the admin secret was given; no credential), the
+  GraphQL operation's name and root fields, the outcome and the duration.
+  A request nobody observes pays for a lookup.
 - **Plugins: `SchemaExtender::rows_field`** makes a field of a plugin's own
   object type that is answered with a table's rows, joined on columns and
   read under the caller's permissions on the table. Action object types use

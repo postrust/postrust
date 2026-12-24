@@ -9,7 +9,8 @@
 //! takes, and none waits for a row somebody else has: an event being
 //! redelivered at that moment is passed over.
 
-use crate::delivery::Statements;
+use crate::delivery::Kind;
+use crate::metrics;
 use sqlx::PgPool;
 use std::time::Duration;
 use tracing::{debug, error, info};
@@ -50,13 +51,9 @@ impl Retention {
 
 /// Clean up now and then until the pool is closed or the future is dropped.
 ///
-/// Each queue is a trigger and the table its rows are in. An event that was
+/// Each queue is a trigger and what its rows are deliveries of. An event that was
 /// cancelled counts as one delivered: there is nothing left to do about it.
-pub(crate) async fn run(
-    pool: PgPool,
-    queues: Vec<(&'static Statements, String)>,
-    retention: Retention,
-) {
+pub(crate) async fn run(pool: PgPool, queues: Vec<(Kind, String)>, retention: Retention) {
     let mut limits = retention.limits();
     if limits.is_empty() || queues.is_empty() {
         return;
@@ -64,9 +61,9 @@ pub(crate) async fn run(
     let delivered = limits.iter().find(|limit| limit.0 == "delivered").copied();
     limits.extend(delivered.map(|(_, keep)| ("cancelled", keep)));
     loop {
-        for (statements, trigger) in &queues {
+        for (kind, trigger) in &queues {
             for &(status, keep) in &limits {
-                match pass(&pool, statements, trigger, status, keep).await {
+                match pass(&pool, *kind, trigger, status, keep).await {
                     Ok(0) => debug!(%trigger, status, deleted = 0, "No old events to delete"),
                     Ok(deleted) => info!(%trigger, status, deleted, "Deleted old events"),
                     Err(sqlx::Error::PoolClosed) => return,
@@ -81,14 +78,14 @@ pub(crate) async fn run(
 /// Delete everything due of one trigger and status, a batch at a time.
 async fn pass(
     pool: &PgPool,
-    statements: &Statements,
+    kind: Kind,
     trigger: &str,
-    status: &str,
+    status: &'static str,
     keep: f64,
 ) -> Result<u64, sqlx::Error> {
     let mut total = 0;
     loop {
-        let deleted = sqlx::query(statements.clean)
+        let deleted = sqlx::query(kind.statements().clean)
             .bind(trigger)
             .bind(status)
             .bind(keep)
@@ -96,6 +93,7 @@ async fn pass(
             .execute(pool)
             .await?
             .rows_affected();
+        metrics::deleted(kind, trigger, status, deleted);
         total += deleted;
         if deleted < BATCH as u64 {
             return Ok(total);
