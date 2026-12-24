@@ -640,7 +640,7 @@ impl Error {
             // granted by column, and a request that asked for the whole row
             // by naming none. It is advice about the request, and says
             // nothing of what the table has.
-            Self::Database(db) if db.is_missing_grant() => Some(
+            Self::Database(db) if db.is_ungranted_relation() => Some(
                 "If the role holds only some columns, name the ones it may read in 'select', \
                  and send 'Prefer: return=minimal' with a write whose row it may not read."
                     .into(),
@@ -1087,6 +1087,23 @@ impl DatabaseError {
     /// Whether the database refused this for want of a privilege.
     pub fn is_missing_grant(&self) -> bool {
         self.code == "42501"
+    }
+
+    /// Whether the privilege wanted was one on a table, a view or their
+    /// columns, which is the refusal that naming fewer columns can get past.
+    /// The same SQLSTATE is a row a policy turned away, a function that may
+    /// not be executed and a schema that may not be used, and none of those
+    /// is helped by it. Read from the message, as the others here are.
+    pub fn is_ungranted_relation(&self) -> bool {
+        self.is_missing_grant()
+            && ["table", "view", "materialized view", "foreign table"]
+                .iter()
+                .any(|kind| {
+                    self.message
+                        .strip_prefix("permission denied for ")
+                        .and_then(|rest| rest.strip_prefix(kind))
+                        .is_some_and(|rest| rest.starts_with(' '))
+                })
     }
 
     /// Whether this is a request made as a role the database has none of: a

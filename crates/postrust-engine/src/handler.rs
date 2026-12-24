@@ -4456,6 +4456,21 @@ mod tests {
         assert_eq!(body["message"], "Permission denied");
         assert!(body["hint"].as_str().unwrap().contains("select"), "{body}");
         assert!(!body.to_string().contains("notes"), "{body}");
+
+        // The same SQLSTATE for a row a policy turned away, or a function the
+        // role may not call: still a refusal, and not one that asking for
+        // fewer columns gets past.
+        for message in [
+            "new row violates row-level security policy for table \"notes\"",
+            "permission denied for function publish",
+            "permission denied for schema app",
+        ] {
+            let error = postrust_core::Error::from(reported("42501", message));
+            let response = super::error_response_for(&postrust_core::AppConfig::default(), error);
+            let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+            assert_eq!(body["message"], "Permission denied", "{message}");
+            assert!(body["hint"].is_null(), "{message}: {body}");
+        }
     }
 
     /// The status a configuration gives an error raised with `code`, and the
