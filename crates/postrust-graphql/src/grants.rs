@@ -343,7 +343,7 @@ fn withheld(
     cache: &SchemaCache,
     names: &NameOverrides,
     role: &str,
-    allows: impl Fn(&Table, Verb, &str) -> bool,
+    allows: Allows<'_>,
 ) -> Vec<String> {
     let mut tables: Vec<&Table> = cache.tables.values().collect();
     tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
@@ -383,6 +383,104 @@ fn withheld(
     found
 }
 
+/// The columns a document's own conditions and presets use for a role, by
+/// table, that `allows` says no to.
+fn needed(
+    cache: &SchemaCache,
+    names: &NameOverrides,
+    role: &str,
+    allows: Allows<'_>,
+) -> Vec<String> {
+    let mut tables: Vec<&Table> = cache.tables.values().collect();
+    tables.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    let mut found = Vec::new();
+    for table in tables {
+        let Some(granted) = names.permissions(&table.schema, &table.name, role) else {
+            continue;
+        };
+        // What the document itself reads and writes on the role's behalf. A
+        // row filter or a check is a condition in the statement, and
+        // PostgreSQL wants SELECT on a column to compare it, whatever the
+        // statement is; a preset is a column written. Without the grant every
+        // request the permission covers is refused by the database, and
+        // nothing can be left out of the schema to prevent it.
+        let none = serde_json::Value::Null;
+        let select = granted.select.as_ref();
+        let insert = granted.insert.as_ref();
+        let update = granted.update.as_ref();
+        let delete = granted.delete.as_ref();
+        let conditions = [
+            ("the select filter", select.map_or(&none, |p| &p.filter)),
+            ("the insert check", insert.map_or(&none, |p| &p.check)),
+            ("the update filter", update.map_or(&none, |p| &p.filter)),
+            ("the update check", update.map_or(&none, |p| &p.check)),
+            ("the delete filter", delete.map_or(&none, |p| &p.filter)),
+        ];
+        for (called, condition) in conditions {
+            let mut read = BTreeSet::new();
+            compared(table, condition, &mut read);
+            read.retain(|column| !allows(table, Verb::Select, column));
+            if !read.is_empty() {
+                found.push(format!(
+                    "{called} on {}.{} to read ({})",
+                    table.schema,
+                    table.name,
+                    read.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        let presets = [
+            (Verb::Insert, "the insert preset", insert.map(|p| &p.set)),
+            (Verb::Update, "the update preset", update.map(|p| &p.set)),
+        ];
+        for (verb, called, set) in presets {
+            let written: BTreeSet<&str> = set
+                .into_iter()
+                .flat_map(|set| set.keys())
+                .map(String::as_str)
+                .filter(|column| table.get_column(column).is_some())
+                .filter(|column| !allows(table, verb, column))
+                .collect();
+            if !written.is_empty() {
+                found.push(format!(
+                    "{called} on {}.{} to write ({})",
+                    table.schema,
+                    table.name,
+                    written.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// The columns of `table` a boolean expression compares.
+///
+/// Its own columns only: what is written under a relationship is about
+/// another table, whose grants are another question, and what is written
+/// under a column is an operator and its operand.
+fn compared<'c>(table: &Table, condition: &'c serde_json::Value, found: &mut BTreeSet<&'c str>) {
+    match condition {
+        serde_json::Value::Array(all) => all
+            .iter()
+            .for_each(|condition| compared(table, condition, found)),
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map {
+                match key.as_str() {
+                    "_and" | "$and" | "_or" | "$or" | "_not" | "$not" => {
+                        compared(table, inner, found)
+                    }
+                    column if table.get_column(column).is_some() => {
+                        found.insert(column);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Say which columns a document gives a role that the database role its
 /// requests run as was not granted. They are left out of its schema.
 pub(crate) fn warn_of_shortfall(
@@ -391,12 +489,20 @@ pub(crate) fn warn_of_shortfall(
     role: &str,
     database_role: &str,
 ) {
-    for missing in withheld(cache, names, role, |table, verb, column| {
+    for missing in withheld(cache, names, role, &|table, verb, column| {
         names.database_allows(&table.schema, &table.name, verb, column)
     }) {
         tracing::warn!(
             "GraphQL: the permissions of role \"{role}\" allow {missing}, which the database \
              role \"{database_role}\" is not granted; left out of what it is served"
+        );
+    }
+    for missing in needed(cache, names, role, &|table, verb, column| {
+        names.database_allows(&table.schema, &table.name, verb, column)
+    }) {
+        tracing::warn!(
+            "GraphQL: the permissions of role \"{role}\" need {missing}, which the database \
+             role \"{database_role}\" is not granted; the database will refuse what they cover"
         );
     }
 }
@@ -405,6 +511,23 @@ pub(crate) fn warn_of_shortfall(
 /// on tables where some role was granted something: a grant forgotten, rather
 /// than a database whose requests run as a superuser and that needs none.
 fn ungrantable(cache: &SchemaCache, names: &NameOverrides) -> Vec<(String, String)> {
+    ungranted(cache, names, withheld)
+}
+
+/// The same, of what the document's own conditions and presets use.
+fn unusable(cache: &SchemaCache, names: &NameOverrides) -> Vec<(String, String)> {
+    ungranted(cache, names, needed)
+}
+
+/// Whether the database lets a column of a table be used for a verb.
+type Allows<'a> = &'a dyn Fn(&Table, Verb, &str) -> bool;
+
+/// [`withheld`] or [`needed`].
+type Finder = fn(&SchemaCache, &NameOverrides, &str, Allows<'_>) -> Vec<String>;
+
+/// What `find` turns up for each role when asked of every role's grants at
+/// once.
+fn ungranted(cache: &SchemaCache, names: &NameOverrides, find: Finder) -> Vec<(String, String)> {
     let anyone = cache.privileges.of_anyone();
     let grants: HashMap<QualifiedIdentifier, TableGrant> = cache
         .tables
@@ -416,7 +539,7 @@ fn ungrantable(cache: &SchemaCache, names: &NameOverrides) -> Vec<(String, Strin
         if role == postrust_auth::hasura::ADMIN_ROLE {
             continue;
         }
-        let missing = withheld(cache, names, role, |table, verb, column| {
+        let missing = find(cache, names, role, &|table, verb, column| {
             grants
                 .get(&table.qualified_identifier())
                 .is_none_or(|grant| {
@@ -443,6 +566,13 @@ pub(crate) fn warn_of_ungrantable(cache: &SchemaCache, names: &NameOverrides) {
             "GraphQL: the permissions of role \"{role}\" allow {missing}, which no database role \
              but a superuser is granted; GRANT it to the role its requests run as, or it is left \
              out of what they are served"
+        );
+    }
+    for (role, missing) in unusable(cache, names) {
+        tracing::warn!(
+            "GraphQL: the permissions of role \"{role}\" need {missing}, which no database role \
+             but a superuser is granted; GRANT it to the role its requests run as, or the \
+             database will refuse what they cover"
         );
     }
 }
@@ -527,6 +657,37 @@ mod tests {
         assert!(ungrantable(&cache(), &names(r#"["id"]"#)).is_empty());
         // Every column there is, however few they turn out to be.
         assert!(ungrantable(&cache(), &names(r#""*""#)).is_empty());
+    }
+
+    /// A filter or a check compares columns and a preset writes one, on the
+    /// role's behalf: the database refuses those too where it granted nothing,
+    /// and no field can be left out to prevent it.
+    #[test]
+    fn a_column_the_document_itself_uses_is_named_too() {
+        let names = NameOverrides::parse(
+            r#"{"public.note": {"permissions": {"user": {
+                "select": {"columns": ["id"], "filter": {"_or": [
+                    {"secret": {"_eq": "X-Hasura-User-Id"}},
+                    {"_not": {"title": {"_is_null": true}}},
+                    {"elsewhere": {"secret": {"_eq": 1}}}]}},
+                "insert": {"columns": [], "check": {"id": {"_gt": 0}},
+                    "set": {"secret": "X-Hasura-User-Id"}},
+                "delete": {"filter": {"secret": {"_eq": "x"}}}}}}}"#,
+        )
+        .expect("a document");
+        // `title` is granted to somebody and `id` to everybody who has
+        // anything; `secret` to nobody, to read or to write.
+        assert_eq!(
+            unusable(&cache(), &names)
+                .into_iter()
+                .map(|(_, missing)| missing)
+                .collect::<Vec<_>>(),
+            [
+                "the select filter on public.note to read (secret)",
+                "the delete filter on public.note to read (secret)",
+                "the insert preset on public.note to write (secret)",
+            ]
+        );
     }
 
     #[test]
