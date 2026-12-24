@@ -3,7 +3,7 @@
 use crate::client::{self, Endpoint, Failure};
 use crate::config::{ConfigError, RemoteSchema};
 use crate::introspection::{self, Model};
-use crate::joined::RemoteTypeRelationship;
+use crate::joined::{self, OnType};
 use crate::lookup::Lookups;
 use crate::{subset, types};
 use postrust_server::graphql::{SchemaExtender, SchemaExtension, Scope};
@@ -54,7 +54,8 @@ pub enum RemoteSchemaError {
     },
 
     /// A relationship to it that it does not have the field for, or one from
-    /// a type of its that it does not have or that cannot be joined so.
+    /// a type of its that it does not have, that cannot be joined so, or that
+    /// the remote it leads to does not have the field for.
     #[error("relationship {relationship:?} does not fit remote schema {remote:?}: {reason}")]
     Relationship {
         /// The remote.
@@ -140,10 +141,10 @@ impl Remote {
             Ok(())
         };
         let (mut joined, mut joins) = (Vec::new(), Vec::new());
-        for relationship in &self.config.type_relationships {
+        for relationship in self.config.on_types() {
             match relationship.bind(&model) {
                 Ok(join) => {
-                    if !model.registered.contains(&relationship.type_name) {
+                    if !model.registered.contains(relationship.type_name()) {
                         tracing::warn!(
                             "No query or mutation of remote schema {:?} gives the type of the \
                              relationship {:?}, so nobody can ask for it",
@@ -204,10 +205,10 @@ impl Remote {
     ///
     /// One that joins on a field the part leaves out does not: which rows
     /// there are would tell the role what is in the field.
-    fn joined(&self, role: &str, part: Model, relationships: &[&RemoteTypeRelationship]) -> Model {
+    fn joined(&self, role: &str, part: Model, relationships: &[OnType]) -> Model {
         let mut joins = Vec::new();
         for relationship in relationships {
-            if part.get(&relationship.type_name).is_none() {
+            if part.get(relationship.type_name()).is_none() {
                 continue;
             }
             match relationship.bind(&part) {
@@ -314,6 +315,17 @@ impl RemoteSchemas {
                 }))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        for remote in &remotes {
+            for relationship in &remote.config.remote_relationships {
+                if !seen.contains(&relationship.remote) {
+                    return Err(ConfigError::Relationship {
+                        remote: remote.name().to_string(),
+                        relationship: relationship.label(),
+                        reason: format!("there is no remote schema {:?}", relationship.remote),
+                    });
+                }
+            }
+        }
 
         // The server puts this in front of a clash it finds, and is the only
         // one to find a clash with a table. So it says which remotes, and
@@ -347,7 +359,7 @@ impl RemoteSchemas {
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        remotes.check_between(None)
     }
 
     pub(crate) fn extension(&self) -> Arc<dyn SchemaExtension> {
@@ -370,11 +382,15 @@ impl RemoteSchemas {
                     Err(e) => Err(e),
                 };
                 match added {
-                    Ok(()) => tracing::info!(
-                        "Remote schema {:?} has answered. Its fields are served from the next \
-                         schema reload on",
-                        remote.name()
-                    ),
+                    Ok(()) => {
+                        tracing::info!(
+                            "Remote schema {:?} has answered. Its fields are served from the \
+                             next schema reload on",
+                            remote.name()
+                        );
+                        // Reports all there is, and gives back none.
+                        let _ = remotes.check_between(Some(&remote));
+                    }
                     Err(e) => tracing::warn!("{e}. Trying again"),
                 }
             }
@@ -450,6 +466,73 @@ impl Remotes {
         let _ = remote.served.set(served);
         Ok(())
     }
+
+    /// Check the relationships between remotes against the ones they lead to,
+    /// which takes both to be there, and say which roles do not get one.
+    ///
+    /// Those from and to `added` where there is one. The server is running
+    /// then, so what does not fit is logged and never an error.
+    fn check_between(&self, added: Option<&Arc<Remote>>) -> Result<(), RemoteSchemaError> {
+        for remote in self.all.iter() {
+            let Some(served) = remote.served.get() else {
+                continue;
+            };
+            for relationship in &remote.config.remote_relationships {
+                let label = relationship.label();
+                let is_on = |model: &Model| {
+                    let mut joins = model.joins().iter();
+                    joins.any(|join| join.label() == label)
+                };
+                let Some(target) = self
+                    .all
+                    .iter()
+                    .find(|other| other.name() == relationship.remote)
+                else {
+                    continue;
+                };
+                let is_new = added
+                    .is_none_or(|added| Arc::ptr_eq(added, remote) || Arc::ptr_eq(added, target));
+                // One that does not fit its type is reported already.
+                if !is_new || !is_on(&served.whole) {
+                    continue;
+                }
+                let Some(theirs) = target.served.get() else {
+                    tracing::warn!(
+                        "The relationship {label:?} of remote schema {:?} is not there while {:?} \
+                         is not",
+                        remote.name(),
+                        target.name()
+                    );
+                    continue;
+                };
+                if let Err(reason) = relationship.call.bind(&theirs.whole) {
+                    let e = RemoteSchemaError::Relationship {
+                        remote: remote.name().to_string(),
+                        relationship: label,
+                        reason: format!("in remote schema {:?}, {reason}", target.name()),
+                    };
+                    if added.is_none() && !remote.config.optional {
+                        return Err(e);
+                    }
+                    tracing::error!("{e}. It is left out");
+                    continue;
+                }
+                for (role, part) in &theirs.parts {
+                    let has_type = match served.parts.get(role) {
+                        Some(part) => is_on(part),
+                        None => remote.config.whole_in_scope(Some(role)),
+                    };
+                    if !has_type || !relationship.call.is_offered(part) {
+                        continue;
+                    }
+                    if let Err(reason) = relationship.call.bind(part) {
+                        remote.warn_withheld(role, &label, &reason);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SchemaExtension for Remotes {
@@ -458,15 +541,22 @@ impl SchemaExtension for Remotes {
     }
 
     fn extend(&self, scope: Scope<'_>, schema: &mut SchemaExtender) -> Result<(), String> {
-        for remote in self.all.iter() {
-            let Some(served) = remote.served.get() else {
-                continue;
-            };
-            if remote.config.whole_in_scope(scope.role) {
-                types::extend(remote, &served.whole, schema)?;
-            } else if let Some(part) = scope.role.and_then(|role| served.parts.get(role)) {
-                types::extend(remote, part, schema)?;
-            }
+        // Settled before anything is added: a remote may answer at any moment,
+        // and a relationship must not lead to one whose types are not here.
+        let served: Vec<joined::Served> = self
+            .all
+            .iter()
+            .filter_map(|remote| {
+                let served = remote.served.get()?;
+                let model = match remote.config.whole_in_scope(scope.role) {
+                    true => &served.whole,
+                    false => served.parts.get(scope.role?)?,
+                };
+                Some((Arc::clone(remote), Arc::clone(model)))
+            })
+            .collect();
+        for (remote, model) in &served {
+            types::extend(remote, model, &served, schema)?;
         }
         Ok(())
     }

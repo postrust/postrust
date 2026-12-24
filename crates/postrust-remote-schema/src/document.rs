@@ -24,7 +24,7 @@ use std::collections::HashMap;
 /// An alias, so that a client's own `__typename` is untouched.
 pub(crate) const TYPENAME_KEY: &str = "postrust__typename";
 
-/// What the fields asked for to join a table's rows on are aliased with, before
+/// What the fields asked for to join a relationship on are aliased with, before
 /// their own names. The one alias a client can write that starts with this is
 /// the one that would be written here for the same field, so whatever comes
 /// back under it is that field.
@@ -122,7 +122,8 @@ pub(crate) struct Lookup {
     below: Vec<String>,
 }
 
-/// The query for `field`, a relationship on a table's rows.
+/// The query for `field`, a relationship on a table's rows or on the objects of
+/// a remote.
 pub(crate) fn lookup(
     model: &Model,
     operation: &Operation<'_>,
@@ -504,18 +505,14 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// What is selected, but for the relationships to tables: those are this
-    /// server's to answer. The fields they join on are asked for in their
+    /// What is selected, but for the relationships on `parent`: those are this
+    /// server's to answer, from a table or another remote. The fields they join on are asked for in their
     /// place, in the same set, so in whichever fragment one is selected its
     /// fields are asked for on the same objects.
     fn selection_set(&mut self, set: &SelectionSet, parent: &str) -> Result<(), String> {
         let model = self.model;
         let mut join_on: IndexSet<&str> = IndexSet::new();
-        // Everything in it was skipped. Braces with nothing between them are
-        // not GraphQL.
-        if set.items.is_empty() {
-            self.out.push_str("__typename ");
-        }
+        let start = self.out.len();
         for selection in &set.items {
             match &selection.node {
                 Selection::Field(field) => {
@@ -560,6 +557,11 @@ impl<'a> Writer<'a> {
             if !is_selected {
                 self.out.push_str(&format!("{}: {name} ", join_key(name)));
             }
+        }
+        // Everything in it was skipped, or is a relationship that joins on
+        // nothing. Braces with nothing between them are not GraphQL.
+        if self.out.len() == start {
+            self.out.push_str("__typename ");
         }
         Ok(())
     }

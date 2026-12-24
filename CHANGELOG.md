@@ -66,6 +66,10 @@ releases are described by their tags and the pull requests behind them.
   read under the caller's permissions on the table. Action object types use
   it for Hasura's `relationships` (`TableRelationship`), read from metadata
   as well.
+- **Remote schemas: relationships from a remote's type to a remote's query
+  field** (`RemoteToRemoteRelationship`, Hasura's `to_remote_schema`), to
+  another remote or the same one, read from metadata as well. The objects of
+  one operation are looked up together.
 - **Remote schemas: relationships from a remote's type to a table**
   (`RemoteTypeRelationship`, Hasura's `to_source`), read from metadata as
   well. The fields joined on are asked of the remote whether or not the

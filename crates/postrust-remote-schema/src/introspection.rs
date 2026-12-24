@@ -144,7 +144,7 @@ pub(crate) struct Model {
     /// The types to register: those the roots reach, less the roots where
     /// nothing refers to them.
     pub(crate) registered: IndexSet<String>,
-    /// The fields that rows of a table are put on the types under.
+    /// The fields on the types that are answered from elsewhere.
     joins: Vec<Arc<Join>>,
     local: HashMap<String, String>,
     remote: HashMap<String, String>,

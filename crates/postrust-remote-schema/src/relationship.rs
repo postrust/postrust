@@ -1,5 +1,7 @@
-//! A field on a table's rows that is answered by a remote: what is declared,
-//! and what it comes to in one role's schema.
+//! A field that is answered by a remote with values from where it is: the
+//! [`Call`] that says which of the remote's fields and with what arguments, and
+//! the relationship that puts one on a table's rows. Those on a remote's
+//! objects are in [`crate::joined`].
 
 use crate::introspection::{is_name, FieldDef, Kind, Model};
 use crate::plugin::Remote;
@@ -35,6 +37,16 @@ pub struct RemoteRelationship {
     pub(crate) schema: String,
     pub(crate) table: String,
     pub(crate) name: String,
+    call: Call,
+}
+
+/// The field of a remote that answers a relationship, and what its arguments
+/// are given.
+///
+/// A column here is one of the table's, or a field of the remote's object that
+/// the relationship is on.
+#[derive(Debug, Clone)]
+pub(crate) struct Call {
     /// From the query root down. Never empty.
     path: Vec<Step>,
     /// Columns that have to be there and are not arguments.
@@ -76,15 +88,20 @@ impl RemoteRelationship {
         name: impl Into<String>,
         field: impl Into<String>,
     ) -> Self {
+        Self::answered_by(schema, table, name, Call::new(field))
+    }
+
+    pub(crate) fn answered_by(
+        schema: impl Into<String>,
+        table: impl Into<String>,
+        name: impl Into<String>,
+        call: Call,
+    ) -> Self {
         RemoteRelationship {
             schema: schema.into(),
             table: table.into(),
             name: name.into(),
-            path: vec![Step {
-                field: field.into(),
-                arguments: Vec::new(),
-            }],
-            needs: Vec::new(),
+            call,
         }
     }
 
@@ -93,10 +110,7 @@ impl RemoteRelationship {
     ///
     /// What is passed through has to be an object, and not a list of them.
     pub fn then(mut self, field: impl Into<String>) -> Self {
-        self.path.push(Step {
-            field: field.into(),
-            arguments: Vec::new(),
-        });
+        self.call.then(field);
         self
     }
 
@@ -104,39 +118,150 @@ impl RemoteRelationship {
     ///
     /// A row in which the column is null is answered null, and the remote is
     /// not asked. A role that may not read the column does not get the field.
-    pub fn column(self, argument: impl Into<String>, column: impl Into<String>) -> Self {
-        self.argument(argument, Argument::Column(column.into()))
+    pub fn column(mut self, argument: impl Into<String>, column: impl Into<String>) -> Self {
+        self.call.column(argument, column);
+        self
     }
 
     /// Give an argument the same value for every row.
-    pub fn value(self, argument: impl Into<String>, value: impl Into<Json>) -> Self {
-        self.argument(argument, Argument::Fixed(value.into()))
+    pub fn value(mut self, argument: impl Into<String>, value: impl Into<Json>) -> Self {
+        self.call.value(argument, value);
+        self
     }
 
     /// Give an argument a value with columns inside it, in the notation of
     /// Hasura's metadata: a string that starts with `$` is a column's name.
     /// `{"id": {"_eq": "$customer_id"}}`.
-    pub fn template(self, argument: impl Into<String>, template: &Json) -> Self {
-        self.argument(argument, Argument::read(template))
-    }
-
-    fn argument(mut self, name: impl Into<String>, argument: Argument) -> Self {
-        if let Some(step) = self.path.last_mut() {
-            step.arguments.push((name.into(), argument));
-        }
+    pub fn template(mut self, argument: impl Into<String>, template: &Json) -> Self {
+        self.call.template(argument, template);
         self
     }
 
-    /// Hasura answers null where any of a relationship's `lhs_fields` is null,
-    /// whether or not it is an argument.
+    #[cfg(test)]
     pub(crate) fn needs(mut self, column: &str) -> Self {
-        self.needs.push(column.to_string());
+        self.call.needs(column);
         self
     }
 
     /// What it is called in an error or a log line.
     pub(crate) fn label(&self) -> String {
         format!("{}.{}.{}", self.schema, self.table, self.name)
+    }
+
+    /// Refuse what is wrong with it whatever the remote has.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.schema.is_empty() || self.table.is_empty() {
+            return Err("it names no table".to_string());
+        }
+        if !is_name(&self.name) || self.name.starts_with("__") {
+            return Err("its name is not a GraphQL name".to_string());
+        }
+        if self.columns().iter().any(String::is_empty) {
+            return Err("a column has an empty name".to_string());
+        }
+        self.call.check()
+    }
+
+    /// The columns it is answered from, each once.
+    pub(crate) fn columns(&self) -> Vec<String> {
+        self.call.columns()
+    }
+
+    /// See [`Call::is_offered`].
+    pub(crate) fn is_offered(&self, model: &Model) -> bool {
+        self.call.is_offered(model)
+    }
+
+    /// See [`Call::bind`].
+    pub(crate) fn bind(&self, model: &Model) -> Result<Bound, String> {
+        self.call.bind(model)
+    }
+
+    /// The field, for a schema made of `model`.
+    pub(crate) fn field(
+        &self,
+        remote: &Arc<Remote>,
+        model: &Arc<Model>,
+        bound: Bound,
+    ) -> TableField {
+        let bound = Arc::new(bound);
+        let (for_args, args_of) = (Arc::clone(model), Arc::clone(&bound));
+        let (remote, model) = (Arc::clone(remote), Arc::clone(model));
+        TableField::new(
+            &self.schema,
+            &self.table,
+            &self.name,
+            model.local_ref(&bound.ty),
+            {
+                let bound = Arc::clone(&bound);
+                move |ctx, row| {
+                    resolve::related(
+                        Arc::clone(&remote),
+                        Arc::clone(&model),
+                        Arc::clone(&bound),
+                        row.columns().to_vec(),
+                        ctx,
+                    )
+                }
+            },
+        )
+        .requires(bound.columns.iter().cloned())
+        .with(move |field| types::related(&for_args, &args_of, field))
+    }
+}
+
+impl Call {
+    pub(crate) fn new(field: impl Into<String>) -> Self {
+        let mut call = Call {
+            path: Vec::new(),
+            needs: Vec::new(),
+        };
+        call.then(field);
+        call
+    }
+
+    /// Go on to `field` of what it gives back so far.
+    pub(crate) fn then(&mut self, field: impl Into<String>) {
+        self.path.push(Step {
+            field: field.into(),
+            arguments: Vec::new(),
+        });
+    }
+
+    pub(crate) fn column(&mut self, argument: impl Into<String>, column: impl Into<String>) {
+        self.argument(argument, Argument::Column(column.into()));
+    }
+
+    pub(crate) fn value(&mut self, argument: impl Into<String>, value: impl Into<Json>) {
+        self.argument(argument, Argument::Fixed(value.into()));
+    }
+
+    pub(crate) fn template(&mut self, argument: impl Into<String>, template: &Json) {
+        self.argument(argument, Argument::read(template));
+    }
+
+    fn argument(&mut self, name: impl Into<String>, argument: Argument) {
+        if let Some(step) = self.path.last_mut() {
+            step.arguments.push((name.into(), argument));
+        }
+    }
+
+    /// Hasura answers null where any of a relationship's `lhs_fields` is null,
+    /// whether or not it is an argument.
+    pub(crate) fn needs(&mut self, column: &str) {
+        self.needs.push(column.to_string());
+    }
+
+    /// Refuse an argument given twice.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        for step in &self.path {
+            for (at, (name, _)) in step.arguments.iter().enumerate() {
+                if step.arguments[..at].iter().any(|(other, _)| other == name) {
+                    return Err(format!("{}({name}) is given twice", step.field));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The columns it is answered from, each once.
@@ -162,27 +287,6 @@ impl RemoteRelationship {
             }
         }
         columns
-    }
-
-    /// Refuse what is wrong with it whatever the remote has.
-    pub(crate) fn check(&self) -> Result<(), String> {
-        if self.schema.is_empty() || self.table.is_empty() {
-            return Err("it names no table".to_string());
-        }
-        if !is_name(&self.name) || self.name.starts_with("__") {
-            return Err("its name is not a GraphQL name".to_string());
-        }
-        if self.columns().iter().any(String::is_empty) {
-            return Err("a column has an empty name".to_string());
-        }
-        for step in &self.path {
-            for (at, (name, _)) in step.arguments.iter().enumerate() {
-                if step.arguments[..at].iter().any(|(other, _)| other == name) {
-                    return Err(format!("{}({name}) is given twice", step.field));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Whether `model` has the root field at all. A role's part that does not
@@ -262,38 +366,6 @@ impl RemoteRelationship {
             columns: self.columns(),
         })
     }
-
-    /// The field, for a schema made of `model`.
-    pub(crate) fn field(
-        &self,
-        remote: &Arc<Remote>,
-        model: &Arc<Model>,
-        bound: Bound,
-    ) -> TableField {
-        let bound = Arc::new(bound);
-        let (for_args, args_of) = (Arc::clone(model), Arc::clone(&bound));
-        let (remote, model) = (Arc::clone(remote), Arc::clone(model));
-        TableField::new(
-            &self.schema,
-            &self.table,
-            &self.name,
-            model.local_ref(&bound.ty),
-            {
-                let bound = Arc::clone(&bound);
-                move |ctx, row| {
-                    resolve::related(
-                        Arc::clone(&remote),
-                        Arc::clone(&model),
-                        Arc::clone(&bound),
-                        row.columns().to_vec(),
-                        ctx,
-                    )
-                }
-            },
-        )
-        .requires(bound.columns.iter().cloned())
-        .with(move |field| types::related(&for_args, &args_of, field))
-    }
 }
 
 /// `ty` as it is where it may be null.
@@ -354,7 +426,7 @@ impl Bound {
     ) -> Result<Option<Vec<Json>>, String> {
         for column in &self.columns {
             match row.iter().find(|(name, _)| name == column) {
-                None => return Err(format!("the row has no column {column:?}")),
+                None => return Err(format!("there is no {column:?} to answer it from")),
                 Some((_, Json::Null)) => return Ok(None),
                 Some(_) => {}
             }
@@ -364,7 +436,7 @@ impl Bound {
             .flat_map(|step| &step.arguments)
             .map(|(name, ty, argument)| {
                 fit(model, ty, &argument.of(row))
-                    .map_err(|e| format!("the row's value for {name:?} does not fit: {e}"))
+                    .map_err(|e| format!("the value for {name:?} does not fit: {e}"))
             })
             .collect::<Result<_, _>>()
             .map(Some)

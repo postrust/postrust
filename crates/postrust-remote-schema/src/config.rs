@@ -1,7 +1,7 @@
 //! What a remote schema is.
 
 use crate::introspection::is_name;
-use crate::joined::RemoteTypeRelationship;
+use crate::joined::{OnType, RemoteToRemoteRelationship, RemoteTypeRelationship};
 use crate::relationship::RemoteRelationship;
 use crate::subset;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -103,6 +103,7 @@ pub struct RemoteSchema {
     pub(crate) client_headers: bool,
     pub(crate) relationships: Vec<RemoteRelationship>,
     pub(crate) type_relationships: Vec<RemoteTypeRelationship>,
+    pub(crate) remote_relationships: Vec<RemoteToRemoteRelationship>,
     pub(crate) batch_size: usize,
 }
 
@@ -136,6 +137,7 @@ impl RemoteSchema {
             client_headers: false,
             relationships: Vec::new(),
             type_relationships: Vec::new(),
+            remote_relationships: Vec::new(),
             batch_size: DEFAULT_BATCH_SIZE,
         }
     }
@@ -321,9 +323,47 @@ impl RemoteSchema {
         self
     }
 
-    /// How many rows of a [`relationship`](Self::relationship) go in one
-    /// request at most. [`DEFAULT_BATCH_SIZE`] unless given. Lower it for a
-    /// remote that limits how large a query may be.
+    /// Put a field of a remote's query root on one of this remote's object
+    /// types: another remote's, or this one's own. Hasura's remote relationship
+    /// from a remote schema to a remote schema.
+    ///
+    /// The field is there wherever the type is, as that of a
+    /// [`type_relationship`](Self::type_relationship). A role has it if it has
+    ///
+    /// - the type and every field joined on, of this remote. With a `@preset`
+    ///   on one of those, it does not;
+    /// - the root field and every argument the relationship gives, of the
+    ///   other remote. With a `@preset` on one of those, it does not either.
+    ///
+    /// The other remote is sent what a query of the caller's own to it would
+    /// be: its own configured headers and its own settings on whom to tell it
+    /// of, and none of this one's.
+    ///
+    /// The objects of one operation are looked up together, up to the other
+    /// remote's [`batch_size`](Self::batch_size) in one request.
+    ///
+    /// One to a remote that is not configured is refused by
+    /// [`RemoteSchemas::new`](crate::RemoteSchemas::new). One that does not fit
+    /// either remote stops the start. With
+    /// [`start_without_it`](Self::start_without_it) on *this* remote it is left
+    /// out and an error logged. While the other remote is away the field is
+    /// not there.
+    pub fn remote_relationship(mut self, relationship: RemoteToRemoteRelationship) -> Self {
+        self.remote_relationships.push(relationship);
+        self
+    }
+
+    /// The relationships on its types, whatever answers them.
+    pub(crate) fn on_types(&self) -> impl Iterator<Item = OnType> + '_ {
+        let tables = self.type_relationships.iter().cloned().map(OnType::Table);
+        let remotes = self.remote_relationships.iter().cloned();
+        tables.chain(remotes.map(OnType::Remote))
+    }
+
+    /// How many rows of a [`relationship`](Self::relationship) to this remote,
+    /// or objects of a [`remote_relationship`](Self::remote_relationship) to
+    /// it, go in one request at most. [`DEFAULT_BATCH_SIZE`] unless given.
+    /// Lower it for a remote that limits how large a query may be.
     pub fn batch_size(mut self, rows: usize) -> Self {
         self.batch_size = rows;
         self
@@ -418,7 +458,7 @@ impl RemoteSchema {
                 })?;
         }
         let mut seen = BTreeSet::new();
-        for relationship in &self.type_relationships {
+        for relationship in self.on_types() {
             let label = relationship.label();
             relationship
                 .check()

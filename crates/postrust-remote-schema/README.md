@@ -60,7 +60,8 @@ query ($id: ID!) {
 | `public` | off | Everyone may use all of it, except a role with a `role_schema` |
 | `relationship` | none | A field on the rows of a table, see [below](#relationships-from-your-tables) |
 | `type_relationship` | none | Rows of a table on one of the remote's types, see [below](#relationships-to-your-tables). One query for each object |
-| `batch_size` | 100 | Rows of a relationship looked up in one request, at most |
+| `remote_relationship` | none | A field of a remote on one of this remote's types, see [below](#relationships-between-remotes) |
+| `batch_size` | 100 | Rows or objects of a relationship to this remote looked up in one request, at most |
 | `start_without_it` | off | Start even if the remote cannot be introspected |
 
 A remote is introspected once, at start-up. A change to its schema is seen on a restart.
@@ -239,7 +240,7 @@ RemoteSchema::new("users", "https://users.example.com/graphql")
 
 - **Names.** The type and its fields go by the remote's own names, as in Hasura: `User`, and not `Users_User`. The table and its columns go by the database's.
 - **The field** has the type of the table's rows. An `array` takes the arguments of the table's own list field (`where`, `order_by`, `limit`, `offset`, `distinct_on`), and what a client gives narrows the join and cannot widen it.
-- **It is wherever the type is**: below any root field, in what a mutation of the remote gives back, behind a fragment on a member of an interface or a union, and below a [relationship from a table](#relationships-from-your-tables). The two kinds may lead into each other.
+- **It is wherever the type is**: below any root field, in what a mutation of the remote gives back, behind a fragment on a member of an interface or a union, and below a relationship [from a table](#relationships-from-your-tables) or [from a remote](#relationships-between-remotes). All of them may lead into each other.
 - **What it joins on is asked of the remote**, whether or not the client selects it, and a client that did not is not told. It is sent as `postrust__join_<field>`. A client that uses that alias for anything but the field itself is refused. The relationship itself, its arguments and what is selected under it are not sent.
 - **What it can join on** is a field that is a scalar or an enum, not a list, and that needs no argument. With several, all have to be equal. Values are compared as the column's type, so an `ID` can be joined to an `integer`; one that is not a value of that type fails the operation. So does a list or an object in a scalar of the remote's own.
 - **A null in any of them** joins to nothing: null for an `object`, an empty list for an `array`, and the database is not asked.
@@ -251,9 +252,58 @@ RemoteSchema::new("users", "https://users.example.com/graphql")
 
 **In a live query** (below a relationship from a table) a change in the joined rows alone is not noticed, as one at the remote is not.
 
+## Relationships between remotes
+
+`remote_relationship` puts a root query field of a remote on one of the object types of another, or of the same one, with fields of the object for arguments: Hasura's remote relationship from a remote schema to a remote schema. It is given to the remote that has the type.
+
+```rust,no_run
+use postrust_remote_schema::{RemoteSchema, RemoteSchemas, RemoteToRemoteRelationship};
+use serde_json::json;
+
+# fn run() -> anyhow::Result<()> {
+let orders = RemoteSchema::new("orders", "https://orders.example.com/graphql")
+    // order(id: 1) { customer { name } }, by user(id: <customer_id of the order>) of "users"
+    .remote_relationship(
+        RemoteToRemoteRelationship::new("Order", "customer", "users", "user")
+            .field("id", "customer_id"),
+    )
+    // By account { invoices(where: {order: {_eq: <id of the order>}}, state: "open") }
+    .remote_relationship(
+        RemoteToRemoteRelationship::new("Order", "invoices", "users", "account")
+            .then("invoices")
+            .template("where", &json!({"order": {"_eq": "$id"}}))
+            .value("state", "open"),
+    );
+let users = RemoteSchema::new("users", "https://users.example.com/graphql")
+    .type_prefix("Users_");
+RemoteSchemas::new([orders, users])?;
+# Ok(())
+# }
+```
+
+It is made of the two others, and what is said of them holds:
+
+- **On the object's side** it is as a [relationship to a table](#relationships-to-your-tables): the type and its fields go by that remote's own names, the field is wherever the type is, what it joins on is asked for as `postrust__join_<field>` and not shown, and it can join on a scalar or an enum that needs no argument.
+- **On the side of the remote that answers** it is as a [relationship from a table](#relationships-from-your-tables): the arguments, `then`, the type of the field and the errors. **The objects are looked up together**, as [rows are](#how-many-requests): one request for each relationship field at each level of the query, up to the `batch_size` of the remote that answers.
+- **An object in which any of the fields is null is answered null**, and the other remote is not asked, as in Hasura.
+- Each remote is sent its own part of the query and no more: neither the relationship nor its arguments, fragments and variables go to the object's remote.
+
+**Who has it.** A role has the field if
+
+- of the object's remote, it has the type and every field joined on, none of them with a `@preset`; and
+- of the remote that answers, it has the root field, the rest of the way to the answer, and every argument the relationship gives, none of them with a `@preset`. A preset on any other argument is sent.
+
+Where a role has the type and the root field and lacks something else, a warning is logged that names the role, the relationship and the reason. A caller is checked against the remote that answers in each request, as for its root fields.
+
+**What the other remote is told** is what the same caller's own query to it would tell it: its configured headers, and session variables and client headers if *it* has those turned on. No header that is configured for the object's remote is sent to it.
+
+**Circles.** A type may lead to another that leads back, or to itself. A query goes round as often as it says, with at least one request each time, and nothing in this crate limits how deep a query may be.
+
+**What does not fit stops the start**, and the error names the relationship and the remote it is given to. One to a remote that is not configured is refused by `RemoteSchemas::new`. With `start_without_it` on the remote it is *given to*, one that does not fit is left out and an error is logged. While the remote that answers is away, the field is not there. It comes with that remote's own fields, at a reload; if it then turns out not to fit, that is logged, since the server is running.
+
 ## From Hasura metadata
 
-`RemoteSchema::from_hasura_metadata` reads the `remote_schemas` of an exported metadata document (versions 1 to 3, as `serde_json::Value`), or that list alone, permissions and relationships to tables included, and from a whole document the relationships its tables have to them.
+`RemoteSchema::from_hasura_metadata` reads the `remote_schemas` of an exported metadata document (versions 1 to 3, as `serde_json::Value`), or that list alone, permissions and relationships of its types included, and from a whole document the relationships its tables have to them.
 
 ```rust,no_run
 # use postrust_remote_schema::{RemoteSchema, RemoteSchemas};
@@ -276,8 +326,8 @@ What would give a caller more than in Hasura, or a client a wrong answer, is an 
 | Read | `name`, `url`, `url_from_env`, `headers`, `timeout_seconds`, `root_fields_namespace`, `type_names.prefix` and `.suffix`, `forward_client_headers`, `permissions` |
 | Refused | `type_names.mapping`, `field_names`, a `{{...}}` template, a key that is not known |
 | Read, of a table | `remote_relationships` with `to_remote_schema` (`remote_schema`, `lhs_fields`, `remote_field`), and the older `remote_schema`, `hasura_fields`, `remote_field` |
-| Read, of a remote | `remote_relationships` with `to_source` (`relationship_type`, `source`, `table`, `field_mapping`) |
-| Ignored and listed | `remote_relationships` of a remote with `to_remote_schema`, to a source that is not PostgreSQL or not in the document, or that cannot be read; of a table, those with `to_source`, on a computed field, on a source that is not PostgreSQL, to a remote that is not in the document, or that cannot be read |
+| Read, of a remote | `remote_relationships` with `to_source` (`relationship_type`, `source`, `table`, `field_mapping`), or as of a table |
+| Ignored and listed | `remote_relationships` of a remote to a source that is not PostgreSQL or not in the document, to a remote that is not in the document, or that cannot be read; of a table, those with `to_source`, on a computed field, on a source that is not PostgreSQL, to a remote that is not in the document, or that cannot be read |
 
 - **Session variables** are sent to every remote read from metadata, as Hasura does: `send_session_variables` is on for each. A remote that is itself a Hasura, reached with its admin secret, is told the caller's role with it and answers as that role.
 - **A remote with no `permissions`** is for administrators only. Hasura gives it to every role unless `HASURA_GRAPHQL_ENABLE_REMOTE_SCHEMA_PERMISSIONS` is on, which the metadata does not say. Call `roles` or `public` on it for that.
@@ -300,6 +350,16 @@ Relationships to tables, against the same version (`RemoteSchema/Metadata/Remote
 | A relationship on a root type | Accepted | Refused, since to ask a mutation root for a field is to run it |
 | One that does not fit | Left out, as inconsistent metadata | Stops the start, unless `start_without_it` |
 
+Relationships between remotes, against the same version and files. The last five rows of the table above hold for them too, and beside those:
+
+| | Hasura | Here |
+|---|---|---|
+| Queries | One for all the objects of a relationship | The same, up to `batch_size` in each |
+| A role with a preset on an argument it gives | Has it, and the field's value is sent | Does not have it |
+| An object or a list given in part | A client may add to it | Not the client's at all |
+| A list of several values, an enum value, or a null, given to an argument | Refused | Accepted where it fits the argument |
+| A list on the way to the answer | Not checked | Refused at start-up |
+
 ## Security
 
 - **Where requests go** is your configuration and nothing else. No part of a query reaches the URL. Redirects are not followed. A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
@@ -320,7 +380,6 @@ A mutation field selected twice under one name in one operation is refused, beca
 ## Not supported
 
 - Subscriptions. A remote's subscription root is left out.
-- Relationships from a remote's types to another remote. Those [from a table to a remote](#relationships-from-your-tables) and [from a remote's types to a table](#relationships-to-your-tables) are supported.
 - An aggregate of the rows of a relationship to a table, and reading the rows of many objects in one query.
 - A relationship answered from a computed field.
 - An inherited role having what its roles have. It has to be listed, or given a `role_schema`, itself.

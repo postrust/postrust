@@ -15,7 +15,8 @@ use axum::http::Request;
 use axum::Router;
 use postrust_core::AppConfig;
 use postrust_remote_schema::{
-    RemoteRelationship, RemoteSchema, RemoteSchemas, RemoteTypeRelationship,
+    RemoteRelationship, RemoteSchema, RemoteSchemas, RemoteToRemoteRelationship,
+    RemoteTypeRelationship,
 };
 use postrust_server::{Builder, Host};
 use pretty_assertions::assert_eq;
@@ -50,6 +51,14 @@ async fn build(
     host: Host,
     adjust: impl FnOnce(&mut AppConfig),
 ) -> anyhow::Result<Router> {
+    build_with(vec![remote], host, adjust).await
+}
+
+async fn build_with(
+    remotes: Vec<RemoteSchema>,
+    host: Host,
+    adjust: impl FnOnce(&mut AppConfig),
+) -> anyhow::Result<Router> {
     static DOCUMENT: Once = Once::new();
     DOCUMENT.call_once(|| {
         std::env::set_var("PGRST_GRAPHQL_METADATA", PERMISSIONS);
@@ -70,7 +79,7 @@ async fn build(
     config.hasura_admin_secret = Some(SECRET.to_string());
     adjust(&mut config);
     let app = Builder::new(config, host)
-        .plugin(RemoteSchemas::new([remote])?)
+        .plugin(RemoteSchemas::new(remotes)?)
         .build()
         .await?;
     Ok(app.router)
@@ -779,6 +788,86 @@ async fn a_role_is_joined_to_the_rows_it_may_read() {
         let answer = ask(&app, Some(role), &user("name")).await;
         assert_eq!(answer, json!({"data": {"user": {"name": "user 11"}}}));
     }
+    drop_orders(&pool).await;
+}
+
+/// From one remote to another, from there to a table, and from its rows back to
+/// the first: remote, remote, table, remote.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_relationship_between_remotes_leads_on_through_a_table() {
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let _used = orders(&pool).await;
+    let (first, second) = (stub::start().await, stub::start().await);
+    let remotes = vec![
+        RemoteSchema::new("first", &first.url)
+            .roles(["reader", "few", "tableless"])
+            .remote_relationship(
+                RemoteToRemoteRelationship::new("User", "peer", "second", "user").field("id", "id"),
+            )
+            .relationship(
+                RemoteRelationship::new("public", ORDERS, "customer", "user")
+                    .column("id", "customer_id"),
+            ),
+        RemoteSchema::new("second", &second.url)
+            .type_prefix("Second_")
+            .namespace("second")
+            .roles(["reader", "few", "tableless"])
+            .type_relationship(
+                RemoteTypeRelationship::array("User", "orders", "public", ORDERS)
+                    .on("id", "customer_id"),
+            ),
+    ];
+    let app = build_with(remotes, Host::LAMBDA, |_| {}).await.unwrap();
+    first.received();
+    second.received();
+
+    let query = r#"{ user(id: "11") { name peer { __typename
+        orders(order_by: {id: asc}) { id customer { name peer { id } } } } } }"#;
+    let of = |orders: &[u32]| {
+        let orders: Vec<Value> = orders
+            .iter()
+            .map(|id| json!({"id": id, "customer": {"name": "user 11", "peer": {"id": "11"}}}))
+            .collect();
+        json!({"data": {"user": {"name": "user 11",
+            "peer": {"__typename": "Second_User", "orders": orders}}}})
+    };
+    assert_eq!(ask(&app, None, query).await, of(&[1, 3]));
+    // One request each time a remote is come to, for however many orders.
+    let (to_first, to_second) = (first.received(), second.received());
+    assert_eq!((to_first.len(), to_second.len()), (2, 2));
+    assert!(to_second[0].query().contains("postrust__join_id: id"));
+    for part in ["orders", "customer", "peer"] {
+        for sent in to_first.iter().chain(&to_second) {
+            assert!(!sent.query().contains(part), "{part}: {}", sent.query());
+        }
+    }
+
+    assert_eq!(ask(&app, Some("reader"), query).await, of(&[1, 3]));
+    assert_eq!(ask(&app, Some("few"), query).await, of(&[1]));
+    let answer = ask(&app, Some("tableless"), query).await;
+    assert!(answer["errors"].is_array(), "{answer}");
+    let answer = ask(
+        &app,
+        Some("tableless"),
+        r#"{ user(id: "1") { peer { id } } }"#,
+    )
+    .await;
+    assert_eq!(answer, json!({"data": {"user": {"peer": {"id": "1"}}}}));
+
+    // From the table's side, and a customer that is null.
+    let answer = ask(
+        &app,
+        None,
+        &format!("{{ {ORDERS}(order_by: {{id: asc}}) {{ customer {{ peer {{ name }} }} }} }}"),
+    )
+    .await;
+    let peer = |id: u32| json!({"customer": {"peer": {"name": format!("user {id}")}}});
+    assert_eq!(
+        answer["data"][ORDERS],
+        json!([peer(11), peer(12), peer(11), {"customer": null}]),
+        "{answer}"
+    );
     drop_orders(&pool).await;
 }
 

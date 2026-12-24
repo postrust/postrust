@@ -5,6 +5,7 @@
 
 mod joined;
 mod relationships;
+mod remotes;
 #[path = "../tests/stub/mod.rs"]
 mod stub;
 

@@ -1,6 +1,7 @@
 //! A remote's types as async-graphql's, under the names they have here.
 
 use crate::introspection::{Deprecated, FieldDef, InputDef, Kind, Model};
+use crate::joined::Served;
 use crate::plugin::Remote;
 use crate::relationship::Bound;
 use crate::resolve;
@@ -55,7 +56,7 @@ fn input_value(model: &Model, name: &str, def: &InputDef) -> InputValue {
 }
 
 /// Every type of `remote` the schema needs. `joined` are the fields that are
-/// answered from tables, by the remote's name of the type each is on.
+/// answered from elsewhere, by the remote's name of the type each is on.
 pub(crate) fn types(
     remote: &Arc<Remote>,
     model: &Arc<Model>,
@@ -285,17 +286,18 @@ impl Root {
     }
 }
 
-/// Add everything `remote` has to a schema.
+/// Add everything `remote` has to a schema, which every one of `served` is in.
 ///
 /// Fails on a relationship to a table or a column that is not there.
 pub(crate) fn extend(
     remote: &Arc<Remote>,
     model: &Arc<Model>,
+    served: &[Served],
     schema: &mut SchemaExtender,
 ) -> Result<(), String> {
     let mut joined: HashMap<String, Vec<Field>> = HashMap::new();
     for join in model.joins() {
-        if let Some(field) = join.field(remote, model, schema)? {
+        if let Some(field) = join.field(remote, model, served, schema)? {
             let of = joined.entry(join.type_name().to_string()).or_default();
             of.push(field);
         }

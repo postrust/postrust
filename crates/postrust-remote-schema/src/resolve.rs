@@ -138,7 +138,11 @@ fn permitted(
     Err(message)
 }
 
-/// Resolve a relationship for one row of a table, whose columns are `row`.
+/// Resolve a relationship for one row of a table, whose columns are `row`, or
+/// for one object of a remote and those of its fields.
+///
+/// `remote` is the one that answers it. What it is sent is what a query of the
+/// caller's own to it would be, and nothing of wherever the row is from.
 pub(crate) fn related<'a>(
     remote: Arc<Remote>,
     model: Arc<Model>,
@@ -221,12 +225,17 @@ pub(crate) fn child<'a>(
         .downcast_ref::<Json>()
         .and_then(|parent| parent.get(key))
         .ok_or_else(|| "is missing".to_string())
-        .and_then(|value| convert(model, ty, value, &|object| FieldValue::borrowed_any(object)))
-        .map_err(|e| error("remote-schema-error", &ctx, unusable(remote, key, &e)));
+        .and_then(|value| convert(model, ty, value, &|object| FieldValue::borrowed_any(object)));
     match value {
         Ok(value) => FieldFuture::Value(value),
-        Err(e) => FieldFuture::new(async move { Err::<Option<FieldValue<'a>>, _>(e) }),
+        Err(e) => failed(&ctx, unusable(remote, key, &e)),
     }
+}
+
+/// Fail a field for what a remote answered.
+pub(crate) fn failed<'a>(ctx: &ResolverContext<'_>, message: String) -> FieldFuture<'a> {
+    let e = error("remote-schema-error", ctx, message);
+    FieldFuture::new(async move { Err::<Option<FieldValue<'a>>, _>(e) })
 }
 
 pub(crate) fn unusable(remote: &Remote, key: &str, reason: &str) -> String {
