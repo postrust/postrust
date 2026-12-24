@@ -83,7 +83,15 @@ releases are described by their tags and the pull requests behind them.
 - **A request the database refuses for want of a privilege says so over
   REST.** The 401 or 403 carried "Database error"; it now says "Permission
   denied", with a hint to name the readable columns in `select` where the
-  role is granted by column. What the database named is still only logged.
+  role is granted by column (only where a table or view was refused, not a
+  row a policy turned away). What the database named is still only logged.
+- **A table with no columns no longer takes GraphQL down.** `CREATE TABLE t
+  ()` in an exposed schema left the server with no GraphQL schema at all
+  ("Type "t" not found"); the table is now left out and the rest served.
+- **The schema cache is read from one snapshot.** Its catalog queries each
+  saw the database as it was at their own moment, so a table created or
+  dropped while the cache loaded could be half there: now and then that
+  was the same failure as above, at start-up or on a reload.
 - **A token for a role the database has none of is told so.** The 401 it
   got carried `PGRST500` and "Database error"; it now carries `PGRST505`
   and says that the token's role is not one the server has.

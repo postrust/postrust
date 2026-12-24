@@ -49,7 +49,7 @@ pub struct ValidationRequest<'a> {
     /// and the mutation's arguments for an update or a delete.
     pub input: Vec<Value>,
     /// The headers the caller's request came with, for a check that asked for
-    /// them. Empty where the request had none to give, as over a WebSocket.
+    /// them. Over a WebSocket they are those the connection was opened with.
     pub client_headers: &'a [(String, String)],
 }
 

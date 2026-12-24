@@ -276,6 +276,7 @@ impl GraphQLState {
         schema_cache: Arc<SchemaCache>,
         config: SchemaConfig,
     ) -> Result<Self, GraphQLError> {
+        let schema_cache = with_something_in_every_table(schema_cache);
         let unrestricted = unrestricted_view(&schema_cache, &config);
         let generated_schema = build_schema(&unrestricted, &config);
         let subscription_fields = if config.enable_subscriptions {
@@ -2190,6 +2191,32 @@ fn create_aggregate_types(base_name: &str, object: &TableObjectType) -> Vec<Obje
 /// The column enum a `count(columns:)` draws from.
 fn agg_select_column(base_name: &str) -> String {
     crate::input::order_by::select_column_type_name(base_name)
+}
+
+/// The cache without the tables that have no columns.
+///
+/// `CREATE TABLE t ()` is a table, and a GraphQL object or input has to have
+/// a field: its types could not be built, and that took every other table's
+/// API down with it. Taken out here, of the cache as the database has it,
+/// and not where types are made: a role's view of a table it may count and
+/// not read has no columns either, and that one is served.
+fn with_something_in_every_table(cache: Arc<SchemaCache>) -> Arc<SchemaCache> {
+    if cache.tables.values().all(|table| !table.columns.is_empty()) {
+        return cache;
+    }
+    let mut kept = (*cache).clone();
+    kept.tables.retain(|_, table| {
+        let has_columns = !table.columns.is_empty();
+        if !has_columns {
+            tracing::warn!(
+                "GraphQL: {}.{} has no columns, which no GraphQL type can say; it is left out",
+                table.schema,
+                table.name
+            );
+        }
+        has_columns
+    });
+    Arc::new(kept)
 }
 
 /// The key a relationship's rows are kept under in their parent's row.

@@ -2264,6 +2264,34 @@ async fn to_one_relationship_is_embedded() {
     drop_schema(&pool, &schema).await;
 }
 
+/// A table with no columns is a table PostgreSQL allows and a type GraphQL
+/// does not. It is left out, and the tables beside it are served.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_table_without_columns_is_left_out_and_the_rest_are_served() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nocolumns");
+    create_related_schema(&pool, &schema).await;
+    pool.execute(AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.nothing (); \
+         CREATE TABLE {schema}.emptied (gone int); \
+         ALTER TABLE {schema}.emptied DROP COLUMN gone"
+    )))
+    .await
+    .expect("setup failed");
+
+    let state = build_state(&pool, &schema, None, false).await;
+    let sdl = state.schema.sdl();
+    assert!(
+        !sdl.contains("nothing") && !sdl.contains("emptied"),
+        "{sdl}"
+    );
+    let data = execute_ok(&state, &pool, &schema, "{ authors { name } }").await;
+    assert_eq!(data["authors"].as_array().map(Vec::len), Some(3));
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// One relationship asked for twice, under two aliases, is two readings of
 /// it: each with its own arguments and its own selection. A client compares
 /// "in print" with "out of print" this way, and a fragment-heavy one names the
