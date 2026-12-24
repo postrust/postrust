@@ -2,9 +2,10 @@
 
 use crate::custom::{fields, is_declarable, parse_type, Fields, Side, Types, Written};
 use crate::headers::is_framing;
-use crate::transform::{Request, RequestTransform, Response, ResponseTransform};
-use postrust_kriti::Error as TemplateError;
 use postrust_server::graphql::async_graphql::dynamic::TypeRef;
+use postrust_webhook_transform::{
+    Invalid, Request, RequestTransform, Response, ResponseTransform, TemplateError,
+};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Url;
 use std::collections::BTreeSet;
@@ -360,16 +361,29 @@ impl Action {
                 return Err(refused("it is given twice"));
             }
         }
-        let request = self.request.as_ref();
-        let response = self.response.as_ref();
+        let unusable = |e: Invalid| match e {
+            Invalid::Template { part, error } => ConfigError::Template {
+                action: action(),
+                part,
+                error,
+            },
+            Invalid::Header { header, reason } => ConfigError::InvalidHeader {
+                action: action(),
+                header,
+                reason,
+            },
+            other => invalid(other.to_string()),
+        };
+        let request = self.request.as_ref().map(Request::compile);
+        let response = self.response.as_ref().map(Response::compile);
         Ok(Resolved {
             arguments,
             output,
             url,
             base_url,
             headers,
-            request: request.map(|t| t.compile(&self.name)).transpose()?,
-            response: response.map(|t| t.compile(&self.name)).transpose()?,
+            request: request.transpose().map_err(unusable)?,
+            response: response.transpose().map_err(unusable)?,
         })
     }
 }

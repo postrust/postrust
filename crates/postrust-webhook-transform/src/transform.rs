@@ -1,32 +1,26 @@
-//! Hasura's REST connectors: templates that change the request a handler is
-//! sent, and what its answer is read as.
+//! What a transform is, and what it does to a request and an answer.
 //!
-//! Checked against graphql-engine 2.48.1 (`RQL/DDL/Webhook/Transform` and
-//! `callWebhook` in `GraphQL/Execute/Action.hs`). What is easy to get wrong:
+//! Checked against graphql-engine 2.48.1 (`RQL/DDL/Webhook/Transform`,
+//! `callWebhook` in `GraphQL/Execute/Action.hs`, and `mkRequest` and
+//! `invokeRequest` in `Eventing/HTTP.hs`). What is easy to get wrong:
 //!
 //! - every template of a request sees the request as it was before any of
 //!   them;
 //! - the query of a URL's template is dropped: a request has the query that
-//!   its own templates make, or else the handler's;
-//! - an answer is transformed whatever its status is, and one that is no JSON
-//!   is a null to its template.
-//!
-//! What goes wrong here goes to the log with the place in the template. The
-//! client is told which of the two transforms failed and no more.
+//!   its own templates make, or else the webhook's;
+//! - an answer that is no JSON is a null to its template.
 
-use crate::client::Failure;
-use crate::config::ConfigError;
 use crate::headers::{is_framing, plain};
 use postrust_kriti::{Environment, Template, DEFAULT_LIMIT};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Method, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::fmt;
 
 /// Text that may have a credential in it, and so is not shown.
-#[derive(Clone)]
-struct Hidden(String);
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Hidden(pub(crate) String);
 
 impl fmt::Debug for Hidden {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -34,8 +28,8 @@ impl fmt::Debug for Hidden {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Body {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Body {
     Json(Hidden),
     Form(Vec<(String, Hidden)>),
     Remove,
@@ -58,30 +52,25 @@ impl Body {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Query {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Query {
     /// Names and values, a name alone among them.
     Parameters(Vec<(Hidden, Option<Hidden>)>),
     Text(Hidden),
 }
 
-/// Changes to the request an action's handler is sent: Hasura's
-/// `request_transform`, in version 2.
+/// Changes to the request a webhook is sent, an action's handler or that of a
+/// trigger: Hasura's `request_transform`, in version 2.
 ///
 /// ```
-/// use postrust_actions::{Action, RequestTransform};
+/// use postrust_webhook_transform::RequestTransform;
 ///
-/// let user = Action::query("user", "https://api.example.com")
-///     .argument("id", "Int!")
-///     .returns("User")
-///     .request_transform(
-///         RequestTransform::new()
-///             .method("GET")
-///             .url("{{$base_url}}/users/{{$body.input.id}}")
-///             .query("as", "{{$session_variables['x-hasura-user-id']}}")
-///             .remove_body()
-///             .remove_header("content-type"),
-///     );
+/// let transform = RequestTransform::new()
+///     .method("PUT")
+///     .url("{{$base_url}}/users/{{$body.input.id}}")
+///     .query("as", "{{$session_variables['x-hasura-user-id']}}")
+///     .body(r#"{"name": {{$body.input.name}}}"#)
+///     .remove_header("x-internal");
 /// ```
 ///
 /// Everything is a [Kriti](https://github.com/hasura/kriti-lang) template. A
@@ -90,25 +79,25 @@ enum Query {
 ///
 /// | | |
 /// |---|---|
-/// | `$body` | what the handler would be sent: `action`, `input`, `session_variables` and `request_query` |
-/// | `$base_url` | the handler's URL as it is configured, with the environment's variables filled in |
-/// | `$session_variables` | the session this server verified |
-/// | `$query_params` | the query of the handler's URL, a list of a name and a value each |
+/// | `$body` | what the webhook would be sent. Of an action: `action`, `input`, `session_variables` and `request_query`. Of an event trigger: `event`, `table`, `trigger`, `id` and so on. Of a cron trigger: `payload`, `name`, `scheduled_time` and so on |
+/// | `$base_url` | the webhook's URL as it is configured, with the environment's variables filled in |
+/// | `$session_variables` | the session an action was called with, or that of the write an event is about. Null for a cron trigger |
+/// | `$query_params` | the query of the webhook's URL, a list of a name and a value each |
 /// | `getSessionVariable("x-hasura-user-id")` | one session variable, or an error if there is none |
 ///
 /// Environment variables cannot be used in a template: `{{NAME}}` is a
-/// variable of the template's there. Have the handler's URL or a configured
+/// variable of the template's there. Have the webhook's URL or a configured
 /// header name one.
 ///
-/// Templates are parsed by [`Actions::new`](crate::Actions::new).
-#[derive(Debug, Clone, Default)]
+/// Templates are parsed when the plugin is made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestTransform {
-    method: Option<String>,
-    url: Option<Hidden>,
-    query: Option<Query>,
-    body: Option<Body>,
-    add_headers: Vec<(String, Hidden)>,
-    remove_headers: Vec<String>,
+    pub(crate) method: Option<String>,
+    pub(crate) url: Option<Hidden>,
+    pub(crate) query: Option<Query>,
+    pub(crate) body: Option<Body>,
+    pub(crate) add_headers: Vec<(String, Hidden)>,
+    pub(crate) remove_headers: Vec<String>,
 }
 
 impl RequestTransform {
@@ -125,15 +114,15 @@ impl RequestTransform {
     }
 
     /// Send the request to the URL this template makes. It is used in place of
-    /// the handler's and not added to it, so it starts with `{{$base_url}}` as
+    /// the webhook's and not added to it, so it starts with `{{$base_url}}` as
     /// a rule.
     ///
     /// **A query in it is not sent**, as in Hasura: that is what
     /// [`query`](Self::query) is for.
     ///
     /// Put what a client sent through `escapeUri`. A template that uses
-    /// `$base_url` has to come to a URL at the handler's own scheme, host and
-    /// port, or the action fails: `{{$base_url}}{{$body.input.path}}` would
+    /// `$base_url` has to come to a URL at the webhook's own scheme, host and
+    /// port, or the call fails: `{{$base_url}}{{$body.input.path}}` would
     /// otherwise let a client lengthen the host's name. One that does not use
     /// it goes wherever it says, as in Hasura.
     pub fn url(mut self, template: impl Into<String>) -> Self {
@@ -141,7 +130,7 @@ impl RequestTransform {
         self
     }
 
-    /// Send a query parameter, and none of those in the handler's URL. Both
+    /// Send a query parameter, and none of those in the webhook's URL. Both
     /// the name and the value are templates, and both are encoded. One whose
     /// name or value comes to `null` is left out, which is what
     /// `{{$body.input?.after}}` does without an `after`.
@@ -160,14 +149,14 @@ impl RequestTransform {
         self
     }
 
-    /// None of the handler's own parameters, whether or not others follow.
+    /// None of the webhook's own parameters, whether or not others follow.
     pub(crate) fn without_query(mut self) -> Self {
         self.query = Some(Query::Parameters(Vec::new()));
         self
     }
 
     /// Send the query this template makes, `a=1&b=2`, in place of the one in
-    /// the handler's URL. It is read and encoded again, so a `&` in a value
+    /// the webhook's URL. It is read and encoded again, so a `&` in a value
     /// has to go through `escapeUri`.
     ///
     /// Takes the place of what [`query`](Self::query) was given.
@@ -201,7 +190,7 @@ impl RequestTransform {
     }
 
     /// Send a header whose value this template makes, in place of any of that
-    /// name: a configured one, a client's that is forwarded, or
+    /// name: a configured one, a client's that an action forwards, or
     /// `Content-Type`.
     pub fn header(mut self, name: impl Into<String>, template: impl Into<String>) -> Self {
         self.add_headers
@@ -220,101 +209,38 @@ impl RequestTransform {
         self.body = Some(Body::form(fields));
         self
     }
-
-    pub(crate) fn compile(&self, action: &str) -> Result<Request, ConfigError> {
-        let text = |part: &str, text: &Hidden| {
-            let part = format!("request_transform.{part}");
-            parsed(action, part, Template::parse_text(&text.0))
-        };
-        let method = match self.method.as_deref() {
-            None => Method::POST,
-            // A tunnel, which this client would not speak HTTP into.
-            Some(method) => Method::from_bytes(method.as_bytes())
-                .ok()
-                .filter(|method| *method != Method::CONNECT)
-                .ok_or_else(|| ConfigError::Invalid {
-                    action: action.to_string(),
-                    reason: format!("request_transform: {method:?} is not a usable method"),
-                })?,
-        };
-        let query = match &self.query {
-            None => None,
-            Some(Query::Text(template)) => Some(QueryOf::Text(text("query_params", template)?)),
-            Some(Query::Parameters(all)) => {
-                let all = all.iter().map(|(name, value)| {
-                    let value = value.as_ref().map(|value| text("query_params", value));
-                    Ok((text("query_params", name)?, value.transpose()?))
-                });
-                Some(QueryOf::Parameters(all.collect::<Result<_, _>>()?))
-            }
-        };
-
-        let refused = |header: &str, reason: &'static str| ConfigError::InvalidHeader {
-            action: action.to_string(),
-            header: header.to_string(),
-            reason,
-        };
-        let header = |name: &str| {
-            HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| refused(name, "it is not a valid header name"))
-        };
-        let mut add: Vec<(HeaderName, Template)> = Vec::new();
-        for (name, value) in &self.add_headers {
-            let parsed = header(name)?;
-            if is_framing(parsed.as_str()) {
-                return Err(refused(name, "it is set by the server itself"));
-            }
-            let same = |other: &HeaderName| plain(other.as_str()) == plain(name);
-            if add.iter().any(|(other, _)| same(other)) {
-                return Err(refused(name, "it is given twice"));
-            }
-            let part = format!("request_headers.add_headers.{name}");
-            add.push((parsed, text(&part, value)?));
-        }
-        Ok(Request {
-            method,
-            url: self.url.as_ref().map(|url| text("url", url)).transpose()?,
-            query,
-            body: BodyOf::compile(self.body.as_ref(), action, "request_transform")?,
-            add,
-            remove: self
-                .remove_headers
-                .iter()
-                .map(|name| header(name))
-                .collect::<Result<_, _>>()?,
-        })
-    }
 }
 
-/// A change to what a handler's answer is read as: Hasura's
+/// A change to what a webhook's answer is read as: Hasura's
 /// `response_transform`, in version 2.
 ///
 /// ```
-/// use postrust_actions::{Action, ResponseTransform};
+/// use postrust_webhook_transform::ResponseTransform;
 ///
-/// let ids = Action::query("order_ids", "https://api.example.com/orders")
-///     .returns("[Int!]!")
-///     .response_transform(ResponseTransform::new().body(
-///         "{{ range _, order := $body.orders }} {{ order.id }} {{ end }}",
-///     ));
+/// let ids = ResponseTransform::new()
+///     .body("{{ range _, order := $body.orders }} {{ order.id }} {{ end }}");
 /// ```
 ///
 /// The template can name
 ///
 /// | | |
 /// |---|---|
-/// | `$body` | what the handler answered, or null if that is no JSON |
+/// | `$body` | what the webhook answered, or null if that is no JSON |
 /// | `$response.status` | the HTTP status it answered with |
-/// | `$session_variables` | the session this server verified |
-/// | `$request` | what was sent, if there is a [`RequestTransform`]: `$request.body.body` is the body, `$request.body.base_url` the handler's URL. Null without one |
+/// | `$session_variables` | as for a [`RequestTransform`] |
+/// | `$request` | what was sent, if there is a [`RequestTransform`]: `$request.body.body` is the body, `$request.body.base_url` the webhook's URL. Null without one |
 /// | `getSessionVariable("x-hasura-user-id")` | one session variable, or an error if there is none |
 ///
-/// **It is evaluated whatever the status is.** What it makes of an answer with
-/// a 4xx has to have the `message` that refusal is told with, so a template of
-/// a handler that refuses anything looks at `$response.status` first.
-#[derive(Debug, Clone, Default)]
+/// **For an action it is evaluated whatever the status is.** What it makes of
+/// an answer with a 4xx has to have the `message` that refusal is told with, so
+/// a template of a handler that refuses anything looks at `$response.status`
+/// first.
+///
+/// **For a trigger it is evaluated for a 2xx alone**, and what it makes goes in
+/// the log of the attempt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResponseTransform {
-    body: Option<Body>,
+    pub(crate) body: Option<Body>,
 }
 
 impl ResponseTransform {
@@ -341,27 +267,42 @@ impl ResponseTransform {
         self.body = Some(Body::Remove);
         self
     }
+}
 
-    pub(crate) fn compile(&self, action: &str) -> Result<Response, ConfigError> {
-        let body = BodyOf::compile(self.body.as_ref(), action, "response_transform")?;
-        Ok(Response { body })
-    }
+/// Why a transform cannot be used. Found when it is compiled.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Invalid {
+    /// A template that is not one.
+    #[error("{part} is not a usable template: {error}")]
+    Template {
+        /// Which template, by its key in Hasura's metadata.
+        part: String,
+        /// What is wrong with it, and where in it.
+        error: postrust_kriti::Error,
+    },
+    /// A header that cannot be added or removed.
+    #[error("request_transform: header {header:?} is not usable: {reason}")]
+    Header {
+        /// The header's name.
+        header: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A method that cannot be sent.
+    #[error("request_transform: {0:?} is not a usable method")]
+    Method(String),
 }
 
 fn parsed(
-    action: &str,
     part: String,
     template: Result<Template, postrust_kriti::Error>,
-) -> Result<Template, ConfigError> {
-    template.map_err(|error| ConfigError::Template {
-        action: action.to_string(),
-        part,
-        error,
-    })
+) -> Result<Template, Invalid> {
+    template.map_err(|error| Invalid::Template { part, error })
 }
 
 /// A [`RequestTransform`], checked.
-pub(crate) struct Request {
+pub struct Request {
     method: Method,
     url: Option<Template>,
     query: Option<QueryOf>,
@@ -382,42 +323,75 @@ enum BodyOf {
 }
 
 /// A [`ResponseTransform`], checked.
-pub(crate) struct Response {
+pub struct Response {
     body: Option<BodyOf>,
 }
 
 /// What is sent.
-pub(crate) struct Outgoing<'p> {
-    pub(crate) method: Method,
-    pub(crate) url: Url,
-    pub(crate) headers: HeaderMap,
-    pub(crate) body: Sent<'p>,
+pub struct Outgoing<'p> {
+    /// The method.
+    pub method: Method,
+    /// Where to.
+    pub url: Url,
+    /// All the headers but those the HTTP client puts in itself.
+    pub headers: HeaderMap,
+    /// The body.
+    pub body: Sent<'p>,
 }
 
-pub(crate) enum Sent<'p> {
+/// The body of a request.
+pub enum Sent<'p> {
+    /// JSON.
     Json(Cow<'p, Value>),
+    /// `application/x-www-form-urlencoded`, encoded.
     Form(String),
+    /// None at all.
     Nothing,
+}
+
+impl<'p> Outgoing<'p> {
+    /// `call` as it is where nothing transforms it: a POST of its payload to
+    /// its URL.
+    pub fn untransformed(call: &Call<'p>, headers: HeaderMap) -> Self {
+        Outgoing {
+            method: Method::POST,
+            url: call.url.clone(),
+            headers,
+            body: Sent::Json(Cow::Borrowed(call.payload)),
+        }
+    }
+
+    /// The same for `client` to send. The headers go into it and are gone from
+    /// here. The rest is left for [`Response::apply`].
+    pub fn take_request(&mut self, client: &Client) -> RequestBuilder {
+        let request = client
+            .request(self.method.clone(), self.url.clone())
+            .headers(std::mem::take(&mut self.headers));
+        match &self.body {
+            Sent::Json(body) => request.body(body.to_string()),
+            Sent::Form(body) => request.body(body.clone()),
+            Sent::Nothing => request,
+        }
+    }
 }
 
 /// One call, as it is before any transform.
 #[derive(Clone, Copy)]
-pub(crate) struct Call<'c> {
-    /// The handler's URL as it is configured.
-    pub(crate) base_url: &'c str,
-    pub(crate) url: &'c Url,
-    pub(crate) payload: &'c Value,
+pub struct Call<'c> {
+    /// The webhook's URL as it is configured, for the templates that name it.
+    /// It is given to them as it was written, and not as `url` writes it.
+    pub base_url: &'c str,
+    /// The same, parsed.
+    pub url: &'c Url,
+    /// What it is sent.
+    pub payload: &'c Value,
+    /// The `$session_variables`, or a null.
+    pub session: &'c Value,
 }
 
 impl<'c> Call<'c> {
-    fn session(&self) -> &'c Value {
-        self.payload
-            .get("session_variables")
-            .unwrap_or(&Value::Null)
-    }
-
     fn environment(&self) -> Environment<'c> {
-        let session = self.session();
+        let session = self.session;
         Environment::new()
             .variable("$session_variables", session)
             .function("getSessionVariable", move |name| match name {
@@ -435,6 +409,12 @@ impl<'c> Call<'c> {
 
 /// What is wrong, and with which part.
 type Fault = String;
+
+/// Why a transform came to nothing: which template, where in it, and what is
+/// wrong. It has no value in it, so it can be logged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Failure(String);
 
 fn evaluate(part: &str, template: &Template, environment: &Environment) -> Result<Value, Fault> {
     let value = template.evaluate(environment);
@@ -455,23 +435,19 @@ fn evaluate_text(
 }
 
 impl BodyOf {
-    fn compile(
-        body: Option<&Body>,
-        action: &str,
-        transform: &str,
-    ) -> Result<Option<Self>, ConfigError> {
+    fn compile(body: Option<&Body>, transform: &str) -> Result<Option<Self>, Invalid> {
         Ok(match body {
             None => None,
             Some(Body::Remove) => Some(BodyOf::Remove),
             Some(Body::Json(template)) => {
                 let part = format!("{transform}.body");
-                let template = parsed(action, part, Template::parse(&template.0))?;
+                let template = parsed(part, Template::parse(&template.0))?;
                 Some(BodyOf::Json(template))
             }
             Some(Body::Form(fields)) => {
                 let fields = fields.iter().map(|(name, template)| {
                     let part = format!("{transform}.body.form_template.{name}");
-                    let template = parsed(action, part, Template::parse_text(&template.0))?;
+                    let template = parsed(part, Template::parse_text(&template.0))?;
                     Ok((name.clone(), template))
                 });
                 Some(BodyOf::Form(fields.collect::<Result<_, _>>()?))
@@ -509,20 +485,85 @@ impl BodyOf {
 }
 
 impl Request {
-    /// Whether a header that would be sent still is, or another in its place.
-    pub(crate) fn keeps(&self, name: &HeaderName) -> bool {
+    /// Check `transform` and parse its templates.
+    pub fn compile(transform: &RequestTransform) -> Result<Self, Invalid> {
+        let text = |part: &str, text: &Hidden| {
+            let part = format!("request_transform.{part}");
+            parsed(part, Template::parse_text(&text.0))
+        };
+        let method = match transform.method.as_deref() {
+            None => Method::POST,
+            // A tunnel, which this client would not speak HTTP into.
+            Some(method) => Method::from_bytes(method.as_bytes())
+                .ok()
+                .filter(|method| *method != Method::CONNECT)
+                .ok_or_else(|| Invalid::Method(method.to_string()))?,
+        };
+        let query = match &transform.query {
+            None => None,
+            Some(Query::Text(template)) => Some(QueryOf::Text(text("query_params", template)?)),
+            Some(Query::Parameters(all)) => {
+                let all = all.iter().map(|(name, value)| {
+                    let value = value.as_ref().map(|value| text("query_params", value));
+                    Ok((text("query_params", name)?, value.transpose()?))
+                });
+                Some(QueryOf::Parameters(all.collect::<Result<_, _>>()?))
+            }
+        };
+
+        let refused = |header: &str, reason: &'static str| Invalid::Header {
+            header: header.to_string(),
+            reason,
+        };
+        let header = |name: &str| {
+            HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| refused(name, "it is not a valid header name"))
+        };
+        let mut add: Vec<(HeaderName, Template)> = Vec::new();
+        for (name, value) in &transform.add_headers {
+            let parsed = header(name)?;
+            if is_framing(parsed.as_str()) {
+                return Err(refused(name, "it is set by the server itself"));
+            }
+            let same = |other: &HeaderName| plain(other.as_str()) == plain(name);
+            if add.iter().any(|(other, _)| same(other)) {
+                return Err(refused(name, "it is given twice"));
+            }
+            let part = format!("request_headers.add_headers.{name}");
+            add.push((parsed, text(&part, value)?));
+        }
+        Ok(Request {
+            method,
+            url: transform
+                .url
+                .as_ref()
+                .map(|url| text("url", url))
+                .transpose()?,
+            query,
+            body: BodyOf::compile(transform.body.as_ref(), "request_transform")?,
+            add,
+            remove: transform
+                .remove_headers
+                .iter()
+                .map(|name| header(name))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Whether `variable` is anywhere in the template of the URL.
+    pub fn url_mentions(&self, variable: &str) -> bool {
+        self.url.as_ref().is_some_and(|url| url.mentions(variable))
+    }
+
+    /// Whether a header that would be sent still is.
+    pub fn keeps(&self, name: &HeaderName) -> bool {
         let same = |(other, _): &(HeaderName, _)| plain(other.as_str()) == plain(name.as_str());
         !self.remove.contains(name) && !self.add.iter().any(same)
     }
 
     /// The request that is sent in place of `call` with `headers`.
-    pub(crate) fn apply<'p>(
-        &self,
-        call: &Call<'p>,
-        headers: HeaderMap,
-    ) -> Result<Outgoing<'p>, Failure> {
-        self.make(call, headers)
-            .map_err(|detail| Failure::Transform("request", detail))
+    pub fn apply<'p>(&self, call: &Call<'p>, headers: HeaderMap) -> Result<Outgoing<'p>, Failure> {
+        self.make(call, headers).map_err(Failure)
     }
 
     fn make<'p>(&self, call: &Call<'p>, mut headers: HeaderMap) -> Result<Outgoing<'p>, Fault> {
@@ -539,12 +580,12 @@ impl Request {
             Some(template) => match evaluate("url", template, &environment)? {
                 Value::String(text) => {
                     let url = address(&text).map_err(|e| format!("url: {e}"))?;
-                    // A template made of the handler's URL is meant for the
-                    // handler. Stricter than Hasura: there
+                    // A template made of the webhook's URL is meant for the
+                    // webhook. Stricter than Hasura: there
                     // `{{$base_url}}{{$body.input.path}}` has a client lengthen
                     // the host's name, and be sent the configured headers.
                     if template.mentions("$base_url") && url.origin() != call.url.origin() {
-                        return Err("url: it uses $base_url and is not at the handler's \
+                        return Err("url: it uses $base_url and is not at the webhook's \
                                     host and port"
                             .to_string());
                     }
@@ -611,9 +652,15 @@ impl Request {
 }
 
 impl Response {
+    /// Check `transform` and parse its template.
+    pub fn compile(transform: &ResponseTransform) -> Result<Self, Invalid> {
+        let body = BodyOf::compile(transform.body.as_ref(), "response_transform")?;
+        Ok(Response { body })
+    }
+
     /// What `answer` is read as. `sent` is the request, where it was
     /// transformed, and `max_bytes` what an answer may be long.
-    pub(crate) fn apply(
+    pub fn apply(
         &self,
         call: &Call<'_>,
         sent: Option<&Outgoing<'_>>,
@@ -633,9 +680,7 @@ impl Response {
         if body.mentions("$request") {
             environment = environment.variable("$request", request_as_json(call, sent));
         }
-        let made = body
-            .evaluate(&environment)
-            .map_err(|detail| Failure::Transform("response", detail))?;
+        let made = body.evaluate(&environment).map_err(Failure)?;
         Ok(match made {
             Sent::Json(value) => value.into_owned(),
             Sent::Form(text) => Value::String(text),
@@ -657,7 +702,7 @@ fn request_as_json(call: &Call<'_>, sent: Option<&Outgoing<'_>>) -> Value {
     };
     let seen = json!({
         "body": body,
-        "session_variables": call.session(),
+        "session_variables": call.session,
         "base_url": call.base_url,
         "query_params": query_as_json(&read_query(sent.url.query().unwrap_or_default())),
     });
@@ -801,6 +846,7 @@ mod tests {
             base_url: BASE,
             url: &url,
             payload: &payload,
+            session: &payload["session_variables"],
         };
         let headers = [
             ("content-type", "application/json"),
@@ -812,7 +858,9 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
             .collect();
-        let sent = transform.compile("make").unwrap().apply(&call, headers)?;
+        let sent = Request::compile(&transform)
+            .unwrap()
+            .apply(&call, headers)?;
         let mut headers: Vec<String> = sent
             .headers
             .iter()
@@ -833,8 +881,7 @@ mod tests {
 
     fn fails(transform: RequestTransform) -> String {
         let failure = sent(transform).map(|sent| sent.0).unwrap_err();
-        assert_eq!(failure.to_string(), "its request transform failed");
-        let detail = failure.detail();
+        let detail = failure.to_string();
         assert!(!detail.contains("hunter2"), "{detail}");
         detail
     }
@@ -852,7 +899,7 @@ mod tests {
     fn a_method_is_sent_as_it_is_written() {
         assert!(line(RequestTransform::new().method("PATCH")).starts_with("PATCH "));
         for method in ["", "A B", "CONNECT"] {
-            let refused = RequestTransform::new().method(method).compile("make");
+            let refused = Request::compile(&RequestTransform::new().method(method));
             assert!(refused.is_err(), "{method:?}");
         }
     }
@@ -985,11 +1032,8 @@ mod tests {
                 .header("X_A", "1"),
             RequestTransform::new().remove_header("a b"),
         ] {
-            let refused = transform.compile("make").err().unwrap();
-            assert!(
-                matches!(refused, ConfigError::InvalidHeader { .. }),
-                "{refused}"
-            );
+            let refused = Request::compile(&transform).err().unwrap();
+            assert!(matches!(refused, Invalid::Header { .. }), "{refused}");
         }
     }
 
@@ -997,20 +1041,32 @@ mod tests {
     fn a_bad_template_is_found_when_it_is_compiled() {
         let new = RequestTransform::new;
         for (transform, message) in [
-            (new().url("a{{ }}"), "request_transform.url of action \"make\" is not a usable template: line 1, column 5"),
+            (
+                new().url("a{{ }}"),
+                "request_transform.url is not a usable template: line 1, column 5",
+            ),
             (new().query("a", "{{"), "request_transform.query_params"),
             (new().query("{{", "a"), "request_transform.query_params"),
             (new().query_string("{{"), "request_transform.query_params"),
-            (new().body("{\n]"), "request_transform.body of action \"make\" is not a usable template: line 2, column 1"),
-            (new().form("f", "{{"), "request_transform.body.form_template.f"),
-            (new().header("x-a", "hunter2{{"), "request_transform.request_headers.add_headers.x-a"),
+            (
+                new().body("{\n]"),
+                "request_transform.body is not a usable template: line 2, column 1",
+            ),
+            (
+                new().form("f", "{{"),
+                "request_transform.body.form_template.f",
+            ),
+            (
+                new().header("x-a", "hunter2{{"),
+                "request_transform.request_headers.add_headers.x-a",
+            ),
         ] {
             assert!(!format!("{transform:?}").contains("hunter2"));
-            let refused = transform.compile("make").err().unwrap().to_string();
+            let refused = Request::compile(&transform).err().unwrap().to_string();
             assert!(refused.contains(message), "{refused}");
             assert!(!refused.contains("hunter2"), "{refused}");
         }
-        let refused = ResponseTransform::new().body("nope {{").compile("make");
+        let refused = Response::compile(&ResponseTransform::new().body("nope {{"));
         let refused = refused.err().unwrap().to_string();
         assert!(refused.contains("response_transform.body"), "{refused}");
     }
@@ -1022,12 +1078,13 @@ mod tests {
             base_url: BASE,
             url: &url,
             payload: &payload,
+            session: &payload["session_variables"],
         };
         let request = RequestTransform::new().body("[1]").query("q", "2");
-        let request = request.compile("make").unwrap();
+        let request = Request::compile(&request).unwrap();
         let sent = request.apply(&call, HeaderMap::new()).unwrap();
         let read = |transform: ResponseTransform, sent| {
-            let transform = transform.compile("make").unwrap();
+            let transform = Response::compile(&transform).unwrap();
             transform.apply(&call, sent, StatusCode::IM_A_TEAPOT, json!({"a": 1}), 100)
         };
         let body = |template: &str| ResponseTransform::new().body(template);
@@ -1055,9 +1112,8 @@ mod tests {
         let form = ResponseTransform::new().whole_form(&[("a", "{{$body.a}}")]);
         assert_eq!(read(form, None).unwrap(), json!("a=1"));
         let failure = read(body("$body.b"), None).unwrap_err();
-        assert_eq!(failure.to_string(), "its response transform failed");
         assert_eq!(
-            failure.detail(),
+            failure.to_string(),
             "body: line 1, column 7: the object has no \"b\""
         );
     }

@@ -1,0 +1,24 @@
+[package]
+name = "postrust-webhook-transform"
+# Versioned on its own and unpublished, as the plugins that use it are.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Hasura's REST connectors: templates that change a webhook's request and what its answer is read as"
+homepage.workspace = true
+publish = false
+
+[dependencies]
+# The language of the templates.
+postrust-kriti = { version = "0.1.0", path = "../postrust-kriti" }
+# The types of a request, and the client's builder for one.
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true

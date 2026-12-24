@@ -137,6 +137,47 @@ They are off until `scheduled_events()` is called, because **they let an adminis
 - **A trigger taken out of the configuration does not fire.** A server delivers only for the triggers it has. The occurrences written down stay in the table until you apply `sql::drop_cron_trigger_sql("name")`. Do so before a trigger of the same name and schedule comes back, or those missed in between are delivered as if every server had been down. The server does not delete them itself, since it cannot tell a removed trigger from another server's.
 - **A schedule that was changed** drops the occurrences of the old one that were not attempted yet. While servers with the old and the new schedule run side by side, both schedules fire, a slot they share once.
 
+## Transforms
+
+An API that was not written for Hasura can be the webhook of a trigger, with templates that make its request: Hasura's REST connectors, `request_transform` and `response_transform`. Event triggers and cron triggers have them, with the same two fields.
+
+```rust
+use postrust_events::{EventTrigger, Header, Operation, RequestTransform, ResponseTransform};
+
+let mut trigger = EventTrigger::new(
+    "order_to_crm", "orders", vec![Operation::Insert], "{{CRM_URL}}/v2",
+);
+trigger.headers = vec![Header::from_env("authorization", "CRM_TOKEN")];
+trigger.request_transform = Some(
+    RequestTransform::new()
+        .method("PUT")
+        .url("{{$base_url}}/orders/{{$body.event.data.new.id}}")
+        .query("by", "{{$session_variables['x-hasura-user-id']}}")
+        .body(r#"{"total": {{$body.event.data.new.total}}, "event": {{$body.id}}}"#)
+        .header("x-source", "{{$body.table.name}}"),
+);
+trigger.response_transform = Some(ResponseTransform::new().body(r#"{"crm_id": {{$body.id}}}"#));
+```
+
+The templates are [Kriti](../postrust-kriti), parsed when the plugin is made, which names the trigger, the part and the place of one that is wrong. What each method does, and what a URL may be, is in [`postrust-webhook-transform`](../postrust-webhook-transform), which actions use too. A template can name
+
+| | |
+|---|---|
+| `$body` | the whole payload, as the webhook would receive it: `$body.event.data.new.id`, `$body.payload` for a cron trigger. In a response's, what the webhook answered, null if that is no JSON |
+| `$base_url`, `$query_params` | the webhook's URL, and its query as a list of a name and a value each. In a request's only |
+| `$session_variables`, `getSessionVariable("x-hasura-role")` | `event.session_variables` of the payload. Null for a cron trigger, for which the function fails |
+| `$response.status`, `$request` | the HTTP status, and what was sent if there is a request transform. In a response's only |
+
+**The environment comes first.** `{{NAME}}` in a webhook or a header is filled in once, when the server starts, and the transforms are evaluated over the result at every attempt. In a transform `{{NAME}}` is a variable of the template's and not of the environment, as in Hasura, so have the webhook or a header name it.
+
+**When a request transform fails**, nothing is sent and the event is `dead` at once, whatever its `num_retries`, since the same templates would see the same event again. The log has one attempt without a status, which says which template failed, where and why. Mend it, restart, and redeliver the event. A scheduled delivery cannot be redelivered.
+
+**A response transform changes what is logged, and nothing else.** It is evaluated for a 2xx only; any other answer is logged as it came. What it makes is the `response` of the attempt, up to the 4096 bytes that are kept of any. If it fails, or the answer has more than 16 MiB, the attempt is logged with the status 500 and **the event is delivered again**, as often as `num_retries` says, though the webhook has done its work. So make one that copes with whatever a 2xx can hold (`{{$body?.id}}`), or none.
+
+**The log** has the names of the headers that were sent and the body that was, or null for a form or no body. The URL and the method are not in it. The webhook's URL, the parameters of its query, the configured headers and what came from the environment are masked in both the body and the response, within [the same limits](#admin-routes) as elsewhere. A credential written into a body's template is not known for one and is logged with the body: put it in a header.
+
+A one-off event has no transforms, and one that is given any is refused. Hasura takes them there, does not store them, and sends the event as if they had not been given.
+
 ## Triggers from Hasura metadata
 
 `EventTrigger::from_hasura_metadata` reads the event triggers and cron triggers out of an exported metadata document, versions 1 to 3, with or without the `{"metadata": ...}` around it:
@@ -158,14 +199,15 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-A trigger is loaded in full or not at all:
+[Transforms](#transforms) are read in versions 1 and 2. A trigger is loaded in full or not at all:
 
 | In the metadata | What happens |
 |---|---|
 | Not metadata, or two event triggers or two cron triggers of one name | The load fails |
-| `request_transform`, `response_transform`, a payload of selected columns, `trigger_on_replication: true`, a schedule that cannot be read, a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
+| A payload of selected columns, `trigger_on_replication: true`, a schedule or a template that cannot be read, a transform with another `template_engine` than Kriti, a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
 | A trigger on another source than the PostgreSQL one named `default` (or the only PostgreSQL one there is) | The same |
 | `cleanup_config` | The trigger is loaded, and the key is listed in `ignored`. Use retention instead |
+| A `content_type` in a `request_transform`, other than `application/json` | The same. It has no effect in Hasura either: a `Content-Type` in `request_headers` has |
 
 **Look at `skipped`**: nothing is delivered for a trigger in it. `read.complete_all()?` gives the triggers only if there are none. A `{{NAME}}` template is kept as it is, and a variable that is not set is found by `EventTriggers::new` and `cron_triggers`, which fail. The capture triggers still have to be created, with `sql::create_trigger_sql` for each event trigger loaded. Turn a trigger off in Hasura before it is created here, or both deliver.
 
@@ -191,7 +233,7 @@ The list takes `trigger`, `status`, `limit` (50 unless given, at most 200) and `
 | `pending` | Not attempted yet |
 | `retrying` | Failed, and will be tried again at `next_attempt_at` |
 | `delivered` | Answered with a 2xx |
-| `dead` | Out of retries |
+| `dead` | Out of retries, or its request could not be made |
 
 **They require an administrator**, because they show the rows and claims of every watched table, past that table's grants and policies. An administrator is a caller with either of:
 
@@ -271,11 +313,20 @@ Checked against the source of graphql-engine v2.48.1.
 | Redelivering an event of a trigger that is gone | Accepted, and not delivered | Refused |
 | Firing by hand | On for every trigger with `enable_manual` | Also has to be turned on for the server |
 | Session variables of an event fired by hand | The caller's | Always `{"x-hasura-role": "admin"}` |
-| Session variables of a write over REST | There is no such write | Every claim of the token |
+| Session variables of a write over REST | There is no such write | Every claim of the token, for a transform's `$session_variables` too |
+| A request transform that fails | Not retried either, but there is no attempt in the log and none is counted | One attempt in the log, with the reason |
+| A transformed URL with `.` or `..` in its path, an `@` before the path, no host, or a scheme other than `http` and `https` | Sent as it is, or somewhere else | The request transform fails |
+| A transformed URL made of `$base_url` that is at another scheme, host or port | Sent there | The request transform fails. If the webhook has a user name or password in it, which such a URL cannot have, the server does not start |
+| A header a transform adds that is there already | Both are sent | It replaces the other |
+| `Content-Length`, `Transfer-Encoding` or `Connection` in `add_headers`, and the method `CONNECT` | Accepted | Refused |
+| An answer that is transformed | Of any size | At most 16 MiB, or the attempt fails |
+| Headers in the log of a transformed request | The configured ones | The names of those sent |
+| What a cron trigger with a transform sends | Has the transforms themselves in its payload, so in `$body` | Has not |
+| Transforms of a one-off event | Accepted, and lost | Refused |
 
 Not there:
 
-- `request_transform`, `response_transform`, a payload of selected columns and `trigger_on_replication`.
+- A payload of selected columns, and `trigger_on_replication`.
 - `cleanup_config`: retention is set for all triggers at once.
 - Hasura's metadata API. Redelivering, firing by hand and one-off events have routes of their own, and triggers are configured, not created at run time.
 - Any limit on the addresses a webhook may be at.

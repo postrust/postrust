@@ -6,6 +6,7 @@
 //! CGI or WSGI) hand their application both under one name: a client's
 //! `x_action_secret` would be read there as the configured header.
 
+pub(crate) use postrust_webhook_transform::{is_framing, plain};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::{BTreeSet, HashSet};
 
@@ -116,19 +117,8 @@ pub(crate) fn passed_on(
     Ok(headers)
 }
 
-/// Whether a header says how the body is framed, which only the client that
-/// sends it knows.
-pub(crate) fn is_framing(name: &str) -> bool {
-    matches!(name, "content-length" | "transfer-encoding" | "connection")
-}
-
 fn is_held_back(name: &str) -> bool {
     IGNORED_BY_HASURA.contains(&name) || HOP_BY_HOP.contains(&name)
-}
-
-/// A name as every server would read it.
-pub(crate) fn plain(name: &str) -> String {
-    name.to_ascii_lowercase().replace('_', "-")
 }
 
 fn header(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {

@@ -426,6 +426,8 @@ impl OneOffQueue {
             webhook_from_env: &row.webhook_from_env,
             headers: &headers,
             retry,
+            request_transform: None,
+            response_transform: None,
         };
         allowed(endpoint.variables(), &self.variables)?;
         Target::resolve(endpoint, |name| std::env::var(name).ok())

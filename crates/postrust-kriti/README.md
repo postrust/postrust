@@ -1,6 +1,6 @@
 # postrust-kriti
 
-The [Kriti](https://github.com/hasura/kriti-lang) template language in Rust: JSON with templates in it, evaluated over other JSON. Hasura's REST connectors are written in it, and [`postrust-actions`](../postrust-actions) uses this crate for them.
+The [Kriti](https://github.com/hasura/kriti-lang) template language in Rust: JSON with templates in it, evaluated over other JSON. Hasura's REST connectors are written in it, and [`postrust-webhook-transform`](../postrust-webhook-transform) uses this crate for them, on behalf of actions and event triggers.
 
 It is not published yet. It depends on `serde_json` and `thiserror` alone.
 

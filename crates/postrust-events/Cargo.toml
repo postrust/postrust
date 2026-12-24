@@ -17,6 +17,8 @@ postrust-server.workspace = true
 postrust-auth.workspace = true
 # Identifier and literal quoting for the generated DDL.
 postrust-sql.workspace = true
+# Request and response transforms, which actions have too.
+postrust-webhook-transform = { version = "0.1.0", path = "../postrust-webhook-transform" }
 tokio = { workspace = true, features = ["full"] }
 sqlx.workspace = true
 serde.workspace = true

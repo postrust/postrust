@@ -31,6 +31,9 @@
 //! | [`worker`] | claiming, delivering, retrying |
 //! | [`metadata`] | reading triggers from exported Hasura metadata |
 //!
+//! [`RequestTransform`] and [`ResponseTransform`] change what a webhook is sent
+//! and what is logged of its answer.
+//!
 //! [`EventTriggers`] is the plugin a binary adds. Its documentation has the
 //! admin routes, who may use them, and how long events are kept.
 //!
@@ -126,6 +129,7 @@ pub use metadata::{
     HasuraTriggers, IgnoredSetting, MetadataError, SkipReason, SkippedTrigger, TriggerKind,
 };
 pub use plugin::EventTriggers;
+pub use postrust_webhook_transform::{RequestTransform, ResponseTransform, TemplateError};
 pub use schedule::{CronTrigger, ScheduleRetryPolicy, ScheduledEvent};
 pub use scheduler::{Cancellation, ScheduleError};
 pub use worker::Worker;

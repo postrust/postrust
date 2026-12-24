@@ -12,14 +12,29 @@
 //!
 //! Each queue has a loop of its own with its own limit on deliveries in
 //! flight, so a webhook that hangs holds up its own rows and no one else's.
+//!
+//! # Transforms
+//!
+//! As in `processEvent` and `processScheduledEvent` of graphql-engine 2.48.1,
+//! which do the same for both kinds:
+//!
+//! - a request that cannot be made is given up on at once. Its templates see
+//!   the same thing on the next attempt;
+//! - an answer is transformed if it is a 2xx, which decides the attempt before.
+//!   What comes of it goes in the log and nowhere else;
+//! - an answer that cannot be transformed is a failed attempt, logged as a 500,
+//!   and tried again.
 
-use crate::config::{ConfigError, EventTrigger, Header, RetryPolicy};
+use crate::config::{self, ConfigError, EventTrigger, Header, RetryPolicy};
 use crate::outbound;
 use crate::template;
 use chrono::{DateTime, Utc};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use postrust_webhook_transform::{
+    Call, Outgoing, Request, RequestTransform, Response, ResponseTransform, Sent,
+};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
 use reqwest::Url;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use std::future::Future;
 use std::sync::Arc;
@@ -52,6 +67,11 @@ pub(crate) const LEASE_SLACK: Duration = Duration::from_secs(30);
 
 /// How much of a response is kept in the invocation log.
 const EXCERPT_BYTES: usize = 4096;
+
+/// How large an answer may be that is transformed, which has to be read whole.
+/// What an action's may be unless told otherwise. One that is larger cannot be
+/// transformed, and is a failed attempt.
+const MAX_TRANSFORMED_BYTES: usize = 16 * 1024 * 1024;
 
 /// The shortest URL part or header value looked for in a response to mask it.
 /// A shorter one is no credential, and masking `true` or `shop` wherever it
@@ -169,6 +189,8 @@ pub(crate) struct Endpoint<'a> {
     pub(crate) webhook_from_env: &'a Option<String>,
     pub(crate) headers: &'a [Header],
     pub(crate) retry: RetryPolicy,
+    pub(crate) request_transform: Option<&'a RequestTransform>,
+    pub(crate) response_transform: Option<&'a ResponseTransform>,
 }
 
 impl<'a> Endpoint<'a> {
@@ -192,6 +214,8 @@ impl<'a> From<&'a EventTrigger> for Endpoint<'a> {
             webhook_from_env: &trigger.webhook_from_env,
             headers: &trigger.headers,
             retry: trigger.retry_conf,
+            request_transform: trigger.request_transform.as_ref(),
+            response_transform: trigger.response_transform.as_ref(),
         }
     }
 }
@@ -199,10 +223,14 @@ impl<'a> From<&'a EventTrigger> for Endpoint<'a> {
 /// The same with everything a delivery needs worked out.
 pub(crate) struct Target {
     url: Url,
+    /// The same as it was written, variables filled in: the `$base_url`.
+    base_url: String,
     headers: HeaderMap,
     /// What the environment variables hold that went into either.
     from_env: Vec<String>,
     pub(crate) retry: RetryPolicy,
+    request: Option<Request>,
+    response: Option<Response>,
 }
 
 /// The variables of one trigger, looked up with `find`.
@@ -297,12 +325,34 @@ impl Target {
         };
         let url = outbound::parse_webhook(trigger, &webhook)?;
         let headers = variables.headers(endpoint.headers)?;
+        let (request, response) = config::compile(
+            trigger,
+            endpoint.request_transform,
+            endpoint.response_transform,
+        )?;
+        // A URL a template made may not have one, so every delivery would fail.
+        let has_user = !url.username().is_empty() || url.password().is_some();
+        if has_user
+            && request
+                .as_ref()
+                .is_some_and(|r| r.url_mentions("$base_url"))
+        {
+            return Err(ConfigError::InvalidTransform {
+                trigger: trigger.to_string(),
+                reason: "request_transform.url uses $base_url, and the webhook has a user name \
+                         or password in it; give them in an authorization header"
+                    .to_string(),
+            });
+        }
 
         Ok(Target {
             url,
+            base_url: webhook.trim().to_string(),
             headers,
             from_env: variables.found,
             retry: endpoint.retry,
+            request,
+            response,
         })
     }
 
@@ -315,34 +365,60 @@ impl Target {
     /// Matched as sent. A response that encodes them differently, or repeats
     /// one in pieces, is not recognised.
     fn secrets(&self) -> Vec<Vec<u8>> {
-        let path = self.url.path();
-        let mut secrets: Vec<Vec<u8>> = [
-            Some(self.url.as_str().to_string()),
-            self.url.query().map(|query| format!("{path}?{query}")),
-            Some(path.to_string()),
-            self.url.query().map(str::to_string),
-            self.url.password().map(str::to_string),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(self.from_env.iter().cloned())
-        .map(String::into_bytes)
-        .collect();
-        for value in self.headers.values() {
-            let value = value.as_bytes();
-            secrets.push(value.to_vec());
-            if let Some(space) = value.iter().position(|&b| b == b' ') {
-                secrets.push(value[space + 1..].to_vec());
+        let mut secrets = parts_of(&self.url);
+        secrets.extend(self.from_env.iter().map(|held| held.clone().into_bytes()));
+        self.headers
+            .values()
+            .for_each(|value| add_header(&mut secrets, value));
+        if self.request.is_some() || self.response.is_some() {
+            // What a template can name beside the payload: the URL as it is
+            // written, and each parameter of its query, decoded.
+            secrets.push(self.base_url.clone().into_bytes());
+            for (name, value) in self.url.query_pairs() {
+                // The name of one with a value is none, and may well be that of
+                // a column. `?KEY` alone is a key.
+                let held = if value.is_empty() { name } else { value };
+                secrets.push(held.into_owned().into_bytes());
             }
         }
-        secrets.retain(|secret| secret.len() >= MASK_MIN_BYTES);
-        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        secrets
+        in_order(secrets)
     }
 
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.retry.timeout_sec)
     }
+}
+
+/// The parts of a URL that a webhook could repeat.
+fn parts_of(url: &Url) -> Vec<Vec<u8>> {
+    let path = url.path();
+    [
+        Some(url.as_str().to_string()),
+        url.query().map(|query| format!("{path}?{query}")),
+        Some(path.to_string()),
+        url.query().map(str::to_string),
+        url.password().map(str::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::into_bytes)
+    .collect()
+}
+
+/// A header's value, and what is after the `Bearer`.
+fn add_header(secrets: &mut Vec<Vec<u8>>, value: &HeaderValue) {
+    let value = value.as_bytes();
+    secrets.push(value.to_vec());
+    if let Some(space) = value.iter().position(|&b| b == b' ') {
+        secrets.push(value[space + 1..].to_vec());
+    }
+}
+
+/// Those worth looking for, the longest first.
+fn in_order(mut secrets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    secrets.retain(|secret| secret.len() >= MASK_MIN_BYTES);
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
 }
 
 // ---------------------------------------------------------------------------
@@ -358,9 +434,67 @@ struct Attempt {
     response: String,
     /// The seconds a webhook asked to be left alone for. See [`retry_after`].
     retry_after: Option<u64>,
+    /// What the log has of the request, where that is not the payload and the
+    /// configured headers.
+    request: Option<Value>,
+    /// The transform that failed, if one did.
+    fault: Option<Fault>,
+}
+
+/// A transform that failed, with what goes to the log about it: which template,
+/// where in it and why, and no value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fault {
+    /// Nothing was sent.
+    Request(String),
+    /// The webhook had answered, with a 2xx.
+    Response(String),
+}
+
+impl Fault {
+    fn reason(&self) -> &str {
+        match self {
+            Fault::Request(reason) | Fault::Response(reason) => reason,
+        }
+    }
 }
 
 impl Attempt {
+    /// One without an answer.
+    fn unanswered(reason: String) -> Self {
+        Attempt {
+            status: None,
+            response: reason,
+            retry_after: None,
+            request: None,
+            fault: None,
+        }
+    }
+
+    /// One whose request could not be made.
+    fn unmade(why: impl std::fmt::Display) -> Self {
+        let reason = format!("the request transform failed: {why}");
+        Attempt {
+            // That nothing was sent, and not what would have been.
+            request: Some(json!({"headers": [], "body": null})),
+            fault: Some(Fault::Request(reason.clone())),
+            ..Attempt::unanswered(reason)
+        }
+    }
+
+    /// One whose answer, a 2xx, could not be transformed. A 500 as in Hasura,
+    /// which is what tells it from an attempt that delivered.
+    fn unread(status: u16, request: Option<Value>, why: impl std::fmt::Display) -> Self {
+        let reason = format!("the response transform failed: {why}");
+        Attempt {
+            status: Some(500),
+            request,
+            response: format!("{reason} (the webhook answered {status})"),
+            fault: Some(Fault::Response(reason)),
+            ..Attempt::unanswered(String::new())
+        }
+    }
+
     fn delivered(&self) -> bool {
         matches!(self.status, Some(200..=299))
     }
@@ -386,6 +520,8 @@ fn next(attempt: &Attempt, tries: u32, retry: &RetryPolicy) -> Next {
     let left = |allowed: u32| tries < allowed;
     match attempt.retry_after {
         _ if attempt.delivered() => Next::Delivered,
+        // It would again, for the same event.
+        _ if matches!(attempt.fault, Some(Fault::Request(_))) => Next::Dead,
         Some(asked) if left(retry.num_retries.saturating_add(RETRY_AFTER_EXTRA)) => Next::Retry {
             after: Duration::from_secs(asked).min(RETRY_AFTER_CAP.max(interval)),
         },
@@ -429,6 +565,46 @@ fn mask(body: &mut [u8], secrets: &[Vec<u8>]) {
             }
         }
     }
+}
+
+/// `value` as it can go in the log: without `secrets`, in keys as in text, and
+/// without what `jsonb` cannot hold, a NUL or a number beyond its range. An
+/// attempt that cannot be recorded would be repeated for ever, and a template
+/// can make either.
+fn loggable(value: &Value, secrets: &[Vec<u8>]) -> Value {
+    let text = |text: &str| {
+        let mut bytes = text.as_bytes().to_vec();
+        mask(&mut bytes, secrets);
+        String::from_utf8_lossy(&bytes).replace('\0', "\u{FFFD}")
+    };
+    match value {
+        Value::String(given) => Value::String(text(given)),
+        Value::Number(number) => {
+            let written = number.to_string();
+            let kept = text(&written);
+            match kept == written && fits_numeric(&written) {
+                true => value.clone(),
+                false => Value::String(kept),
+            }
+        }
+        Value::Array(items) => items.iter().map(|item| loggable(item, secrets)).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, item)| (text(key), loggable(item, secrets)))
+            .collect::<Map<_, _>>()
+            .into(),
+        Value::Null | Value::Bool(_) => value.clone(),
+    }
+}
+
+/// Whether PostgreSQL's `numeric` can hold a number, which has up to 131072
+/// digits before the point and 16383 after it. Well within that.
+fn fits_numeric(written: &str) -> bool {
+    let power = written
+        .split_once(['e', 'E'])
+        .map_or("0", |(_, power)| power);
+    let power = power.strip_prefix('+').unwrap_or(power).parse::<i32>();
+    written.len() <= 8000 && power.is_ok_and(|power| power.unsigned_abs() <= 8000)
 }
 
 /// The start of a response body as text PostgreSQL will store: it has no NUL.
@@ -509,17 +685,15 @@ async fn deliver<Q: Queue>(pool: PgPool, client: reqwest::Client, queue: Arc<Q>,
 
     let attempt = match &claimed.target {
         Ok(target) => post(&client, target, &claimed.body).await,
-        Err(reason) => Attempt {
-            status: None,
-            response: reason.clone(),
-            retry_after: None,
-        },
+        Err(reason) => Attempt::unanswered(reason.clone()),
     };
     let next = next(&attempt, claimed.tries, &claimed.retry);
 
     // `status` is absent where there was no answer. What the webhook said is in
     // the invocation log and not here: it can repeat the row it was sent.
     let (number, status) = (claimed.tries.saturating_add(1), attempt.status);
+    // Only of a transform that failed, and that has no value in it.
+    let reason = attempt.fault.as_ref().map(Fault::reason);
     match next {
         Next::Delivered => {
             debug!(%trigger, %event_id, attempt = number, status, "Event delivered")
@@ -530,13 +704,22 @@ async fn deliver<Q: Queue>(pool: PgPool, client: reqwest::Client, queue: Arc<Q>,
             attempt = number,
             status,
             retry_in_sec = after.as_secs(),
+            reason,
             "Event not delivered; it will be tried again"
+        ),
+        Next::Dead if matches!(attempt.fault, Some(Fault::Request(_))) => error!(
+            %trigger,
+            %event_id,
+            attempt = number,
+            reason,
+            "Event not delivered, since its request could not be made; giving up"
         ),
         Next::Dead => error!(
             %trigger,
             %event_id,
             attempt = number,
             status,
+            reason,
             "Event not delivered and out of retries; giving up"
         ),
     }
@@ -554,30 +737,105 @@ async fn deliver<Q: Queue>(pool: PgPool, client: reqwest::Client, queue: Arc<Q>,
     }
 }
 
-/// Send `body` to the webhook. The timeout covers reading the response.
+/// What the log has of a request: the names of the headers and not their
+/// values, which are often secret.
+fn logged_request(headers: &HeaderMap, body: &Value) -> Value {
+    let headers: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+    json!({"headers": headers, "body": body})
+}
+
+/// Send `body` to the webhook, both ways as the trigger's transforms have it.
+/// The timeout covers reading the response.
 async fn post(client: &reqwest::Client, target: &Target, body: &Value) -> Attempt {
-    let secrets = target.secrets();
-    let sent = client
-        .post(target.url.clone())
-        .timeout(target.timeout())
-        // Before the body, so that a content type set for the trigger stays.
-        .headers(target.headers.clone())
-        .json(body)
-        .send()
-        .await;
-    let mut response = match sent {
-        Ok(response) => response,
-        Err(e) => {
-            // It has no URL in it, but a cause may quote a part of one.
-            let mut reason = outbound::describe(e).into_bytes();
-            mask(&mut reason, &secrets);
-            return Attempt {
-                status: None,
-                response: excerpt(&reason),
-                retry_after: None,
+    let mut secrets = target.secrets();
+    // A content type set for the trigger stays.
+    let mut headers = target.headers.clone();
+    headers
+        .entry(CONTENT_TYPE)
+        .or_insert(HeaderValue::from_static("application/json"));
+    headers
+        .entry(USER_AGENT)
+        .or_insert(HeaderValue::from_static(outbound::AGENT));
+    let call = Call {
+        base_url: &target.base_url,
+        url: &target.url,
+        payload: body,
+        // Where Hasura looks for it as well. Not in what a schedule sends.
+        session: body
+            .pointer("/event/session_variables")
+            .unwrap_or(&Value::Null),
+    };
+    let (mut outgoing, logged) = match &target.request {
+        None => (Outgoing::untransformed(&call, headers), None),
+        Some(transform) => {
+            let outgoing = match transform.apply(&call, headers) {
+                Ok(outgoing) => outgoing,
+                Err(why) => return Attempt::unmade(why),
             };
+            let body = match &outgoing.body {
+                Sent::Json(body) => loggable(body, &secrets),
+                // As in Hasura: a form is no JSON.
+                Sent::Form(_) | Sent::Nothing => Value::Null,
+            };
+            let logged = logged_request(&outgoing.headers, &body);
+            // What a template made of a URL or a header can come back too.
+            secrets.extend(parts_of(&outgoing.url));
+            for (name, value) in &outgoing.headers {
+                if name != CONTENT_TYPE && name != USER_AGENT {
+                    add_header(&mut secrets, value);
+                }
+            }
+            secrets = in_order(secrets);
+            (outgoing, Some(logged))
         }
     };
+
+    let unanswered = |e: reqwest::Error, request: Option<Value>| {
+        // It has no URL in it, but a cause may quote a part of one.
+        let mut reason = outbound::describe(e).into_bytes();
+        mask(&mut reason, &secrets);
+        Attempt {
+            request,
+            ..Attempt::unanswered(excerpt(&reason))
+        }
+    };
+    let request = outgoing.take_request(client).timeout(target.timeout());
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(e) => return unanswered(e, logged),
+    };
+    let status = response.status();
+
+    if let Some(transform) = target.response.as_ref().filter(|_| status.is_success()) {
+        let mut whole = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if whole.len() + chunk.len() > MAX_TRANSFORMED_BYTES => {
+                    let why = format!("the answer has more than {MAX_TRANSFORMED_BYTES} bytes");
+                    return Attempt::unread(status.as_u16(), logged, why);
+                }
+                Ok(Some(chunk)) => whole.extend_from_slice(&chunk),
+                Ok(None) => break,
+                // Without all of it there is nothing to transform.
+                Err(e) => return unanswered(e, logged),
+            }
+        }
+        let answer = serde_json::from_slice(&whole).unwrap_or_default();
+        let sent = target.request.is_some().then_some(&outgoing);
+        return match transform.apply(&call, sent, status, answer, MAX_TRANSFORMED_BYTES) {
+            Ok(made) => {
+                // Once as what it says, and once as it is written.
+                let mut made = loggable(&made, &secrets).to_string().into_bytes();
+                mask(&mut made, &secrets);
+                Attempt {
+                    status: Some(status.as_u16()),
+                    request: logged,
+                    ..Attempt::unanswered(excerpt(&made))
+                }
+            }
+            Err(why) => Attempt::unread(status.as_u16(), logged, why),
+        };
+    }
 
     // Only as much as is kept, however much is sent, and enough beyond it to
     // recognise a secret the cut would fall in. The status has decided the
@@ -592,9 +850,10 @@ async fn post(client: &reqwest::Client, target: &Target, body: &Value) -> Attemp
     }
     mask(&mut start, &secrets);
     Attempt {
-        status: Some(response.status().as_u16()),
-        response: excerpt(&start),
+        status: Some(status.as_u16()),
         retry_after: retry_after(response.headers()),
+        request: logged,
+        ..Attempt::unanswered(excerpt(&start))
     }
 }
 
@@ -607,10 +866,10 @@ async fn record(
     attempt: &Attempt,
     next: Next,
 ) -> Result<(), sqlx::Error> {
-    // The names of the headers and not their values, which are often secret.
-    let headers: Vec<&str> = match &claimed.target {
-        Ok(target) => target.headers.keys().map(HeaderName::as_str).collect(),
-        Err(_) => Vec::new(),
+    let request = match (&attempt.request, &claimed.target) {
+        (Some(request), _) => request.clone(),
+        (None, Ok(target)) => logged_request(&target.headers, &claimed.body),
+        (None, Err(_)) => logged_request(&HeaderMap::new(), &claimed.body),
     };
 
     let mut tx = pool.begin().await?;
@@ -618,7 +877,7 @@ async fn record(
         .bind(claimed.id)
         .bind(column(number))
         .bind(attempt.status.map(i32::from))
-        .bind(json!({"headers": headers, "body": claimed.body}))
+        .bind(request)
         .bind(&attempt.response)
         .execute(&mut *tx)
         .await?;
@@ -693,8 +952,7 @@ mod tests {
     fn attempt(status: Option<u16>) -> Attempt {
         Attempt {
             status,
-            response: String::new(),
-            retry_after: None,
+            ..Attempt::unanswered(String::new())
         }
     }
 
@@ -853,6 +1111,59 @@ mod tests {
         body.extend_from_slice(b"Bearer abcdefgh");
         mask(&mut body, &secrets);
         assert!(excerpt(&body).ends_with("a****"));
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_made_is_not_tried_again() {
+        let unmade = Attempt::unmade("url: line 1, column 2: no");
+        assert_eq!(next(&unmade, 0, &policy(5)), Next::Dead);
+        assert_eq!(unmade.request, Some(json!({"headers": [], "body": null})));
+        // One whose answer could not be read is, as often as any other.
+        let unread = Attempt::unread(200, None, "body: no");
+        assert!(!unread.delivered());
+        let after = Duration::from_secs(7);
+        assert_eq!(next(&unread, 0, &policy(1)), Next::Retry { after });
+        assert_eq!(next(&unread, 1, &policy(1)), Next::Dead);
+    }
+
+    #[test]
+    fn what_a_template_made_is_logged_without_secrets_and_storable() {
+        let mut trigger = EventTrigger::new(
+            "a",
+            "t",
+            vec![Operation::Insert],
+            "https://example.com?key=s3cret%2Fvalue",
+        );
+        trigger.request_transform = Some(RequestTransform::new());
+        let target = Target::resolve(&trigger, |_| None).unwrap_or_else(|e| panic!("{e}"));
+        let made: Value = serde_json::from_str(
+            r#"{"hook": "https://example.com?key=s3cret%2Fvalue", "s3cret/value": 1,
+                "list": ["key: s3cret/value.", "a\u0000b"], "n": [1e999999, 1.50, -2e8]}"#,
+        )
+        .unwrap();
+        let logged = loggable(&made, &target.secrets());
+        assert!(!logged.to_string().contains("s3cret"), "{logged}");
+        assert_eq!(logged["************"], 1);
+        assert_eq!(logged["list"], json!(["key: ************.", "a\u{FFFD}b"]));
+        assert!(logged["n"][0].is_string(), "{logged}");
+        assert_eq!(logged["n"][1].to_string(), "1.50");
+        assert!(logged["n"][2].is_number(), "{logged}");
+    }
+
+    #[test]
+    fn a_base_url_no_template_could_use_is_found_at_the_start() {
+        let mut trigger = EventTrigger::new(
+            "a",
+            "t",
+            vec![Operation::Insert],
+            "https://us:SECRET@example.com/a",
+        );
+        trigger.request_transform = Some(RequestTransform::new().body("1"));
+        assert!(Target::resolve(&trigger, |_| None).is_ok());
+        trigger.request_transform = Some(RequestTransform::new().url("{{$base_url}}/b"));
+        let refused = Target::resolve(&trigger, |_| None).err().unwrap();
+        assert!(matches!(refused, ConfigError::InvalidTransform { .. }));
+        assert!(!refused.to_string().contains("SECRET"), "{refused}");
     }
 
     fn from_env() -> EventTrigger {

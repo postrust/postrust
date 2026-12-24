@@ -2803,9 +2803,9 @@ dependencies = [
  "indexmap",
  "postrust-auth",
  "postrust-core",
- "postrust-kriti",
  "postrust-server",
  "postrust-sql",
+ "postrust-webhook-transform",
  "pretty_assertions",
  "reqwest",
  "serde_json",
@@ -2893,6 +2893,7 @@ dependencies = [
  "postrust-core",
  "postrust-server",
  "postrust-sql",
+ "postrust-webhook-transform",
  "pretty_assertions",
  "reqwest",
  "serde",
@@ -3130,6 +3131,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "postrust-webhook-transform"
+version = "0.1.0"
+dependencies = [
+ "postrust-kriti",
+ "pretty_assertions",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -30,7 +30,6 @@ mod payload;
 mod plugin;
 mod preflight;
 pub mod sql;
-mod transform;
 mod worker;
 
 #[cfg(test)]
@@ -42,8 +41,7 @@ pub use config::{
 pub use custom::{CustomType, EnumType, InputType, ObjectType, ScalarType, TableRelationship};
 pub use metadata::{HasuraActions, IgnoredSetting, MetadataError, RefusedEntry};
 pub use plugin::Actions;
-pub use postrust_kriti::Error as TemplateError;
-pub use transform::{RequestTransform, ResponseTransform};
+pub use postrust_webhook_transform::{RequestTransform, ResponseTransform, TemplateError};
 
 /// The README's example, compiled with the documentation tests.
 #[cfg(doctest)]

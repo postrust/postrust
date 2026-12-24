@@ -8,6 +8,11 @@
 //! whole URL. As for event triggers, a key that is not understood is an
 //! error rather than ignored.
 //!
+//! A cron trigger has transforms as an [event trigger](crate::EventTrigger)
+//! has. A one-off event has none, and one that is given a `request_transform`
+//! is refused: Hasura takes the key and then loses it, since its table has no
+//! column for it.
+//!
 //! # Schedules
 //!
 //! A schedule is five fields, `minute hour day-of-month month day-of-week`,
@@ -27,6 +32,7 @@ use crate::config::{self, ConfigError, Header, RetryPolicy};
 use crate::delivery::Endpoint;
 use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use croner::parser::{CronParser, Seconds, Year};
+use postrust_webhook_transform::{RequestTransform, ResponseTransform};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -82,6 +88,15 @@ pub struct CronTrigger {
     /// Sent with every delivery when there is one.
     #[serde(default)]
     pub comment: Option<String>,
+    /// Changes to the request the webhook is sent. As
+    /// [`EventTrigger::request_transform`](crate::EventTrigger::request_transform),
+    /// but that there is no session: `$session_variables` is null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_transform: Option<RequestTransform>,
+    /// What the log has of the webhook's answer. As
+    /// [`EventTrigger::response_transform`](crate::EventTrigger::response_transform).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_transform: Option<ResponseTransform>,
 }
 
 fn yes() -> bool {
@@ -212,6 +227,8 @@ impl CronTrigger {
             retry_conf: ScheduleRetryPolicy::default(),
             include_in_metadata: true,
             comment: None,
+            request_transform: None,
+            response_transform: None,
         }
     }
 
@@ -227,6 +244,11 @@ impl CronTrigger {
             &self.webhook_from_env,
             &self.headers,
         )?;
+        config::compile(
+            &self.name,
+            self.request_transform.as_ref(),
+            self.response_transform.as_ref(),
+        )?;
         self.retry_conf.check(&self.name)?;
         check_content(&self.name, &self.payload, &self.comment)
     }
@@ -240,6 +262,8 @@ impl<'a> From<&'a CronTrigger> for Endpoint<'a> {
             webhook_from_env: &trigger.webhook_from_env,
             headers: &trigger.headers,
             retry: trigger.retry_conf.retry(),
+            request_transform: trigger.request_transform.as_ref(),
+            response_transform: trigger.response_transform.as_ref(),
         }
     }
 }
@@ -306,6 +330,8 @@ impl<'a> From<&'a ScheduledEvent> for Endpoint<'a> {
             webhook_from_env: &event.webhook_from_env,
             headers: &event.headers,
             retry: event.retry_conf.retry(),
+            request_transform: None,
+            response_transform: None,
         }
     }
 }

@@ -27,12 +27,16 @@
 use crate::config::ConfigError;
 use reqwest::Url;
 
+/// What this server is called in a request, unless a trigger's headers say
+/// otherwise. Not set on the client, which would put it back where a transform
+/// removes it.
+pub(crate) const AGENT: &str = concat!("postrust-events/", env!("CARGO_PKG_VERSION"));
+
 /// The client every delivery goes through. Timeouts are per trigger, so they
 /// are set on each request.
 pub(crate) fn client() -> Result<reqwest::Client, ConfigError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("postrust-events/", env!("CARGO_PKG_VERSION")))
         // SSRF HOOK POINT: `.dns_resolver(...)`. See the module documentation.
         .build()
         .map_err(|e| ConfigError::HttpClient(describe(e)))

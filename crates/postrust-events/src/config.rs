@@ -17,11 +17,20 @@
 //! variable `NAME`, as in Hasura. The variables are read when the worker is
 //! made, and one that is not set is an error then.
 //!
-//! A key that is not understood is an error rather than ignored. Hasura's
-//! `request_transform` changes the body a handler receives, for one, and
-//! dropping it silently would deliver something the handler cannot read.
+//! `request_transform` and `response_transform` are Hasura's REST connectors.
+//! They are read last: a webhook and its headers are first filled in from the
+//! environment, once, and the transforms' own templates are evaluated over the
+//! result for every delivery. `{{NAME}}` is no environment variable in one of
+//! those.
+//!
+//! A key that is not understood is an error rather than ignored: a payload of
+//! selected columns changes the body a handler receives, for one, and dropping
+//! it silently would deliver something the handler does not expect.
 
 use crate::template;
+use postrust_webhook_transform::{
+    Invalid, Request, RequestTransform, Response, ResponseTransform, TemplateError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -73,6 +82,17 @@ pub struct EventTrigger {
     /// [`EventTriggers::manual_invocation`](crate::EventTriggers::manual_invocation).
     /// With this a trigger needs no operations.
     pub enable_manual: bool,
+    /// Changes to the request the webhook is sent, in its body, URL, method and
+    /// headers. One that fails is not tried again: the event is `dead`, and
+    /// can be redelivered once the template is mended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_transform: Option<RequestTransform>,
+    /// What the log of an attempt has of the webhook's answer, in place of the
+    /// answer. Evaluated for a 2xx alone. One that fails is a failed attempt,
+    /// and **the event is delivered again** if there are retries left, though
+    /// the webhook has done its work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_transform: Option<ResponseTransform>,
 }
 
 pub(crate) fn default_schema() -> String {
@@ -206,6 +226,20 @@ pub enum ConfigError {
         reason: String,
     },
 
+    /// A template of a transform that is not one.
+    #[error("the {part} of trigger {trigger:?} is not a usable template: {error}")]
+    Template {
+        trigger: String,
+        /// Which of its templates, by its key in Hasura's metadata.
+        part: String,
+        /// What is wrong with it, and where in it.
+        error: TemplateError,
+    },
+
+    /// Anything else in a transform that cannot be used.
+    #[error("trigger {trigger:?}: {reason}")]
+    InvalidTransform { trigger: String, reason: String },
+
     #[error("retry_conf of trigger {trigger:?}: {reason}")]
     InvalidRetry { trigger: String, reason: String },
 
@@ -263,6 +297,8 @@ impl EventTrigger {
             headers: Vec::new(),
             retry_conf: RetryPolicy::default(),
             enable_manual: false,
+            request_transform: None,
+            response_transform: None,
         }
     }
 
@@ -275,6 +311,11 @@ impl EventTrigger {
             &self.webhook,
             &self.webhook_from_env,
             &self.headers,
+        )?;
+        compile(
+            &self.name,
+            self.request_transform.as_ref(),
+            self.response_transform.as_ref(),
         )?;
         check_seconds(
             &self.name,
@@ -358,6 +399,28 @@ pub(crate) fn check_endpoint(
     Ok(())
 }
 
+/// The transforms of `trigger`, with their templates parsed.
+pub(crate) fn compile(
+    trigger: &str,
+    request: Option<&RequestTransform>,
+    response: Option<&ResponseTransform>,
+) -> Result<(Option<Request>, Option<Response>), ConfigError> {
+    let refused = |e: Invalid| match e {
+        Invalid::Template { part, error } => ConfigError::Template {
+            trigger: trigger.to_string(),
+            part,
+            error,
+        },
+        other => ConfigError::InvalidTransform {
+            trigger: trigger.to_string(),
+            reason: other.to_string(),
+        },
+    };
+    let request = request.map(Request::compile).transpose();
+    let response = response.map(Response::compile).transpose();
+    Ok((request.map_err(refused)?, response.map_err(refused)?))
+}
+
 /// The figures of a retry policy, each with the name it is configured by. A
 /// timeout of 0 fails every delivery; the others may be 0.
 pub(crate) fn check_seconds(
@@ -429,6 +492,8 @@ pub(crate) struct Document {
     pub(crate) webhook_from_env: Option<String>,
     pub(crate) headers: Option<Vec<Header>>,
     pub(crate) retry_conf: Option<RetryPolicy>,
+    pub(crate) request_transform: Option<RequestTransform>,
+    pub(crate) response_transform: Option<ResponseTransform>,
 }
 
 #[derive(Deserialize)]
@@ -581,6 +646,8 @@ impl TryFrom<Document> for EventTrigger {
             headers: document.headers.unwrap_or_default(),
             retry_conf: document.retry_conf.unwrap_or_default(),
             enable_manual,
+            request_transform: document.request_transform,
+            response_transform: document.response_transform,
         })
     }
 }
@@ -668,6 +735,13 @@ mod tests {
         given.update_columns = vec!["x".into()];
         given.headers = vec![Header::new("a", "b")];
         given.enable_manual = true;
+        given.request_transform = Some(
+            RequestTransform::new()
+                .url("{{$base_url}}/a")
+                .query("a", "1")
+                .remove_body(),
+        );
+        given.response_transform = Some(ResponseTransform::new().body("$body"));
         assert_eq!(read(serde_json::to_value(&given).unwrap()).unwrap(), given);
     }
 
@@ -675,7 +749,11 @@ mod tests {
     fn metadata_that_cannot_be_honoured_is_refused() {
         let base = json!({"name": "a", "table": "t", "webhook": "https://example.com"});
         for (extra, says) in [
-            (json!({"request_transform": {}}), "request_transform"),
+            (json!({"cleanup_config": {}}), "cleanup_config"),
+            (
+                json!({"request_transform": {"version": 2, "body": "SECRET"}}),
+                "body of a transform",
+            ),
             (
                 json!({"definition": {"insert": {"columns": ["id"]}}}),
                 "payload of selected columns",
@@ -768,6 +846,32 @@ mod tests {
         let refused = good.validate().unwrap_err();
         assert!(matches!(refused, ConfigError::HeaderTemplate { .. }));
         assert!(!refused.to_string().contains("SECRET"), "{refused}");
+    }
+
+    #[test]
+    fn a_transform_that_cannot_be_used_is_refused_with_its_place() {
+        let mut bad = trigger("a");
+        bad.request_transform = Some(RequestTransform::new().body("{\n  \"SECRET\": }"));
+        assert_eq!(
+            bad.validate().unwrap_err().to_string(),
+            "the request_transform.body of trigger \"a\" is not a usable template: \
+             line 2, column 13: expected a value and found \"}\""
+        );
+        for transform in [
+            RequestTransform::new().header("content-length", "SECRET"),
+            RequestTransform::new().method("CONNECT"),
+        ] {
+            bad.request_transform = Some(transform);
+            let refused = bad.validate().unwrap_err();
+            assert!(matches!(refused, ConfigError::InvalidTransform { .. }));
+            assert!(!refused.to_string().contains("SECRET"), "{refused}");
+        }
+        bad.request_transform = None;
+        bad.response_transform = Some(ResponseTransform::new().body("{{"));
+        assert!(matches!(
+            bad.validate(),
+            Err(ConfigError::Template { part, .. }) if part == "response_transform.body"
+        ));
     }
 
     #[test]

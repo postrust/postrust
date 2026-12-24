@@ -8,10 +8,12 @@
 //! |---|---|
 //! | a document that is not metadata, or whose lists are not lists | the load fails |
 //! | two event triggers, or two cron triggers, of one name | the load fails |
-//! | a setting that changes what is captured or what the webhook receives (`request_transform`, `response_transform`, a payload of selected columns) | that trigger is left out, and listed in [`HasuraTriggers::skipped`] |
+//! | a setting that changes what is captured or what the webhook receives (a payload of selected columns, a transform of another template engine) | that trigger is left out, and listed in [`HasuraTriggers::skipped`] |
 //! | a key that is not known | the same: what it would have changed is not known either |
+//! | a template that cannot be parsed | the same |
 //! | a trigger on another source | the same |
 //! | `cleanup_config` | the trigger is loaded, and the key is listed in [`HasuraTriggers::ignored`] |
+//! | a `content_type` in a `request_transform`, other than `application/json` | the same: it has no effect in Hasura either, which sends `application/json` unless `request_headers` says otherwise |
 //!
 //! `cleanup_config` differs because without it every event is still delivered
 //! as it would have been. What changes is that the log is kept longer, which
@@ -33,13 +35,14 @@
 
 use crate::config::{self, ConfigError, Definition, Document, EventTrigger, Table};
 use crate::schedule::{self, CronTrigger};
+use postrust_webhook_transform::metadata::{self as transforms, Flaw};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::fmt;
 
 /// The keys of an entry that are read. `trigger_on_replication` is read only
 /// to be refused when it is on.
-const KNOWN: [&str; 7] = [
+const KNOWN: [&str; 9] = [
     "name",
     "definition",
     "retry_conf",
@@ -47,10 +50,12 @@ const KNOWN: [&str; 7] = [
     "webhook_from_env",
     "headers",
     "trigger_on_replication",
+    REQUEST,
+    RESPONSE,
 ];
 
 /// The same of an entry of `cron_triggers`.
-const KNOWN_CRON: [&str; 9] = [
+const KNOWN_CRON: [&str; 11] = [
     "name",
     "webhook",
     "webhook_from_env",
@@ -60,7 +65,15 @@ const KNOWN_CRON: [&str; 9] = [
     "retry_conf",
     "include_in_metadata",
     "comment",
+    REQUEST,
+    RESPONSE,
 ];
+
+const REQUEST: &str = "request_transform";
+const RESPONSE: &str = "response_transform";
+
+/// Something in a transform that has no effect in Hasura either.
+const CONTENT_TYPE: &str = "request_transform.content_type";
 
 /// A key that says nothing about delivery, and so costs no trigger.
 const CLEANUP: &str = "cleanup_config";
@@ -288,7 +301,10 @@ impl EventTrigger {
 
         for entry in objects(map, "cron_triggers")? {
             match read_cron(entry) {
-                Ok(trigger) => read.cron_triggers.push(trigger),
+                Ok(trigger) => {
+                    read.note_content_type(&trigger.name, entry);
+                    read.cron_triggers.push(trigger);
+                }
                 Err(reason) => read.skipped.push(SkippedTrigger {
                     kind: TriggerKind::Cron,
                     source: None,
@@ -371,6 +387,7 @@ impl HasuraTriggers {
                                 key: CLEANUP.to_string(),
                             });
                         }
+                        self.note_content_type(&trigger.name, entry);
                         self.triggers.push(trigger);
                     }
                     Err(reason) => self.skipped.push(SkippedTrigger {
@@ -385,6 +402,30 @@ impl HasuraTriggers {
         }
         Ok(())
     }
+
+    fn note_content_type(&mut self, trigger: &str, entry: &Map<String, Value>) {
+        let transform = entry.get(REQUEST).and_then(Value::as_object);
+        if transform.is_some_and(transforms::has_idle_content_type) {
+            self.ignored.push(IgnoredSetting {
+                trigger: trigger.to_string(),
+                key: CONTENT_TYPE.to_string(),
+            });
+        }
+    }
+}
+
+/// The transform under `key`, read by `read`.
+fn transform<T>(
+    entry: &Map<String, Value>,
+    key: &str,
+    read: impl Fn(&transforms::Object, &str) -> Result<T, transforms::Refusal>,
+) -> Result<Option<T>, SkipReason> {
+    transforms::object(entry, "", key)
+        .and_then(|of| of.map(|of| read(of, &format!("{key}."))).transpose())
+        .map_err(|(key, flaw)| match flaw {
+            Flaw::Unsupported => SkipReason::Unsupported(key),
+            Flaw::Malformed => SkipReason::Malformed(key),
+        })
 }
 
 /// One entry of `event_triggers`, in full or not at all.
@@ -422,6 +463,8 @@ fn read(entry: &Map<String, Value>, schema: &str, table: &str) -> Result<EventTr
         webhook_from_env: field(entry, "webhook_from_env")?,
         headers: field(entry, "headers")?,
         retry_conf: field(entry, "retry_conf")?,
+        request_transform: transform(entry, REQUEST, transforms::request_transform)?,
+        response_transform: transform(entry, RESPONSE, transforms::response_transform)?,
     })?;
     trigger.validate()?;
     Ok(trigger)
@@ -457,6 +500,8 @@ fn read_cron(entry: &Map<String, Value>) -> Result<CronTrigger, SkipReason> {
     trigger.retry_conf = field(entry, "retry_conf")?.unwrap_or_default();
     trigger.include_in_metadata = field(entry, "include_in_metadata")?.unwrap_or(true);
     trigger.comment = field(entry, "comment")?;
+    trigger.request_transform = transform(entry, REQUEST, transforms::request_transform)?;
+    trigger.response_transform = transform(entry, RESPONSE, transforms::response_transform)?;
     trigger.validate()?;
     Ok(trigger)
 }
@@ -693,10 +738,25 @@ mod tests {
     fn what_cannot_be_honoured_is_skipped_with_the_reason() {
         for (extra, says) in [
             (
-                json!({"request_transform": {"version": 2}}),
-                "request_transform",
+                json!({"request_transform": {"version": 2, "body": "SECRET"}}),
+                "request_transform.body is missing or malformed",
             ),
-            (json!({"response_transform": {}}), "response_transform"),
+            (
+                json!({"request_transform": {"template_engine": "SECRET"}}),
+                "request_transform.template_engine is not supported",
+            ),
+            (
+                json!({"request_transform": {"url": "SECRET{{"}}),
+                "request_transform.url of trigger",
+            ),
+            (
+                json!({"response_transform": {"url": "SECRET"}}),
+                "response_transform.url is not supported",
+            ),
+            (
+                json!({"response_transform": "SECRET"}),
+                "response_transform",
+            ),
             (json!({"new_in_v9": 1}), "new_in_v9"),
             (
                 json!({"trigger_on_replication": true}),
@@ -811,6 +871,51 @@ mod tests {
                 trigger: "a".into(),
                 key: "cleanup_config".into()
             }]
+        );
+    }
+
+    #[test]
+    fn transforms_are_read_for_both_kinds() {
+        use crate::{RequestTransform, ResponseTransform};
+        let given = json!({
+            // Version 1, whose body is a template and no object.
+            "request_transform": {
+                "template_engine": "Kriti",
+                "method": "PUT",
+                "url": "{{$base_url}}/a",
+                "body": "{{$body}}",
+                "content_type": "application/x-www-form-urlencoded"
+            },
+            "response_transform": {
+                "version": 2,
+                "body": {"action": "transform", "template": "{{$body.id}}"}
+            }
+        });
+        let mut metadata = v3(vec![source(
+            "default",
+            "postgres",
+            vec![with("a", given.clone())],
+        )]);
+        metadata["cron_triggers"] = json!([cron(given)]);
+        let read = load(metadata);
+        assert_eq!(read.skipped, []);
+        let request = RequestTransform::new()
+            .method("PUT")
+            .url("{{$base_url}}/a")
+            .body("{{$body}}");
+        let response = ResponseTransform::new().body("{{$body.id}}");
+        let (event, cron) = (&read.triggers[0], &read.cron_triggers[0]);
+        assert_eq!(event.request_transform.as_ref(), Some(&request));
+        assert_eq!(cron.request_transform.as_ref(), Some(&request));
+        assert_eq!(event.response_transform.as_ref(), Some(&response));
+        assert_eq!(cron.response_transform.as_ref(), Some(&response));
+        let ignored: Vec<String> = read.ignored.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            ignored,
+            [
+                "request_transform.content_type of a has no effect",
+                "request_transform.content_type of eod reports has no effect"
+            ]
         );
     }
 
@@ -933,8 +1038,14 @@ mod tests {
     #[test]
     fn a_cron_trigger_that_cannot_be_honoured_is_skipped_with_the_reason() {
         for (extra, says) in [
-            (json!({"request_transform": {"a": 1}}), "request_transform"),
-            (json!({"response_transform": {}}), "response_transform"),
+            (
+                json!({"request_transform": {"a": 1}}),
+                "request_transform.a is not supported",
+            ),
+            (
+                json!({"response_transform": {"body": "{{SECRET"}}),
+                "response_transform.body of trigger",
+            ),
             (json!({"new_in_v9": 1}), "new_in_v9"),
             (json!({"webhook": "{{SECRET/eod"}), "never closed"),
             (json!({"webhook": {"from_env": "SECRET"}}), "webhook"),

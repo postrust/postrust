@@ -9,7 +9,7 @@
 //!
 //! | what is found | what happens |
 //! |---|---|
-//! | `request_transform`, `response_transform`, of version 1 or 2 | read, as [`RequestTransform`] and [`ResponseTransform`] |
+//! | `request_transform`, `response_transform`, of version 1 or 2 | read, as [`RequestTransform`](crate::RequestTransform) and [`ResponseTransform`](crate::ResponseTransform) |
 //! | `content_type` in a `request_transform`, other than `application/json` | listed: it has no effect in Hasura either, which sends `application/json` unless `request_headers` says otherwise |
 //! | `relationships` on an object type, to a table of another source | refused |
 //! | a type that is not declared | taken to be a column type of the tables, and listed |
@@ -21,8 +21,11 @@ use crate::custom::{
     TableRelationship, Written,
 };
 use crate::headers::{plain, IGNORED_BY_HASURA};
-use crate::transform::{RequestTransform, ResponseTransform};
-use serde_json::{Map, Value};
+use postrust_webhook_transform::metadata::{
+    given, has_idle_content_type, list, malformed, needed, object, only, request_transform,
+    response_transform, text, unknown, Flaw, Object, Refusal,
+};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
@@ -96,9 +99,6 @@ fn list_of(refused: &[RefusedEntry]) -> String {
     each.join("; ")
 }
 
-const UNKNOWN: &str = "is not supported";
-const MALFORMED: &str = "is missing or malformed";
-
 /// What a list of ignored headers that is shorter than Hasura's own comes to.
 const FORWARDS_LESS: (&str, &str) = (
     "definition.ignored_client_headers",
@@ -114,10 +114,6 @@ const NO_CONTENT_TYPE: (&str, &str) = (
 /// What an entry has that is not as it was in Hasura: the key, and what comes
 /// of it.
 type Notes = Vec<(&'static str, &'static str)>;
-
-/// A key and what is wrong with it.
-type Refusal = (String, &'static str);
-type Object = Map<String, Value>;
 
 impl Action {
     /// The actions in exported Hasura metadata, with their permissions, and
@@ -196,7 +192,7 @@ impl Action {
                     Err((key, reason)) => refused.push(RefusedEntry {
                         entry: label.clone(),
                         key,
-                        reason,
+                        reason: reason.as_str(),
                     }),
                 }
             }
@@ -220,7 +216,7 @@ impl Action {
                 Err((key, reason)) => refused.push(RefusedEntry {
                     entry: label,
                     key,
-                    reason,
+                    reason: reason.as_str(),
                 }),
             }
         }
@@ -406,13 +402,19 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, Notes
     }
 
     if let Some(transform) = object(definition, WITHIN, "request_transform")? {
-        if given(transform, "content_type").is_some_and(|is| is != "application/json") {
+        if has_idle_content_type(transform) {
             notes.push(NO_CONTENT_TYPE);
         }
-        action = action.request_transform(request_transform(transform)?);
+        action = action.request_transform(request_transform(
+            transform,
+            "definition.request_transform.",
+        )?);
     }
     if let Some(transform) = object(definition, WITHIN, "response_transform")? {
-        action = action.response_transform(response_transform(transform)?);
+        action = action.response_transform(response_transform(
+            transform,
+            "definition.response_transform.",
+        )?);
     }
 
     for permission in list(entry, "", "permissions")? {
@@ -424,138 +426,6 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, Notes
         action = action.roles([needed(permission, WITHIN, "role")?]);
     }
     Ok((action, notes))
-}
-
-/// The `version` of a transform, once it is seen to be of the one template
-/// engine there is.
-fn version(transform: &Object, within: &str) -> Result<u64, Refusal> {
-    match text(transform, within, "template_engine")? {
-        None | Some("Kriti") => {}
-        Some(_) => return Err((format!("{within}template_engine"), UNKNOWN)),
-    }
-    match given(transform, "version") {
-        None => Ok(1),
-        Some(version) => version
-            .as_u64()
-            .filter(|version| matches!(version, 1 | 2))
-            .ok_or_else(|| malformed(&format!("{within}version"))),
-    }
-}
-
-/// What a transform makes of a body.
-enum Body<'t> {
-    Template(&'t str),
-    Form(Vec<(&'t str, &'t str)>),
-    Remove,
-}
-
-/// The `body` of a transform. In version 1 it is the template of a JSON value,
-/// and in version 2 an object that says what to do.
-fn body<'t>(transform: &'t Object, within: &str) -> Result<Option<Body<'t>>, Refusal> {
-    if version(transform, within)? == 1 {
-        return Ok(text(transform, within, "body")?.map(Body::Template));
-    }
-    let Some(body) = object(transform, within, "body")? else {
-        return Ok(None);
-    };
-    let within = &format!("{within}body.");
-    only(body, within, &["action", "template", "form_template"])?;
-    Ok(Some(match needed(body, within, "action")? {
-        "remove" => Body::Remove,
-        "transform" => Body::Template(needed(body, within, "template")?),
-        "x_www_form_urlencoded" => {
-            let key = "form_template";
-            let fields = texts(body, within, key)?;
-            Body::Form(fields.ok_or_else(|| malformed(&format!("{within}{key}")))?)
-        }
-        _ => return Err((format!("{within}action"), UNKNOWN)),
-    }))
-}
-
-/// An object whose every value is text.
-fn texts<'t>(
-    of: &'t Object,
-    within: &str,
-    key: &str,
-) -> Result<Option<Vec<(&'t str, &'t str)>>, Refusal> {
-    let Some(all) = object(of, within, key)? else {
-        return Ok(None);
-    };
-    let text = |(name, value): (&'t String, &'t Value)| Some((name.as_str(), value.as_str()?));
-    let all: Option<_> = all.iter().map(text).collect();
-    all.map(Some)
-        .ok_or_else(|| malformed(&format!("{within}{key}")))
-}
-
-fn request_transform(of: &Object) -> Result<RequestTransform, Refusal> {
-    const WITHIN: &str = "definition.request_transform.";
-    let known = [
-        "version",
-        "template_engine",
-        "method",
-        "url",
-        "query_params",
-        "body",
-        "content_type",
-        "request_headers",
-    ];
-    only(of, WITHIN, &known)?;
-    text(of, WITHIN, "content_type")?;
-    let mut transform = RequestTransform::new();
-    if let Some(method) = text(of, WITHIN, "method")? {
-        transform = transform.method(method);
-    }
-    if let Some(url) = text(of, WITHIN, "url")? {
-        transform = transform.url(url);
-    }
-    match given(of, "query_params") {
-        None => {}
-        Some(Value::String(template)) => transform = transform.query_string(template),
-        Some(Value::Object(all)) => {
-            // One with nothing in it takes the handler's away all the same.
-            transform = transform.without_query();
-            for (name, value) in all {
-                let value = match value {
-                    Value::Null => None,
-                    Value::String(value) => Some(value.clone()),
-                    _ => return Err(malformed(&format!("{WITHIN}query_params"))),
-                };
-                transform = transform.query_written(name.clone(), value);
-            }
-        }
-        Some(_) => return Err(malformed(&format!("{WITHIN}query_params"))),
-    }
-    transform = match body(of, WITHIN)? {
-        None => transform,
-        Some(Body::Remove) => transform.remove_body(),
-        Some(Body::Template(template)) => transform.body(template),
-        Some(Body::Form(fields)) => transform.whole_form(&fields),
-    };
-    if let Some(headers) = object(of, WITHIN, "request_headers")? {
-        const WITHIN: &str = "definition.request_transform.request_headers.";
-        only(headers, WITHIN, &["add_headers", "remove_headers"])?;
-        for (name, value) in texts(headers, WITHIN, "add_headers")?.unwrap_or_default() {
-            transform = transform.header(name, value);
-        }
-        for name in list(headers, WITHIN, "remove_headers")? {
-            let name = name.as_str();
-            let name = name.ok_or_else(|| malformed(&format!("{WITHIN}remove_headers")))?;
-            transform = transform.remove_header(name);
-        }
-    }
-    Ok(transform)
-}
-
-fn response_transform(of: &Object) -> Result<ResponseTransform, Refusal> {
-    const WITHIN: &str = "definition.response_transform.";
-    only(of, WITHIN, &["version", "template_engine", "body"])?;
-    let transform = ResponseTransform::new();
-    Ok(match body(of, WITHIN)? {
-        None => transform,
-        Some(Body::Remove) => transform.remove_body(),
-        Some(Body::Template(template)) => transform.body(template),
-        Some(Body::Form(fields)) => transform.whole_form(&fields),
-    })
 }
 
 fn headers(mut action: Action, definition: &Object) -> Result<Action, Refusal> {
@@ -668,7 +538,7 @@ fn relationships(entry: &Object) -> Result<Vec<TableRelationship>, Refusal> {
         // One database is served here, and Hasura's name for its first is
         // "default". Another source's table is not this one's.
         if text(relationship, WITHIN, "source")?.is_some_and(|source| source != "default") {
-            return Err(("relationships.source".to_string(), UNKNOWN));
+            return Err(("relationships.source".to_string(), Flaw::Unsupported));
         }
         let name = needed(relationship, WITHIN, "name")?;
         let (schema, table) = match given(relationship, "remote_table") {
@@ -733,57 +603,6 @@ fn note(written: &str, key: &str, named: &mut BTreeSet<String>) -> Result<(), Re
         named.insert(ty.type_name().to_string());
     }
     Ok(())
-}
-
-fn malformed(key: &str) -> Refusal {
-    (key.to_string(), MALFORMED)
-}
-
-/// A key of `of` that is not `known`. A null is how an export may write a
-/// setting that was never given.
-fn unknown<'a>(of: &'a Object, known: &[&str]) -> Option<&'a str> {
-    of.iter()
-        .find(|(key, value)| !value.is_null() && !known.contains(&key.as_str()))
-        .map(|(key, _)| key.as_str())
-}
-
-fn only(of: &Object, within: &str, known: &[&str]) -> Result<(), Refusal> {
-    match unknown(of, known) {
-        Some(key) => Err((format!("{within}{key}"), UNKNOWN)),
-        None => Ok(()),
-    }
-}
-
-fn given<'a>(of: &'a Object, key: &str) -> Option<&'a Value> {
-    of.get(key).filter(|value| !value.is_null())
-}
-
-fn text<'a>(of: &'a Object, within: &str, key: &str) -> Result<Option<&'a str>, Refusal> {
-    match given(of, key) {
-        None => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text)),
-        Some(_) => Err(malformed(&format!("{within}{key}"))),
-    }
-}
-
-fn needed<'a>(of: &'a Object, within: &str, key: &str) -> Result<&'a str, Refusal> {
-    text(of, within, key)?.ok_or_else(|| malformed(&format!("{within}{key}")))
-}
-
-fn object<'a>(of: &'a Object, within: &str, key: &str) -> Result<Option<&'a Object>, Refusal> {
-    match given(of, key) {
-        None => Ok(None),
-        Some(Value::Object(map)) => Ok(Some(map)),
-        Some(_) => Err(malformed(&format!("{within}{key}"))),
-    }
-}
-
-fn list<'a>(of: &'a Object, within: &str, key: &str) -> Result<&'a [Value], Refusal> {
-    match given(of, key) {
-        None => Ok(&[]),
-        Some(Value::Array(list)) => Ok(list),
-        Some(_) => Err(malformed(&format!("{within}{key}"))),
-    }
 }
 
 #[cfg(test)]

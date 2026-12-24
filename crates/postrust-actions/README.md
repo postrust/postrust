@@ -221,7 +221,7 @@ let user = Action::query("user_name", "{{USERS_URL}}")
     ));
 ```
 
-The templates are [Kriti](../postrust-kriti), parsed by `Actions::new`, which names the action, the part and the place of one that is wrong.
+The templates are [Kriti](../postrust-kriti), and [event triggers](../postrust-events) have the same ones, out of [one crate](../postrust-webhook-transform). They are parsed by `Actions::new`, which names the action, the part and the place of one that is wrong.
 
 | `RequestTransform` | |
 |---|---|

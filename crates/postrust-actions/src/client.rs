@@ -11,11 +11,10 @@
 //! operator can configure one.
 
 use crate::config::ConfigError;
-use crate::transform::{Call, Outgoing, Request, Response, Sent};
+use postrust_webhook_transform::{Call, Outgoing, Request, Response};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, SET_COOKIE, USER_AGENT};
-use reqwest::{Method, StatusCode, Url};
+use reqwest::{StatusCode, Url};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
 use std::time::Duration;
 
 /// How much of an answer nobody can use goes in the log.
@@ -115,27 +114,16 @@ impl Endpoint {
             base_url: &self.base_url,
             url: &self.url,
             payload,
+            session: payload.get("session_variables").unwrap_or(&Value::Null),
         };
         let mut outgoing = match &self.request {
-            Some(transform) => transform.apply(&call, headers)?,
-            None => Outgoing {
-                method: Method::POST,
-                url: self.url.clone(),
-                headers,
-                body: Sent::Json(Cow::Borrowed(payload)),
-            },
+            Some(transform) => transform
+                .apply(&call, headers)
+                .map_err(|e| Failure::Transform("request", e.to_string()))?,
+            None => Outgoing::untransformed(&call, headers),
         };
         // The timeout covers the body too: it runs until the last byte.
-        let request = self
-            .client
-            .request(outgoing.method.clone(), outgoing.url.clone())
-            .headers(std::mem::take(&mut outgoing.headers))
-            .timeout(self.timeout);
-        let request = match &outgoing.body {
-            Sent::Json(body) => request.body(body.to_string()),
-            Sent::Form(body) => request.body(body.clone()),
-            Sent::Nothing => request,
-        };
+        let request = outgoing.take_request(&self.client).timeout(self.timeout);
         let mut response = request.send().await.map_err(|e| self.failure(e))?;
 
         let status = response.status();
@@ -176,6 +164,7 @@ impl Endpoint {
                 transform
                     .apply(&call, sent, status, answer, self.max_bytes)
                     .map(Some)
+                    .map_err(|e| Failure::Transform("response", e.to_string()))
             }
             None => Ok(answer),
         };

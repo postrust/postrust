@@ -80,6 +80,11 @@ releases are described by their tags and the pull requests behind them.
   asynchronous actions. Templates are Kriti, in the new `postrust-kriti`
   crate. A URL template that uses `$base_url` has to stay at the handler's
   host, which is stricter than Hasura.
+- **Event triggers and cron triggers: request and response transforms**,
+  in code and read from metadata, sharing the actions' code in the new
+  `postrust-webhook-transform` crate. A request template that fails makes
+  the event dead at once; a one-off scheduled event with a transform is
+  refused.
 - **The Python converter reads what the Rust one does of commands and
   introspection**: every bulk kind, nested; `track_table` given
   `{schema, name}`; `graphql_schema_introspection` in an export or a
