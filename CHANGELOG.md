@@ -33,6 +33,13 @@ releases are described by their tags and the pull requests behind them.
 
 ### Added
 
+- **GraphQL: allowlist.** `PGRST_GRAPHQL_ENABLE_ALLOWLIST` (alias
+  `HASURA_GRAPHQL_ENABLE_ALLOWLIST`) holds every role but `admin` to the
+  operations in the metadata's new `allowlist` section; anything else is
+  answered `query is not allowed`. Read from Hasura metadata's
+  `query_collections` and `allowlist`, role scopes included. Documents are
+  compared ignoring spacing, definition order and `__typename`. See
+  [`docs/configuration.md`](docs/configuration.md#the-allowlist).
 - **GraphQL: webhook authentication.** `PGRST_HASURA_AUTH_HOOK` (alias
   `HASURA_GRAPHQL_AUTH_HOOK`), with `PGRST_HASURA_AUTH_HOOK_MODE` `GET` or
   `POST`: another server is sent a GraphQL caller's headers and answers with

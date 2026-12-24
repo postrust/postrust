@@ -5,6 +5,7 @@
 
 #![warn(missing_docs)]
 
+pub mod allowlist;
 pub mod error;
 pub mod extension;
 pub mod scalar;

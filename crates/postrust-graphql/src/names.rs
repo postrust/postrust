@@ -587,6 +587,10 @@ pub struct NameOverrides {
     /// is a document saying every role is granted nothing, which is not the
     /// same as a document that never mentioned permissions.
     permissions_declared: bool,
+    /// The operations a role other than an administrator may run, where the
+    /// server enforces a list. Empty where the document has none, which
+    /// under enforcement allows nothing.
+    allowlist: crate::allowlist::Allowlist,
 }
 
 /// The document in its sectioned shape.
@@ -603,6 +607,9 @@ struct Sections {
     /// roles and nothing else.
     #[serde(default)]
     introspection_disabled_for: Vec<String>,
+    /// The documents an enforced allowlist lets through.
+    #[serde(default)]
+    allowlist: Vec<crate::allowlist::AllowedQuery>,
 }
 
 /// One relationship metadata declares, and how it is reached.
@@ -711,6 +718,7 @@ impl NameOverrides {
             map.contains_key("tables")
                 || map.contains_key("functions")
                 || map.contains_key("introspection_disabled_for")
+                || map.contains_key("allowlist")
         });
 
         // Read off the JSON rather than the parsed tables, where an empty
@@ -740,7 +748,7 @@ impl NameOverrides {
                         .any(|function| function.get("roles").is_some())
                 });
 
-        let (tables, functions, introspection_disabled_for) = match sectioned {
+        let (tables, functions, introspection_disabled_for, allowlist) = match sectioned {
             true => {
                 let document: Sections = serde_json::from_value(parsed)
                     .map_err(|e| format!("GraphQL names are not valid JSON: {}", e))?;
@@ -748,6 +756,7 @@ impl NameOverrides {
                     document.tables,
                     document.functions,
                     document.introspection_disabled_for,
+                    crate::allowlist::Allowlist::new(&document.allowlist)?,
                 )
             }
             false => (
@@ -755,6 +764,7 @@ impl NameOverrides {
                     .map_err(|e| format!("GraphQL names are not valid JSON: {}", e))?,
                 HashMap::new(),
                 Vec::new(),
+                crate::allowlist::Allowlist::default(),
             ),
         };
 
@@ -788,7 +798,13 @@ impl NameOverrides {
             functions,
             introspection_disabled_for,
             permissions_declared,
+            allowlist,
         })
+    }
+
+    /// The operations an enforced allowlist lets through.
+    pub fn allowlist(&self) -> &crate::allowlist::Allowlist {
+        &self.allowlist
     }
 
     /// Whether any name was given at all.
@@ -1549,6 +1565,7 @@ mod tests {
             tables: names.tables.clone(),
             functions: HashMap::new(),
             introspection_disabled_for: Vec::new(),
+            allowlist: Vec::new(),
         })
         .unwrap();
         let again = NameOverrides::parse(&written).unwrap();

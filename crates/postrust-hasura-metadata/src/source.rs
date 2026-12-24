@@ -152,8 +152,14 @@ pub fn from_directory(path: &Path) -> Result<Reading, Error> {
         "remote_schemas",
         "cron_triggers",
         "graphql_schema_introspection",
+        "query_collections",
+        "allowlist",
     ] {
-        let file = path.join(format!("{key}.yaml"));
+        // The one section whose file is not named as its key is.
+        let file = match key {
+            "allowlist" => path.join("allow_list.yaml"),
+            _ => path.join(format!("{key}.yaml")),
+        };
         if file.is_file() {
             metadata.insert(key.to_string(), read_yaml(&file)?);
         }

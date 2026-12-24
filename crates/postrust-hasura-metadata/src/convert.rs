@@ -126,6 +126,8 @@ pub fn convert(metadata: &Value, default_schema: &str) -> Result<Converted, Erro
         .filter_map(Value::as_str)
         .collect();
 
+    let allowlist = out.allowlist(metadata);
+
     let grants_a_table = names
         .values()
         .any(|given| given.get("permissions").is_some_and(says_something));
@@ -146,7 +148,8 @@ pub fn convert(metadata: &Value, default_schema: &str) -> Result<Converted, Erro
 
     // The sectioned shape only where there is a second section to write. The
     // flat one came first, is still read, and is shorter.
-    let document = if placed.is_empty() && introspection_disabled.is_empty() {
+    let document = if placed.is_empty() && introspection_disabled.is_empty() && allowlist.is_empty()
+    {
         names
     } else {
         let mut document = Map::new();
@@ -157,6 +160,9 @@ pub fn convert(metadata: &Value, default_schema: &str) -> Result<Converted, Erro
                 "introspection_disabled_for".to_string(),
                 json!(introspection_disabled),
             );
+        }
+        if !allowlist.is_empty() {
+            document.insert("allowlist".to_string(), Value::Array(allowlist));
         }
         document
     };
@@ -372,6 +378,68 @@ impl Conversion<'_> {
             at: at.into(),
             message: message.into(),
         });
+    }
+
+    /// The queries of every collection the allowlist names, each with the
+    /// roles its collection is allowed to.
+    ///
+    /// They are enforced only where the server is told to
+    /// (`PGRST_GRAPHQL_ENABLE_ALLOWLIST`), as Hasura enforces them only under
+    /// `HASURA_GRAPHQL_ENABLE_ALLOWLIST`. A collection the allowlist does not
+    /// name allows nothing, in Hasura and here.
+    fn allowlist(&mut self, metadata: &Value) -> Vec<Value> {
+        let collections = list(metadata, "query_collections");
+        let mut allowed = Vec::new();
+        for entry in list(metadata, "allowlist") {
+            let Some(collection) = name(entry, "collection") else {
+                self.warn("allowlist", "an entry names no collection; it is left out");
+                continue;
+            };
+            let at = format!("allowlist[{collection}]");
+            // Absent, the scope is global. One that is not global and names
+            // no role allows no one, and is written so.
+            let scope = entry.get("scope");
+            let global = scope
+                .and_then(|scope| scope.get("global"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let roles: Option<Vec<&str>> = (!global).then(|| {
+                list(scope.unwrap_or(&Value::Null), "roles")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect()
+            });
+            let Some(found) = collections
+                .iter()
+                .find(|given| name(given, "name") == Some(collection))
+            else {
+                self.warn(
+                    at,
+                    "no query collection has this name, so the entry allows nothing",
+                );
+                continue;
+            };
+            let queries = found
+                .get("definition")
+                .map(|definition| list(definition, "queries"))
+                .unwrap_or_default();
+            for query in queries {
+                let Some(text) = query.get("query").and_then(Value::as_str) else {
+                    self.warn(at.clone(), "a query has no text; it is left out");
+                    continue;
+                };
+                let mut written = Map::new();
+                if let Some(label) = name(query, "name") {
+                    written.insert("name".to_string(), json!(format!("{collection}/{label}")));
+                }
+                written.insert("query".to_string(), json!(text));
+                if let Some(roles) = &roles {
+                    written.insert("roles".to_string(), json!(roles));
+                }
+                allowed.push(Value::Object(written));
+            }
+        }
+        allowed
     }
 
     /// Everything the document says about one table.

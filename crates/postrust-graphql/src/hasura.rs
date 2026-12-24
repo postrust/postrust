@@ -332,6 +332,15 @@ fn refused(message: &str, code: &str) -> Value {
     envelope(response)
 }
 
+/// An operation that is not on an enforced allowlist. Hasura's words and
+/// code for it.
+//
+// Hidden for the reason `denied` is.
+#[doc(hidden)]
+pub fn not_allowed() -> Value {
+    refused("query is not allowed", "validation-failed")
+}
+
 /// Whether the request is an Apollo persisted-query handshake.
 ///
 /// A client with automatic persisted queries sends the hash alone, and sends

@@ -658,6 +658,9 @@ async fn assemble(
                 /// Asked who a caller is, where one is configured. Tokens are
                 /// then not read here at all.
                 auth_hook: Option<Arc<crate::auth_hook::AuthHook>>,
+                /// Whether a role other than an administrator may run only
+                /// what the metadata's allowlist names.
+                allowlist_enforced: bool,
             }
 
             impl GraphQLAppState {
@@ -702,7 +705,23 @@ async fn assemble(
                 auth_hook: crate::auth_hook::AuthHook::from_config(&config)
                     .map_err(|e| anyhow::anyhow!(e))?
                     .map(Arc::new),
+                allowlist_enforced: graphql_allowlist_enforced(),
             };
+            if graphql_app_state.allowlist_enforced {
+                let listed = graphql_app_state
+                    .gql()
+                    .map_or(0, |gql| gql.config.names.allowlist().len());
+                tracing::info!(
+                    "GraphQL runs only allowlisted operations for every role but admin \
+                     ({listed} listed)"
+                );
+                if listed == 0 {
+                    tracing::warn!(
+                        "{ALLOWLIST_VAR} is set and the metadata lists no query, so only an \
+                         administrator can run anything"
+                    );
+                }
+            }
             if graphql_app_state.auth_hook.is_some() {
                 tracing::info!(
                     "GraphQL callers are identified by the auth hook; tokens are not read \
@@ -1131,6 +1150,23 @@ async fn assemble(
                     return Err(postrust_graphql::hasura::not_supported(
                         "PersistedQueryNotSupported",
                     ));
+                }
+
+                // Before the document is read for anything else, as in
+                // Hasura: what is not listed is not validated, planned or
+                // explained to the caller. An administrator is never held to
+                // the list; a caller with no role is, since under enforcement
+                // "no role" must not be the way around it. Asked of the
+                // current metadata, so a reload changes the list.
+                if app_state.allowlist_enforced
+                    && hasura_role.as_deref() != Some(postrust_auth::hasura::ADMIN_ROLE)
+                    && !gql
+                        .config
+                        .names
+                        .allowlist()
+                        .allows(hasura_role.as_deref(), &req.query)
+                {
+                    return Err(postrust_graphql::hasura::not_allowed());
                 }
 
                 // A header Hasura reads itself, before it reads the
@@ -1845,6 +1881,21 @@ fn graphql_tracked_only() -> bool {
     std::env::var(TRACKED_ONLY_VAR)
         .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
         .unwrap_or(false)
+}
+
+/// Hold every role but an administrator to the metadata's allowlist. Hasura's
+/// `HASURA_GRAPHQL_ENABLE_ALLOWLIST`, which is read too.
+#[cfg(feature = "graphql")]
+const ALLOWLIST_VAR: &str = "PGRST_GRAPHQL_ENABLE_ALLOWLIST";
+
+/// Whether either spelling asks for that; ours wins where both are set.
+/// Anything but a plain yes is no, as for the other boolean settings.
+#[cfg(feature = "graphql")]
+fn graphql_allowlist_enforced() -> bool {
+    [ALLOWLIST_VAR, "HASURA_GRAPHQL_ENABLE_ALLOWLIST"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok())
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
 }
 
 /// Hasura's own metadata, read where it is and translated into the document

@@ -304,6 +304,50 @@ Differences from Hasura: the `POST` body has no `request` member; the
 `Expires` header is not read, only `max-age`; a reserved name in the answer
 (`X-Hasura-Admin-Secret` and the like) is dropped.
 
+### The allowlist
+
+With `PGRST_GRAPHQL_ENABLE_ALLOWLIST=true`, a GraphQL request from any role
+but `admin` runs only if its document is one the metadata lists, and is
+otherwise answered as Hasura answers it:
+
+```json
+{"errors":[{"message":"query is not allowed",
+            "extensions":{"path":"$","code":"validation-failed"}}]}
+```
+
+The list is the `allowlist` section of the metadata document
+(`PGRST_GRAPHQL_METADATA`). An entry is a query, a label, and optionally the
+roles it is for; without `roles` it is for every role:
+
+```json
+{"tables": {},
+ "allowlist": [
+   {"name": "my orders", "query": "query Mine($n: Int) { orders(limit: $n) { id } }"},
+   {"name": "all orders", "query": "{ orders { id user_id } }", "roles": ["editor"]}]}
+```
+
+From Hasura's own metadata (`PGRST_GRAPHQL_HASURA_METADATA`) the list is the
+queries of every collection in `query_collections` that `allowlist` names,
+with the collection's scope as the roles.
+
+A request matches an entry when the two documents differ only in spacing,
+commas, comments, the order of operations and fragments, and `__typename`
+selections. Operation and variable names, aliases, arguments written in the
+document, default values and directives are all compared; the values of
+variables are not, and are the caller's to choose. The whole document is
+compared, so one holding several operations matches only an entry holding the
+same ones.
+
+- A request with no role is held to the list like any role. Only `admin` is
+  exempt.
+- With the switch on and no list, nothing but an administrator's requests
+  run; the server says so at start-up.
+- Introspection queries are queries: a tool that needs one for a role needs it
+  listed.
+- A listed query that cannot be parsed stops the start.
+- Without the switch the list is read and not enforced, as in Hasura.
+- REST is not affected.
+
 ## Server Settings
 
 | Variable | Description | Default |
@@ -601,6 +645,7 @@ nothing depends on time. See [Realtime](./realtime.md).
 | `PGRST_GRAPHQL_METADATA` | Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; and Apollo Federation table metadata. A JSON document, or a path to a file holding one. Also read as `PGRST_GRAPHQL_NAMES`, which is what it was called when names were all it carried. | unset (every name derived, no permission layer) |
 | `PGRST_GRAPHQL_HASURA_METADATA` | Hasura's own metadata, translated at start-up into the document above: a path to an export or to a metadata directory, or `database` for `hdb_catalog.hdb_metadata`. Needs a build with the `hasura-metadata` feature, and cannot be set beside `PGRST_GRAPHQL_METADATA`. See [Reading Hasura metadata directly](#reading-hasura-metadata-directly). | unset |
 | `PGRST_GRAPHQL_TRACKED_ONLY` | Serve an administrator only the tables the GraphQL metadata names, as Hasura serves only tracked tables. Needs a metadata document. | `false` |
+| `PGRST_GRAPHQL_ENABLE_ALLOWLIST` | Run only the operations the metadata's `allowlist` names, for every role but `admin` (alias: `HASURA_GRAPHQL_ENABLE_ALLOWLIST`). See [The allowlist](#the-allowlist). | `false` |
 | `PGRST_GRAPHQL_HASURA_METADATA_STRICT` | Refuse to start, or to accept a reload, when the Hasura metadata asks for something this server does not enforce. | `false` |
 | `PGRST_GRAPHQL_FEDERATION` | Expose this GraphQL API as an Apollo Federation subgraph, adding `_service`, `_entities` and Federation SDL. | `false` |
 | `PGRST_GRAPHQL_TYPE_PREFIX` | Prefix generated table types and root fields, useful when several Postrust subgraphs are composed together. Shared Federation entities keep their unprefixed object type. | unset |

@@ -348,3 +348,34 @@ fn what_is_not_metadata_is_refused() {
         );
     }
 }
+
+#[test]
+fn the_allowlist_is_the_queries_of_the_collections_it_names() {
+    let converted = convert(
+        &json!({"version": 3, "sources": [{"name": "default", "tables": [{"table": "article"}]}],
+            "query_collections": [
+                {"name": "app", "definition": {"queries": [
+                    {"name": "articles", "query": "{ article { id } }"},
+                    {"name": "titles", "query": "{ article { title } }"}]}},
+                {"name": "staff", "definition": {"queries": [
+                    {"name": "all", "query": "{ article { id title } }"}]}},
+                {"name": "unlisted", "definition": {"queries": [
+                    {"name": "never", "query": "{ article { secret } }"}]}}],
+            "allowlist": [
+                {"collection": "app", "scope": {"global": true}},
+                {"collection": "staff", "scope": {"global": false, "roles": ["editor"]}},
+                {"collection": "gone"}]}),
+        "public",
+    )
+    .unwrap();
+    assert_eq!(
+        converted.document["allowlist"],
+        json!([
+            {"name": "app/articles", "query": "{ article { id } }"},
+            {"name": "app/titles", "query": "{ article { title } }"},
+            {"name": "staff/all", "query": "{ article { id title } }", "roles": ["editor"]}])
+    );
+    warned(&converted.warnings, "allowlist[gone]", "allows nothing");
+    // And what is written is what the server reads.
+    assert!(converted.document.get("tables").is_some());
+}
