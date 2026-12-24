@@ -28,6 +28,37 @@
 //! several, a WebSocket carries them long after its response, and a client
 //! that hangs up gets no response at all, though its write may have been kept.
 //!
+//! # Deciding, and not only being told
+//!
+//! [`admit`] is asked before an operation runs, once its caller is verified,
+//! and may refuse it: what a limit for each role, or for each user, is made
+//! of. The layer alone could not, since it sees a token and not who it is.
+//!
+//! ```
+//! use axum::{extract::Request, middleware::Next, response::Response};
+//! use postrust_server::observe::{admit, Refusal};
+//!
+//! async fn no_guest_writes(mut request: Request, next: Next) -> Response {
+//!     admit(request.extensions_mut(), |operation| {
+//!         let guest = operation
+//!             .identity
+//!             .as_ref()
+//!             .is_some_and(|who| who.hasura_role.as_deref() == Some("guest"));
+//!         match guest && operation.kind.may_write() {
+//!             true => Err(Refusal::new(403, "guests may not write")),
+//!             false => Ok(()),
+//!         }
+//!     });
+//!     next.run(request).await
+//! }
+//! ```
+//!
+//! It is asked of every operation a verified caller sends, each part of a
+//! batch and each operation over a WebSocket by itself. Not of one whose
+//! caller was refused: that one is refused already, and by the server's own
+//! answer. A refused operation does not run, and observers are told of it as
+//! one that failed.
+//!
 //! # What is observed
 //!
 //! The API: REST, and GraphQL over HTTP and over a WebSocket. Not the
@@ -50,6 +81,104 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Observer = Arc<dyn Fn(&Operation) + Send + Sync>;
+type Gate = Arc<dyn Fn(&Operation) -> Result<(), Refusal> + Send + Sync>;
+
+/// Have `gate` asked about every operation of the request with these
+/// extensions, before it runs, and refuse those it gives an `Err` for. See
+/// the [module documentation](self).
+///
+/// Beside any gate already there: each is asked, in the order they were
+/// added, until one refuses.
+///
+/// What it is shown is the operation as far as it is known before it runs:
+/// its `outcome` is [`Outcome::Unanswered`], its `status` is `None`, and its
+/// `duration` is the time so far. Its `identity` is there, since only a
+/// verified caller's operation is asked about.
+///
+/// It is called on the request's own task, so it should decide from what it
+/// holds and return; and it must not panic.
+pub fn admit(
+    extensions: &mut Extensions,
+    gate: impl Fn(&Operation) -> Result<(), Refusal> + Send + Sync + 'static,
+) {
+    extensions
+        .get_or_insert_default::<Observers>()
+        .gates
+        .push(Arc::new(gate));
+}
+
+/// Why a gate will not have an operation run, as the client is told.
+///
+/// Over REST it is the response: the status, and a body in PostgREST's shape.
+/// Over GraphQL it is an error in the answer, with the code as Hasura has
+/// its codes, and the status of the response is 200 as for any GraphQL error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// The HTTP status over REST: 400 to 599, and 403 for anything else.
+    pub status: u16,
+    /// Shown to the client. Say nothing in it the client may not know.
+    pub message: String,
+    /// A short code for clients to tell refusals apart: `code` in a REST
+    /// body, `extensions.code` in a GraphQL error.
+    pub code: String,
+    /// Seconds for a `Retry-After` header, over REST.
+    pub retry_after: Option<u64>,
+}
+
+impl Refusal {
+    /// With the code `refused`.
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Refusal {
+            status: match status {
+                400..=599 => status,
+                _ => 403,
+            },
+            message: message.into(),
+            code: "refused".to_string(),
+            retry_after: None,
+        }
+    }
+
+    /// With this code in place of `refused`.
+    pub fn code(mut self, code: impl Into<String>) -> Self {
+        self.code = code.into();
+        self
+    }
+
+    /// Tell a REST client when to come back.
+    pub fn retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
+    }
+
+    /// The whole answer to a GraphQL operation that is refused.
+    #[cfg(feature = "graphql")]
+    pub(crate) fn graphql(&self) -> serde_json::Value {
+        serde_json::json!({"errors": [{
+            "message": self.message,
+            "extensions": {"path": "$", "code": self.code},
+        }]})
+    }
+
+    /// The response to a REST request that is refused.
+    pub(crate) fn rest(&self) -> axum::response::Response {
+        let body = serde_json::json!({
+            "code": self.code,
+            "message": self.message,
+            "details": null,
+            "hint": null,
+        });
+        let status = http::StatusCode::from_u16(self.status).unwrap_or(http::StatusCode::FORBIDDEN);
+        let mut response = axum::response::IntoResponse::into_response((status, axum::Json(body)));
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(http::header::RETRY_AFTER, http::HeaderValue::from(seconds));
+        }
+        response
+    }
+}
 
 /// Have `observer` told of every operation the request with these extensions
 /// turns out to be. See the [module documentation](self).
@@ -129,6 +258,14 @@ pub enum OperationKind {
     Unknown,
 }
 
+impl OperationKind {
+    /// Whether it may change something: a write, or a kind this cannot tell
+    /// from one.
+    pub fn may_write(self) -> bool {
+        !matches!(self, OperationKind::Read | OperationKind::Subscription)
+    }
+}
+
 /// How an [`Operation`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -202,6 +339,7 @@ impl Identity {
 #[derive(Clone, Default)]
 pub(crate) struct Observers {
     observers: Vec<Observer>,
+    gates: Vec<Gate>,
     pub(crate) request_id: Option<String>,
     pub(crate) trace_id: Option<TraceId>,
 }
@@ -210,6 +348,7 @@ pub(crate) struct Observers {
 /// when it is dropped without having been.
 pub(crate) struct Watch {
     observers: Vec<Observer>,
+    gates: Vec<Gate>,
     operation: Operation,
     started: Instant,
 }
@@ -220,6 +359,7 @@ impl Watch {
         let observers = observers?;
         Some(Watch {
             observers: observers.observers.clone(),
+            gates: observers.gates.clone(),
             operation: Operation {
                 transport,
                 kind: OperationKind::Unknown,
@@ -271,6 +411,16 @@ impl Watch {
         self.operation.kind = kind;
         self.operation.name = name;
         self.operation.fields = fields;
+    }
+
+    /// Ask the gates, now that the caller is known. Nothing is asked about a
+    /// caller who is not: the server refuses that one itself.
+    pub(crate) fn admit(&mut self) -> Result<(), Refusal> {
+        if self.gates.is_empty() || self.operation.identity.is_none() {
+            return Ok(());
+        }
+        self.operation.duration = self.started.elapsed();
+        self.gates.iter().try_for_each(|gate| gate(&self.operation))
     }
 
     /// The operation was answered.

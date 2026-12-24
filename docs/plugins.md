@@ -184,6 +184,37 @@ The function is called once for each `Operation` the API answered:
 
 `crates/postrust-audit`, an audit log, is built on this.
 
+#### Refusing by the verified caller
+
+A layer sees a token, not who it is, so it cannot limit a role or a user by
+itself. `postrust_server::observe::admit` puts a gate on the request: a
+function asked about each operation once its caller is verified and before it
+runs, which answers `Ok(())` or a `Refusal`.
+
+```rust
+use postrust_server::observe::{admit, Refusal};
+
+async fn limit(mut request: Request, next: Next) -> Response {
+    admit(request.extensions_mut(), |operation| {
+        let who = operation.identity.as_ref().and_then(|who| who.user_id.as_deref());
+        match over_the_limit(who) {
+            true => Err(Refusal::new(429, "slow down").code("too-many").retry_after(30)),
+            false => Ok(()),
+        }
+    });
+    next.run(request).await
+}
+```
+
+Over REST the refusal is the response: its status, a body in PostgREST's shape
+with the code, and `Retry-After` if given. Over GraphQL it is an error with
+`extensions.code` in a 200, for that operation alone: the other parts of a
+batch, and the other operations of a WebSocket, are asked about one by one.
+An operation whose caller was not verified is not asked about; the server
+refuses it itself. The gate is synchronous and runs on the request's task:
+decide from what is in memory. Observers are told of a refused operation as
+one that failed.
+
 ### `init`
 
 Called once, after the database is connected and the schema cache is loaded,
@@ -706,10 +737,9 @@ code of your own: written or reviewed by you.
 - A plugin cannot ask for the GraphQL schema to be rebuilt. A resolver it adds
   can read the request's headers from `GraphQLContext::client_headers`, and
   those include the caller's credentials: pass on only what was asked for.
-- A plugin cannot decide about a request by its verified caller. A layer runs
-  before the token is verified, and [`observe`](#who-the-caller-turned-out-to-be)
-  tells who it was once the request is over. That is why the rate limit is not
-  per role. A plugin's own routes can take a `User`.
+- A gate ([`admit`](#refusing-by-the-verified-caller)) can refuse an
+  operation by its verified caller and cannot change it: not the role it runs
+  as, not its session, not its text.
 - There is no shutdown signal, by design for now. See [Stopping](#stopping).
 
 ## Next Steps

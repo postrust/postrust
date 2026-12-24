@@ -16,7 +16,9 @@ use axum::middleware::{from_fn, Next};
 use axum::Router;
 use jsonwebtoken::{encode, EncodingKey, Header};
 use postrust_core::AppConfig;
-use postrust_server::observe::{observe, Operation, OperationKind, Outcome, Transport};
+use postrust_server::observe::{
+    admit, observe, Operation, OperationKind, Outcome, Refusal, Transport,
+};
 use postrust_server::{Builder, Host};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -71,6 +73,19 @@ impl Observed {
                 let into = Arc::clone(&into);
                 observe(request.extensions_mut(), move |operation| {
                     into.lock().unwrap().push(operation.clone());
+                });
+                // User 13 may read and may not write.
+                admit(request.extensions_mut(), |operation| {
+                    let barred = operation
+                        .identity
+                        .as_ref()
+                        .is_some_and(|who| who.user_id.as_deref() == Some("13"));
+                    match barred && operation.kind.may_write() {
+                        true => Err(Refusal::new(429, "user 13 has written enough")
+                            .code("too-many")
+                            .retry_after(30)),
+                        false => Ok(()),
+                    }
                 });
                 next.run(request)
             }))
@@ -225,6 +240,92 @@ async fn a_rest_request_is_told_of_with_its_verified_caller() {
     // Not the API's.
     api.send("GET", "/healthz", &[], Value::Null).await;
     assert!(api.take().is_empty());
+    api.drop().await;
+}
+
+/// A gate decides by the verified caller, before anything runs.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_gate_refuses_an_operation_by_its_verified_caller() {
+    let api = Observed::new("observe_gate").await;
+    let barred = bearer(json!({
+        "role": "web_user", "sub": "user-13", "exp": 4_000_000_000_u64,
+        "https://hasura.io/jwt/claims": {
+            "x-hasura-default-role": "member",
+            "x-hasura-allowed-roles": ["member"],
+            "x-hasura-user-id": "13",
+        },
+    }));
+    let auth = [("authorization", barred.as_str())];
+    let path = "/api/observe_gate";
+
+    // Over REST the refusal is the response, and nothing was written.
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("authorization", barred.as_str())
+        .body(Body::from(json!({"id": 1}).to_string()))
+        .unwrap();
+    let response = api.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 429);
+    assert_eq!(response.headers()["retry-after"], "30");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "too-many", "{body}");
+    assert_eq!(body["message"], "user 13 has written enough", "{body}");
+    let told = api.one();
+    assert_eq!((told.status, told.outcome), (Some(429), Outcome::Failed));
+    assert_eq!(told.identity.unwrap().user_id.as_deref(), Some("13"));
+
+    // Reading is let through, and so is another user's write.
+    let (status, rows) = api.send("GET", path, &auth, Value::Null).await;
+    assert_eq!((status, rows), (200, json!([])));
+    let user = user();
+    let other = [("authorization", user.as_str())];
+    let (status, _) = api.send("POST", path, &other, json!({"id": 2})).await;
+    assert_eq!(status, 201);
+    api.take();
+
+    // Of a GraphQL batch, the part that is refused, and only that.
+    let batch = json!([
+        {"query": "mutation { insert_observe_gate(objects: [{id: 3}]) { affected_rows } }"},
+        {"query": "{ observe_gate { id } }"},
+    ]);
+    let (status, answers) = api
+        .send(
+            "POST",
+            "/v1/graphql",
+            &[
+                ("x-hasura-admin-secret", ADMIN_SECRET),
+                ("x-hasura-user-id", "13"),
+            ],
+            batch,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        answers[0],
+        json!({"errors": [{"message": "user 13 has written enough",
+                           "extensions": {"path": "$", "code": "too-many"}}]}),
+        "{answers}"
+    );
+    assert_eq!(
+        answers[1]["data"]["observe_gate"],
+        json!([{"id": 2}]),
+        "{answers}"
+    );
+    let told = api.take();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0].outcome, Outcome::Failed);
+    assert_eq!(told[1].outcome, Outcome::Succeeded);
+
+    // A caller who is not verified is the server's to refuse, as ever.
+    let bad = [("authorization", "Bearer nope")];
+    let (status, _) = api.send("POST", path, &bad, json!({"id": 4})).await;
+    assert_eq!(status, 401);
     api.drop().await;
 }
 

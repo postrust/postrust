@@ -24,6 +24,13 @@ pub async fn handle_request(State(state): State<Arc<AppState>>, request: Request
         let headers = request.headers().clone();
         watch.rest(&state, &method, uri.path(), &headers).await;
     }
+    // A gate's refusal is the answer, and the request goes no further.
+    if let Some(Err(refusal)) = watch.as_mut().map(Watch::admit) {
+        if let Some(watch) = watch {
+            watch.finish(Some(refusal.status), true);
+        }
+        return refusal.rest();
+    }
     #[cfg(not(feature = "pg-socket"))]
     let response = postrust_engine::handle(state.as_ref(), request).await;
     #[cfg(feature = "pg-socket")]

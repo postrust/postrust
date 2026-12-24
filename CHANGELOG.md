@@ -74,6 +74,10 @@ releases are described by their tags and the pull requests behind them.
   durations, backlogs, deletions and abandoned calls, exported with the
   server's own over OTLP and at `/metrics`. Call
   `postrust_server::otel::init_metrics` before building the application.
+- **Plugins: `postrust_server::observe::admit`** lets a plugin's layer refuse
+  an operation by its verified caller before it runs -- a limit for each
+  role or user -- over REST, for each part of a GraphQL batch, and for each
+  operation over a WebSocket.
 - **Plugins: `postrust_server::observe`** tells a plugin's layer what each
   operation of a request turned out to be: the verified caller (roles,
   `sub`, user id, whether the admin secret was given; no credential), the

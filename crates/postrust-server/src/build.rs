@@ -1346,6 +1346,9 @@ async fn assemble(
                 };
                 if let Some(watch) = watch {
                     watch.identified(observed(&identity));
+                    if let Err(refusal) = watch.admit() {
+                        return (refusal.graphql(), HeaderMap::new());
+                    }
                 }
                 let PreparedOperation {
                     schema,
@@ -1489,6 +1492,13 @@ async fn assemble(
                     };
                     if let Some(watch) = &mut watch {
                         watch.identified(observed(&identity));
+                    }
+                    if let Some(Err(refusal)) = watch.as_mut().map(Watch::admit) {
+                        if let Some(watch) = watch {
+                            watch.finish(None, true);
+                        }
+                        let refusal = refusal.graphql();
+                        return stream::once(async move { hasura_response(refusal) }).boxed();
                     }
                     let expires_at = identity.expires_at;
                     // Marked as seen before the schema is taken, so a change
