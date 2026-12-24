@@ -9,13 +9,17 @@
 //!
 //! | what is found | what happens |
 //! |---|---|
-//! | `forward_client_headers: true` | refused: a remote that decides by the client's token would answer everyone as this server |
-//! | an `x-hasura-admin-secret` header with no `x-hasura-role` beside it | refused: Hasura sends the caller's role with it, and without one the remote answers as its administrator |
 //! | `type_names.mapping`, `field_names` | refused: names would not be those clients use |
 //! | a `{{...}}` template in the URL or a header | refused: it would be sent as it is |
 //! | a key that is not known | refused: what it would have changed is not known either |
 //! | `remote_relationships` | ignored: the fields are not there |
-//! | that Hasura sends session variables to every remote as headers | reported for each remote: they are not sent |
+//!
+//! Hasura sends the caller's session variables to every remote, so each one
+//! read here has [`RemoteSchema::send_session_variables`] on, and
+//! [`RemoteSchema::forward_client_headers`] where its entry says so. An
+//! `x-hasura-admin-secret` among the configured headers is therefore safe with
+//! no `x-hasura-role` beside it: the caller's own role goes with it, and the
+//! other server answers as that role.
 //!
 //! `permissions` become [`RemoteSchema::role_schema`]s, and a remote without
 //! any is open to administrators alone. That is what Hasura does with
@@ -49,7 +53,7 @@ pub struct HasuraRemoteSchemas {
 pub struct IgnoredSetting {
     /// The name of the remote.
     pub remote: String,
-    /// The key in its entry, or what Hasura does without one.
+    /// The key in its entry.
     pub key: String,
     /// What comes of it.
     pub effect: &'static str,
@@ -252,15 +256,13 @@ fn remote(entry: &Object) -> Result<RemoteSchema, Refusal> {
         (Some(url), None) => RemoteSchema::new(name, literal(url, "definition.url")?),
         (None, Some(variable)) => RemoteSchema::from_env(name, variable),
         _ => return Err(malformed("definition.url")),
-    };
+    }
+    // Not a setting there: Hasura does it for every remote.
+    .send_session_variables();
     match definition.get("forward_client_headers") {
         None | Some(Value::Null | Value::Bool(false)) => {}
         Some(Value::Bool(true)) => {
-            return Err((
-                "definition.forward_client_headers".to_string(),
-                "is on, and client headers are not forwarded: a remote that decides by them \
-                 would answer everyone alike. Turn it off if this one does not",
-            ));
+            remote = remote.forward_client_headers();
         }
         Some(_) => return Err(malformed("definition.forward_client_headers")),
     }
@@ -299,7 +301,6 @@ fn remote(entry: &Object) -> Result<RemoteSchema, Refusal> {
 
 fn headers(mut remote: RemoteSchema, definition: &Object) -> Result<RemoteSchema, Refusal> {
     const WITHIN: &str = "definition.headers.";
-    let mut names = BTreeSet::new();
     for header in list(definition, "definition.", "headers")? {
         let header = header
             .as_object()
@@ -307,7 +308,6 @@ fn headers(mut remote: RemoteSchema, definition: &Object) -> Result<RemoteSchema
         only(header, WITHIN, &["name", "value", "value_from_env"])?;
         let name =
             text(header, WITHIN, "name")?.ok_or_else(|| malformed("definition.headers.name"))?;
-        names.insert(name.to_ascii_lowercase());
         remote = match (
             text(header, WITHIN, "value")?,
             text(header, WITHIN, "value_from_env")?,
@@ -316,13 +316,6 @@ fn headers(mut remote: RemoteSchema, definition: &Object) -> Result<RemoteSchema
             (None, Some(variable)) => remote.header_from_env(name, variable),
             _ => return Err(malformed("definition.headers.value")),
         };
-    }
-    if names.contains("x-hasura-admin-secret") && !names.contains("x-hasura-role") {
-        return Err((
-            "definition.headers".to_string(),
-            "has x-hasura-admin-secret and no x-hasura-role: the caller's role is not sent, so \
-             the remote would answer everyone as its administrator. Give it the role to answer as",
-        ));
     }
     Ok(remote)
 }
@@ -363,29 +356,17 @@ fn customized(mut remote: RemoteSchema, given: &Object) -> Result<RemoteSchema, 
 }
 
 /// What of a loaded entry has no effect.
-fn ignored(entry: &Object, remote: &str) -> Vec<IgnoredSetting> {
-    let setting = |key: &str, effect| IgnoredSetting {
-        remote: remote.to_string(),
-        key: key.to_string(),
-        effect,
-    };
-    let mut ignored = vec![setting(
-        "session variables",
-        "Hasura sends them to the remote as x-hasura-* headers, and here they are not sent; a \
-         remote that decides by them cannot",
-    )];
+fn ignored(entry: &Object, remote: &str) -> Option<IgnoredSetting> {
     let has_relationships = match entry.get("remote_relationships") {
         None | Some(Value::Null) => false,
         Some(Value::Array(list)) => !list.is_empty(),
         Some(_) => true,
     };
-    if has_relationships {
-        ignored.push(setting(
-            "remote_relationships",
-            "the fields they add to the remote's types are not there",
-        ));
-    }
-    ignored
+    has_relationships.then(|| IgnoredSetting {
+        remote: remote.to_string(),
+        key: "remote_relationships".to_string(),
+        effect: "the fields they add to the remote's types are not there",
+    })
 }
 
 fn malformed(key: &str) -> Refusal {
@@ -471,7 +452,7 @@ mod tests {
             "definition": {
                 "url_from_env": "BILLING_URL",
                 "timeout_seconds": 15,
-                "forward_client_headers": false,
+                "forward_client_headers": true,
                 "headers": [
                     {"name": "authorization", "value_from_env": "BILLING_TOKEN"},
                     {"name": "x-from", "value": "gateway"}
@@ -489,6 +470,8 @@ mod tests {
         });
         let read = load(json!({"version": 3, "sources": [], "remote_schemas": [full]}));
         let expected = RemoteSchema::from_env("billing", "BILLING_URL")
+            .send_session_variables()
+            .forward_client_headers()
             .timeout(Duration::from_secs(15))
             .header_from_env("authorization", "BILLING_TOKEN")
             .header("x-from", "gateway")
@@ -513,8 +496,7 @@ mod tests {
         let mut rest = remote.clone();
         rest.role_schemas.clear();
         assert_eq!(format!("{rest:?}"), format!("{expected:?}"));
-        assert_eq!(read.ignored.len(), 1, "{:?}", read.ignored);
-        assert_eq!(read.ignored[0].key, "session variables");
+        assert_eq!(read.ignored, []);
     }
 
     #[test]
@@ -563,6 +545,7 @@ mod tests {
         )]));
         let remote = &read.remotes[0];
         assert_eq!(remote.timeout, DEFAULT_TIMEOUT);
+        assert!(remote.session_variables && !remote.client_headers);
         assert!(!remote.public && remote.roles.is_empty() && remote.role_schemas.is_empty());
         RemoteSchemas::new(read.remotes).unwrap();
     }
@@ -570,10 +553,6 @@ mod tests {
     #[test]
     fn what_would_not_be_as_it_was_is_refused_by_remote_and_key() {
         for (extra, key) in [
-            (
-                json!({"forward_client_headers": true}),
-                "definition.forward_client_headers",
-            ),
             (
                 json!({"forward_client_headers": "SECRET"}),
                 "definition.forward_client_headers",
@@ -613,10 +592,6 @@ mod tests {
                 "definition.headers.z",
             ),
             (json!({"headers": {"a": "SECRET"}}), "definition.headers"),
-            (
-                json!({"headers": [{"name": "X-Hasura-Admin-Secret", "value": "SECRET"}]}),
-                "definition.headers",
-            ),
         ] {
             let metadata = json!([entry("good", json!({})), entry("bad", extra.clone())]);
             let refused = RemoteSchema::from_hasura_metadata(&metadata).unwrap_err();
@@ -630,12 +605,6 @@ mod tests {
             assert!(refused.contains("\"bad\"") && refused.contains(key));
             assert!(!refused.contains("SECRET"), "{refused}");
         }
-        // With a role of its own the other Hasura is nobody's administrator.
-        let _ = load(json!([entry(
-            "a",
-            json!({"headers": [{"name": "x-hasura-admin-secret", "value": "s"},
-                               {"name": "x-hasura-role", "value": "user"}]})
-        )]));
     }
 
     #[test]
@@ -675,7 +644,7 @@ mod tests {
         let read = load(json!([entry]));
         assert_eq!(names(&read), ["a"]);
         let keys: Vec<&str> = read.ignored.iter().map(|i| i.key.as_str()).collect();
-        assert_eq!(keys, ["session variables", "remote_relationships"]);
-        assert!(read.ignored[1].to_string().contains("\"a\""));
+        assert_eq!(keys, ["remote_relationships"]);
+        assert!(read.ignored[0].to_string().contains("\"a\""));
     }
 }

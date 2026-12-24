@@ -19,6 +19,7 @@ use postrust_server::graphql::schema::SchemaConfig;
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ADMIN: Option<&str> = Some("admin");
@@ -81,6 +82,19 @@ impl Gateway {
         query: &str,
         variables: Value,
     ) -> Value {
+        self.ask_from(role, session, &[], query, variables).await
+    }
+
+    /// `client` are the headers of the client's request.
+    async fn ask_from(
+        &self,
+        role: Option<&str>,
+        session: &[(&str, &str)],
+        client: &[(&str, &str)],
+        query: &str,
+        variables: Value,
+    ) -> Value {
+        let owned = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
         let schema = self.state.schema_for(role, false).expect("a schema");
         let request = Request::new(query).variables(
             // As the server reads them: out of the text of a request.
@@ -100,12 +114,8 @@ impl Gateway {
             auth.unwrap(),
         )
         .with_identity(role.map(str::to_string), false)
-        .with_session(
-            session
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
-        );
+        .with_session(session.iter().map(owned).collect())
+        .with_client_headers(Arc::new(client.iter().map(owned).collect()));
         hasura::envelope(schema.execute(request.data(context)).await)
     }
 
@@ -1343,6 +1353,250 @@ async fn a_remote_read_from_hasura_metadata_is_served_by_its_permissions() {
         .ask_as(Some("other"), r#"{ user(id: "1") { id } }"#, json!({}))
         .await;
     assert!(answer["refused"].is_string(), "{answer}");
+}
+
+/// What a client may try: a session of its own making in several spellings,
+/// the admin secret, and headers about its own request.
+const CLIENT: &[(&str, &str)] = &[
+    ("authorization", "Bearer CLIENT"),
+    ("cookie", "session=1"),
+    ("x-request-id", "r1"),
+    ("x-hasura-user-id", "999"),
+    ("X_Hasura_User_Id", "999"),
+    ("x-hasura-role", "admin"),
+    ("x-hasura-org-id", "999"),
+    ("x-hasura-admin-secret", "SECRET"),
+    ("x-hasura-access-key", "SECRET"),
+    ("content-length", "7"),
+    ("content-md5", "x"),
+    ("user-agent", "client"),
+    ("host", "client.example.com"),
+    ("origin", "client"),
+    ("referer", "client"),
+    ("accept", "text/html"),
+    ("accept-encoding", "br"),
+    ("accept-language", "en"),
+    ("accept-datetime", "x"),
+    ("cache-control", "no-cache"),
+    ("connection", "upgrade"),
+    ("dnt", "1"),
+    ("content-type", "text/plain"),
+    ("content-encoding", "gzip"),
+    ("expect", "100-continue"),
+    ("keep-alive", "x"),
+    ("proxy-authenticate", "x"),
+    ("proxy-authorization", "x"),
+    ("te", "trailers"),
+    ("trailer", "x"),
+    ("transfer-encoding", "chunked"),
+    ("upgrade", "websocket"),
+    ("sec-websocket-key", "x"),
+    ("sec-websocket-protocol", "graphql-transport-ws"),
+];
+
+/// The headers `remote` receives from `reader`, user 42, as `CLIENT`, without
+/// those any request has.
+async fn told(remote: &stub::Remote, config: RemoteSchema) -> Vec<String> {
+    let gateway = Gateway::with([config.roles(["reader"])]).await;
+    let answer = gateway
+        .ask_from(
+            Some("reader"),
+            // `admin_secret` is what a claim `x-hasura-admin_secret` becomes.
+            &[("user_id", "42"), ("admin_secret", "SECRET")],
+            CLIENT,
+            "{ numbers }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(answer, json!({"data": {"numbers": [1, null, 3]}}));
+    let received = remote.received();
+    assert_eq!(received.len(), 1);
+    let headers = &received[0].headers;
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(
+        headers["accept"],
+        "application/graphql-response+json, application/json"
+    );
+    assert!(remote.url.contains(headers["host"].to_str().unwrap()));
+    assert!(headers["user-agent"]
+        .to_str()
+        .unwrap()
+        .starts_with("postrust-remote-schema/"));
+    let usual = [
+        "accept",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+    ];
+    let mut told: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| !usual.contains(&name.as_str()))
+        .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+        .collect();
+    told.sort();
+    told
+}
+
+const FORWARDED: [&str; 6] = [
+    "authorization: Bearer CLIENT",
+    "cookie: session=1",
+    "x-forwarded-host: client.example.com",
+    "x-forwarded-origin: client",
+    "x-forwarded-user-agent: client",
+    "x-request-id: r1",
+];
+
+#[tokio::test]
+async fn a_remote_is_told_of_the_caller_only_what_was_asked_for() {
+    let remote = stub::start().await;
+    let stub = || RemoteSchema::new("stub", &remote.url);
+    let session = ["x-hasura-role: reader", "x-hasura-user-id: 42"];
+
+    assert_eq!(told(&remote, stub()).await, [""; 0]);
+    assert_eq!(
+        told(&remote, stub().send_session_variables()).await,
+        session
+    );
+    // No identity at all, rather than the one the client made up.
+    assert_eq!(
+        told(&remote, stub().forward_client_headers()).await,
+        FORWARDED
+    );
+    let mut both = [&FORWARDED[..], &session[..]].concat();
+    both.sort_unstable();
+    assert_eq!(
+        told(
+            &remote,
+            stub().send_session_variables().forward_client_headers()
+        )
+        .await,
+        both
+    );
+}
+
+#[tokio::test]
+async fn a_configured_header_wins_over_the_session_and_the_client() {
+    let remote = stub::start().await;
+    let config = RemoteSchema::new("stub", &remote.url)
+        .send_session_variables()
+        .forward_client_headers()
+        .header("X-Hasura-Role", "gateway")
+        .header("x-hasura-admin-secret", "CONFIGURED")
+        .header("authorization", "Bearer CONFIGURED")
+        .header("x-forwarded-host", "configured");
+    assert_eq!(
+        told(&remote, config).await,
+        [
+            "authorization: Bearer CONFIGURED",
+            "cookie: session=1",
+            "x-forwarded-host: configured",
+            "x-forwarded-origin: client",
+            "x-forwarded-user-agent: client",
+            "x-hasura-admin-secret: CONFIGURED",
+            "x-hasura-role: gateway",
+            "x-hasura-user-id: 42",
+            "x-request-id: r1",
+        ]
+    );
+}
+
+/// The remote would take a request without the variable for somebody else's.
+#[tokio::test]
+async fn a_session_variable_that_cannot_be_a_header_refuses_the_request() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([RemoteSchema::new("stub", &remote.url)
+        .send_session_variables()
+        .roles(["reader"])])
+    .await;
+    for (name, value) in [
+        ("user_id", "SECRET\nx-hasura-role: admin"),
+        ("user_id", "SECRET\0"),
+        ("user_id", "SECRET "),
+        ("user_id", "\tSECRET"),
+        ("user id", "SECRET"),
+        ("user:id", "SECRET"),
+    ] {
+        for query in [
+            "{ numbers }",
+            r#"mutation { rename(id: "1", name: "a") { id } }"#,
+        ] {
+            let answer = gateway
+                .ask_with(Some("reader"), &[(name, value)], query, json!({}))
+                .await;
+            assert!(
+                message(&answer).contains("cannot be sent as a header"),
+                "{answer}"
+            );
+            assert!(!answer.to_string().contains("SECRET"), "{answer}");
+        }
+    }
+    assert!(remote.received().is_empty());
+    // What can be sent arrives byte for byte.
+    gateway
+        .ask_with(
+            Some("reader"),
+            &[("user_id", "zo\u{eb}")],
+            "{ numbers }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        remote.received()[0].headers["x-hasura-user-id"].as_bytes(),
+        "zo\u{eb}".as_bytes()
+    );
+}
+
+/// The start-up query is nobody's.
+#[tokio::test]
+async fn introspection_sends_the_configured_headers_only() {
+    let remote = stub::start().await;
+    let plugin = RemoteSchemas::new([RemoteSchema::new("stub", &remote.url)
+        .send_session_variables()
+        .forward_client_headers()
+        .header("x-key", "k")])
+    .unwrap();
+    plugin.load().await.unwrap();
+    let all = remote.received_with_introspection();
+    assert_eq!(all.len(), 1);
+    let mut names: Vec<&str> = all[0].headers.keys().map(|name| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "accept",
+            "content-length",
+            "content-type",
+            "host",
+            "user-agent",
+            "x-key"
+        ]
+    );
+}
+
+/// Hasura's own behaviour, an admin secret with no role beside it included:
+/// the other server is told whom to answer as.
+#[tokio::test]
+async fn a_remote_from_metadata_is_told_of_the_caller_as_hasura_tells_it() {
+    let remote = stub::start().await;
+    for forward in [false, true] {
+        let metadata = json!([{"name": "stub", "definition": {
+            "url": remote.url, "forward_client_headers": forward,
+            "headers": [{"name": "x-hasura-admin-secret", "value": "CONFIGURED"}]
+        }}]);
+        let mut read = RemoteSchema::from_hasura_metadata(&metadata).unwrap();
+        assert_eq!(read.ignored, []);
+        let mut expected = vec![
+            "x-hasura-admin-secret: CONFIGURED",
+            "x-hasura-role: reader",
+            "x-hasura-user-id: 42",
+        ];
+        if forward {
+            expected.extend(FORWARDED);
+            expected.sort_unstable();
+        }
+        assert_eq!(told(&remote, read.remotes.remove(0)).await, expected);
+    }
 }
 
 /// The configured headers and nothing about the caller.

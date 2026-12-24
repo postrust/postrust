@@ -94,7 +94,12 @@ impl Remote {
         };
         let data = self
             .endpoint
-            .execute(introspection::QUERY, Map::new())
+            // Nobody is asking yet, so there is no session or client to add.
+            .execute(
+                introspection::QUERY,
+                Map::new(),
+                self.endpoint.headers().clone(),
+            )
             .await
             .map_err(|failure: Failure| {
                 let detail = failure.detail();

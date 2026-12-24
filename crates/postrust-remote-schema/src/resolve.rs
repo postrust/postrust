@@ -3,6 +3,7 @@
 
 use crate::client::Failure;
 use crate::document::{self, Operation, TYPENAME_KEY};
+use crate::headers;
 use crate::introspection::{Kind, Model};
 use crate::plugin::Remote;
 use postrust_server::graphql::async_graphql::dynamic::{
@@ -66,17 +67,20 @@ pub(crate) fn root<'a>(
             variables: &env.variables,
             session: caller.map_or(Json::Null, GraphQLContext::hasura_session),
         };
-        let outgoing =
-            document::outgoing(&model, &given, &ctx.item.node, ty.is_none()).map_err(|e| {
-                error(
-                    "validation-failed",
-                    format!("remote schema {:?}: {e}", remote.name()),
-                )
-            })?;
+        let refused = |e: String| {
+            error(
+                "validation-failed",
+                format!("remote schema {:?}: {e}", remote.name()),
+            )
+        };
+        let outgoing = document::outgoing(&model, &given, &ctx.item.node, ty.is_none())
+            .map_err(|e| refused(e.to_string()))?;
+        let headers = headers::outgoing(&remote.config, remote.endpoint.headers(), caller)
+            .map_err(refused)?;
 
         let answered = remote
             .endpoint
-            .execute(&outgoing.query, outgoing.variables)
+            .execute(&outgoing.query, outgoing.variables, headers)
             .await;
         let mut data = match answered {
             Ok(data) => data,

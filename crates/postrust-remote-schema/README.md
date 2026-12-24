@@ -49,6 +49,8 @@ query ($id: ID!) {
 | Setting | Default | |
 |---|---|---|
 | `header`, `header_from_env` | none | Sent with every request to the remote |
+| `send_session_variables` | off | Tell the remote who is asking, see [below](#telling-a-remote-who-is-asking) |
+| `forward_client_headers` | off | Send the client's own headers on, see [below](#telling-a-remote-who-is-asking) |
 | `timeout` | 60 s | For one request, up to its last byte; at most an hour |
 | `max_response_bytes` | 16 MiB | A larger answer is dropped and the field fails |
 | `type_prefix`, `type_suffix` | none | Put around the name of each of the remote's types |
@@ -71,6 +73,39 @@ The names are Hasura's. The built-in scalars are never renamed. The root types k
 By default the server does not start, and the error names the remote. With `start_without_it` it starts without the remote's fields and asks again in the background, after 5 seconds at first and then less and less often, up to every 5 minutes. Once the remote has answered, its fields appear at the next reload of the schema cache (`NOTIFY pgrst, 'reload schema'`, with `db_channel_enabled` on). Nothing triggers that reload for you. On a host with no background work (AWS Lambda) it is not asked again.
 
 A remote that goes down later fails the fields that need it, and with them the operation: this server answers an operation that has an error with no data, as Hasura does.
+
+## Telling a remote who is asking
+
+A remote knows nothing of the caller unless you ask for it, since either of these gives something of your users to whoever runs the remote.
+
+```rust,no_run
+# use postrust_remote_schema::RemoteSchema;
+RemoteSchema::new("orders", "https://orders.internal/graphql")
+    .send_session_variables()   // x-hasura-role, x-hasura-user-id, ...
+    .forward_client_headers();  // authorization, cookie, ...
+```
+
+Where a name is in more than one place, a configured header wins over a session variable, and that over a client's header. `-` and `_` in a name count as the same here.
+
+**`send_session_variables`** sends each session variable the server verified, `x-hasura-role` always among them, as a header of that name. Hasura does this for every remote.
+
+- What a client puts in an `x-hasura-*` header of its own is never sent on, with or without `forward_client_headers`. It counts only where the server made it part of the session, as it does beside the admin secret.
+- The admin secret is never sent. One that you configure for the remote is.
+- **A variable that cannot be a header refuses the request**, and nothing is sent: a line break or another control character in it, a space at either end (the remote would drop it and read another value), or a name that no header can have. Left out, it could give the caller *more*, since many services take a request with no user in it for an administrator's. Text that is not ASCII is sent as UTF-8.
+- A caller with no Hasura role is sent as its database role. If that is called `admin` the request is refused, because it is no administrator here.
+- Names are sent in lower case with `-` for `_`, which is how the server keeps them: `x-hasura-org_id` arrives as `x-hasura-org-id`.
+
+**`forward_client_headers`** sends the headers of the client's request, credentials included, except:
+
+- those about the request itself: `Content-Length`, `Content-MD5`, `User-Agent`, `Host`, `Origin`, `Referer`, `Accept`, `Accept-Encoding`, `Accept-Language`, `Accept-Datetime`, `Cache-Control`, `Connection`, `DNT`, `Content-Type`, which is Hasura's list, and `Content-Encoding` and `Expect`;
+- the hop-by-hop headers and `Sec-WebSocket-*`;
+- every `x-hasura-*` header, the admin secret included.
+
+As in Hasura, `Host`, `User-Agent` and `Origin` go as `X-Forwarded-Host`, `X-Forwarded-User-Agent` and `X-Forwarded-Origin`, unless the request already has those. A header whose value is not ASCII is dropped by the server before it gets here.
+
+**Over a WebSocket** the client's headers are those of the request that opened the connection, with the text fields of the `connection_init` payload over them: those at its top level, and then those under `headers`. They are the same for every operation on the connection. The session is settled then too.
+
+**The introspection query** at start-up has no caller. It is sent the configured headers and nothing else, so a remote that wants a user or a role to be introspected needs them as configured headers. Those are then sent with every request, in place of the caller's.
 
 ## Part of a remote for a role
 
@@ -142,21 +177,23 @@ What would give a caller more than in Hasura, or a client a wrong answer, is an 
 
 | | |
 |---|---|
-| Read | `name`, `url`, `url_from_env`, `headers`, `timeout_seconds`, `root_fields_namespace`, `type_names.prefix` and `.suffix`, `permissions` |
-| Refused | `forward_client_headers: true`, `type_names.mapping`, `field_names`, a `{{...}}` template, a key that is not known, an `x-hasura-admin-secret` header with no `x-hasura-role` |
-| Ignored and listed | `remote_relationships`, and that session variables are not sent to the remote |
+| Read | `name`, `url`, `url_from_env`, `headers`, `timeout_seconds`, `root_fields_namespace`, `type_names.prefix` and `.suffix`, `forward_client_headers`, `permissions` |
+| Refused | `type_names.mapping`, `field_names`, a `{{...}}` template, a key that is not known |
+| Ignored and listed | `remote_relationships` |
 
-- **`forward_client_headers`** is refused when on, because a remote that decides by the client's token would answer everyone as this server. Turn it off in the metadata if the remote does not look at them.
-- **Session variables.** Hasura sends them to every remote as `x-hasura-*` headers, and this crate does not. A remote that is itself a Hasura, reached with its admin secret, would answer everyone as its administrator, which is why that is refused. Any other remote that decides by them has to be checked by you: `ignored` says so for each.
+- **Session variables** are sent to every remote read from metadata, as Hasura does: `send_session_variables` is on for each. A remote that is itself a Hasura, reached with its admin secret, is told the caller's role with it and answers as that role.
 - **A remote with no `permissions`** is for administrators only. Hasura gives it to every role unless `HASURA_GRAPHQL_ENABLE_REMOTE_SCHEMA_PERMISSIONS` is on, which the metadata does not say. Call `roles` or `public` on it for that.
 - Relationships from tables to a remote, under `sources`, are not read or reported.
+
+Stricter than Hasura, on purpose, in what is sent (checked against the source of 2.48.1, `GraphQL/RemoteServer.hs` and `Authentication/Session.hs`): session variables are off for a remote configured in code; one that cannot be a header refuses the request; a client's `x_hasura_...` header is dropped as its `x-hasura-...` is; and the hop-by-hop headers, `Sec-WebSocket-*`, `Content-Encoding` and `Expect` are not forwarded.
 
 ## Security
 
 - **Where requests go** is your configuration and nothing else. No part of a query reaches the URL. Redirects are not followed. A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
 - **Who may use a remote**: an administrator and the roles you list. Other roles' schemas do not have the fields at all. A listed role can use every query and mutation of the remote, and a role with a `role_schema` what is in that.
 - **On a server with no permission document** there is one schema for everybody, so everybody can *see* a remote's fields in introspection. Using one is still refused, before anything is sent, unless the caller is known as an administrator or as a listed role. `public()` lifts that.
-- **What a remote is told about the caller**: nothing. No client header is forwarded, and no session variable but in a preset, so the remote sees every request as this server's, with the headers you configured. If the remote decides anything by who is asking, it cannot do so here; give the remote only to roles that may see all of it, or a `role_schema` with presets.
+- **What a remote is told about the caller**: nothing, unless you turn on [`send_session_variables` or `forward_client_headers`](#telling-a-remote-who-is-asking), or it was read from Hasura metadata, or a preset has a session variable in it. Without them the remote sees every request as this server's, so give it only to roles that may see all of it.
+- **What a remote may believe.** The `x-hasura-*` headers it gets from here are the verified session or your configuration, never a client's word. That holds only for requests from here: a remote that anyone else can reach needs a secret to tell them apart, as a configured header.
 - **Limits**: the timeout and the size limit above.
 - **Logs and errors** never hold a URL or a header's value. What a remote says in its own `errors` is passed to the client as it is.
 - **The remote's schema** is checked before it is used: every name has to be a GraphQL name, everything referred to has to exist, and nothing may be declared twice.
@@ -173,7 +210,7 @@ A mutation field selected twice under one name in one operation is refused, beca
 - Remote relationships, in either direction.
 - An inherited role having what its roles have. It has to be listed, or given a `role_schema`, itself.
 - `@preset` on a field of an input object.
-- Forwarding client headers, or session variables as headers, and passing on `Set-Cookie`.
+- Passing on a remote's `Set-Cookie`.
 - Renaming single types or fields (`mapping`, `field_names`).
 - Reloading a remote's schema without a restart.
 - Sending several root fields of one remote in one request. Each is a request of its own, except under a namespace, which is one request.

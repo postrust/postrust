@@ -1,7 +1,8 @@
 //! Requests to a remote.
 //!
 //! Where a request goes is the operator's configuration and nothing else: no
-//! part of a client's query reaches the URL or a header. A redirect is an
+//! part of a client's query reaches the URL or a header. What its session and
+//! its own headers may add is in [`crate::headers`]. A redirect is an
 //! error rather than followed, since following one would let whoever runs the
 //! remote send this server, credentials included, to an address nobody
 //! configured.
@@ -87,7 +88,13 @@ impl Endpoint {
         })
     }
 
-    /// Send one operation and return its `data`.
+    /// The configured headers, which every request has.
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Send one operation and return its `data`. `headers` are all there are
+    /// to send, the configured ones included.
     ///
     /// Errors win over data where a remote sends both, as they do in Hasura
     /// unless it is told otherwise.
@@ -95,6 +102,7 @@ impl Endpoint {
         &self,
         query: &str,
         variables: Map<String, Value>,
+        headers: HeaderMap,
     ) -> Result<Map<String, Value>, Failure> {
         let mut body = json!({ "query": query });
         if !variables.is_empty() {
@@ -109,7 +117,7 @@ impl Endpoint {
                 "application/graphql-response+json, application/json",
             )
             // After the default above, which a configured header replaces.
-            .headers(self.headers.clone())
+            .headers(headers)
             .timeout(self.timeout)
             .json(&body)
             .send()

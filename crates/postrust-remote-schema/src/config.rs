@@ -93,6 +93,8 @@ pub struct RemoteSchema {
     pub(crate) role_schemas: Vec<(String, Sdl)>,
     pub(crate) public: bool,
     pub(crate) optional: bool,
+    pub(crate) session_variables: bool,
+    pub(crate) client_headers: bool,
 }
 
 impl RemoteSchema {
@@ -121,6 +123,8 @@ impl RemoteSchema {
             role_schemas: Vec::new(),
             public: false,
             optional: false,
+            session_variables: false,
+            client_headers: false,
         }
     }
 
@@ -135,6 +139,41 @@ impl RemoteSchema {
     pub fn header_from_env(mut self, name: impl Into<String>, variable: impl Into<String>) -> Self {
         self.headers
             .push((name.into(), Source::Env(variable.into())));
+        self
+    }
+
+    /// Tell the remote who is asking: send each of the caller's session
+    /// variables, `x-hasura-role` among them, as a header of that name.
+    /// Hasura does this for every remote. Here it is asked for, because it
+    /// gives whoever runs the remote your users' identities.
+    ///
+    /// They are the session this server verified, never what a client put in
+    /// a header of its own. A [`header`](Self::header) of the same name is sent
+    /// instead, and the admin secret never is.
+    ///
+    /// A caller with a variable that cannot be a header (a line break in it,
+    /// or a space at an end) is refused and nothing is sent. Without the
+    /// variable the remote might take it for somebody with more rights.
+    ///
+    /// The introspection query has no caller, and so none of these.
+    pub fn send_session_variables(mut self) -> Self {
+        self.session_variables = true;
+        self
+    }
+
+    /// Send the headers of the client's own request on to the remote,
+    /// `Authorization` and `Cookie` among them. Hasura's
+    /// `forward_client_headers`. Only for a remote that may act as your users.
+    ///
+    /// Not sent on are those about the request itself (`Host`, `Accept`,
+    /// `Content-Type` and such) and any `x-hasura-*` header, the admin secret
+    /// included: see [`send_session_variables`](Self::send_session_variables)
+    /// for those. A [`header`](Self::header) of the same name is sent instead
+    /// of the client's.
+    ///
+    /// The introspection query has no client, and so none of these.
+    pub fn forward_client_headers(mut self) -> Self {
+        self.client_headers = true;
         self
     }
 

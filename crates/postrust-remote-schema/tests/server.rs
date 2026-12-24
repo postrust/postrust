@@ -124,6 +124,58 @@ async fn the_server_serves_a_remote_to_an_administrator_and_a_listed_role() {
     assert_eq!(renamed, json!({"data": {"rename": {"name": "n"}}}));
 }
 
+/// Out of the server's own reading of a request: the session of a caller whose
+/// role comes from the server, and the headers it came with.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_server_tells_a_remote_who_is_asking_when_told_to() {
+    const ANONYMOUS: &str = "reader";
+    let remote = stub::start().await;
+    let config = RemoteSchema::new("stub", &remote.url)
+        .send_session_variables()
+        .forward_client_headers()
+        .roles(["reader"]);
+    let app = build(config, Host::LAMBDA, |config| {
+        config.hasura_unauthorized_role = Some(ANONYMOUS.to_string());
+    })
+    .await
+    .unwrap();
+    let told = |name: &str| -> Option<String> {
+        let received = remote.received();
+        assert_eq!(received.len(), 1);
+        let headers = &received[0].headers;
+        assert_eq!(headers["cookie"], "session=1");
+        for (name, value) in headers {
+            assert!(value != SECRET, "the admin secret went out as {name}");
+        }
+        assert_eq!(headers["x-hasura-role"], "reader");
+        headers
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_string())
+    };
+
+    // With the admin secret the headers are the session.
+    let numbers = json!({"data": {"numbers": [1, null, 3]}});
+    assert_eq!(ask(&app, Some("reader"), "{ numbers }").await, numbers);
+    assert_eq!(told("x-hasura-user-id").as_deref(), Some("42"));
+
+    // Without it they are only what the client says.
+    let request = Request::post("/v1/graphql")
+        .header("content-type", "application/json")
+        .header("x-hasura-user-id", "999")
+        .header("x-hasura-role", "admin")
+        .header("x_hasura_user_id", "999")
+        .header("cookie", "session=1")
+        .body(Body::from(r#"{"query": "{ numbers }"}"#))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), numbers);
+    assert_eq!(told("x-hasura-user-id"), None);
+}
+
 /// The session variable of a request, by way of the server's own headers, in a
 /// preset: `ask` sends `x-hasura-user-id: 42`.
 #[tokio::test]

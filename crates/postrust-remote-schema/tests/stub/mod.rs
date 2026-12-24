@@ -40,9 +40,13 @@ pub struct Remote {
 impl Remote {
     /// What was sent since the introspection query, or the last call.
     pub fn received(&self) -> Vec<Received> {
-        let mut all = std::mem::take(&mut *self.received.lock().unwrap());
+        let mut all = self.received_with_introspection();
         all.retain(|request| !request.query().contains("IntrospectionQuery"));
         all
+    }
+
+    pub fn received_with_introspection(&self) -> Vec<Received> {
+        std::mem::take(&mut *self.received.lock().unwrap())
     }
 }
 

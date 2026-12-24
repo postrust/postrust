@@ -15,6 +15,7 @@
 mod client;
 mod config;
 mod document;
+mod headers;
 mod introspection;
 pub mod metadata;
 mod plugin;
