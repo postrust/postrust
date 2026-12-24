@@ -636,6 +636,15 @@ impl Error {
     /// Get a hint for resolving the error.
     pub fn hint(&self) -> Option<String> {
         match self {
+            // The usual cause where the role does hold something: privileges
+            // granted by column, and a request that asked for the whole row
+            // by naming none. It is advice about the request, and says
+            // nothing of what the table has.
+            Self::Database(db) if db.is_missing_grant() => Some(
+                "If the role holds only some columns, name the ones it may read in 'select', \
+                 and send 'Prefer: return=minimal' with a write whose row it may not read."
+                    .into(),
+            ),
             Self::NotAnEmbeddedResource(name) => Some(format!(
                 "Verify that '{}' is included in the 'select' query parameter.",
                 name
@@ -1073,6 +1082,11 @@ impl DatabaseError {
             "42809" => message.starts_with("cannot change materialized view "),
             _ => false,
         }
+    }
+
+    /// Whether the database refused this for want of a privilege.
+    pub fn is_missing_grant(&self) -> bool {
+        self.code == "42501"
     }
 
     /// Whether this is a request made as a role the database has none of: a

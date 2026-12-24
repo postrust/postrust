@@ -80,6 +80,10 @@ releases are described by their tags and the pull requests behind them.
   durations, backlogs, deletions and abandoned calls, exported with the
   server's own over OTLP and at `/metrics`. Call
   `postrust_server::otel::init_metrics` before building the application.
+- **A request the database refuses for want of a privilege says so over
+  REST.** The 401 or 403 carried "Database error"; it now says "Permission
+  denied", with a hint to name the readable columns in `select` where the
+  role is granted by column. What the database named is still only logged.
 - **A token for a role the database has none of is told so.** The 401 it
   got carried `PGRST500` and "Database error"; it now carries `PGRST505`
   and says that the token's role is not one the server has.
@@ -105,8 +109,7 @@ releases are described by their tags and the pull requests behind them.
   named by two fragments with different fields, answered "non-null types
   require a return value" or lost fields: every reading was kept under the
   relationship's name. Each alias is now a reading of its own, and
-  selections under one name add up. Two `_aggregate` selections under one
-  name are still read from the first alone.
+  selections under one name add up, those of an `_aggregate` included.
 - **A permission document that itself needs an ungranted column says so.**
   A `filter` or `check` comparing a column the database role may not
   SELECT, or a `set` preset writing one it may not write, is warned of at

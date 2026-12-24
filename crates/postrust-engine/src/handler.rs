@@ -4371,6 +4371,10 @@ fn sanitize_error_message(error: &postrust_core::Error) -> String {
         Error::Database(db) if db.is_missing_role() => {
             "The role this token names is not one the server has"
         }
+        // The status says as much already. Which table or column it was
+        // stays in the log: the database names one the request may not have,
+        // a view's underlying table for instance.
+        Error::Database(db) if db.is_missing_grant() => "Permission denied",
         Error::Database(_) => "Database error",
         Error::ConnectionPool(_) => "Service temporarily unavailable",
         Error::Internal(_) => "Internal server error",
@@ -4438,6 +4442,20 @@ mod tests {
         assert_ne!(unlisted["code"], "23505");
         let default = body(&postrust_core::AppConfig::default(), "P0001");
         assert_eq!(default["message"], "Database error");
+    }
+
+    /// A missing grant is told apart from a fault of the server's, and comes
+    /// with the one thing a caller can do about it; what the database said is
+    /// still not repeated.
+    #[test]
+    fn a_missing_grant_says_so_and_how_to_ask_for_less() {
+        let error =
+            postrust_core::Error::from(reported("42501", "permission denied for table notes"));
+        let response = super::error_response_for(&postrust_core::AppConfig::default(), error);
+        let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(body["message"], "Permission denied");
+        assert!(body["hint"].as_str().unwrap().contains("select"), "{body}");
+        assert!(!body.to_string().contains("notes"), "{body}");
     }
 
     /// The status a configuration gives an error raised with `code`, and the
