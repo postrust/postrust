@@ -1,0 +1,10 @@
+- name: allowed-queries
+  definition:
+    queries:
+      - name: articles
+        query: "{ article { id } }"
+- name: staff
+  definition:
+    queries:
+      - name: titles
+        query: "{ article { title } }"

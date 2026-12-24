@@ -32,6 +32,11 @@ asymmetry is the point of them -- a role the document says nothing about has
 no access, where a table the document says nothing about keeps every name
 reflection gives it.
 
+Inherited roles come out as ordinary ones, each with the permissions it
+inherits, and the queries an allowlist names come out as the document's
+`allowlist` section. Both follow the rules of the server's own reader,
+`crates/postrust-hasura-metadata`, where the reasons for them are written out.
+
 What is still not converted: tracked-table lists, actions, remote schemas and
 event triggers. Those are the metadata model rather than a lookup table, and
 this server does not have one.
@@ -53,7 +58,9 @@ def load_yaml(path):
         import yaml
     except ImportError:
         die("reading a metadata directory needs PyYAML: python3 -m pip install --user pyyaml")
-    with open(path) as fh:
+    # UTF-8 whatever the platform's own encoding is: an allowlisted query
+    # read as something else is not the query a client sends.
+    with open(path, encoding="utf-8") as fh:
         return yaml.safe_load(fh)
 
 
@@ -99,6 +106,34 @@ def tables_from_metadata_dir(directory):
     return tables, functions
 
 
+def sections_from_metadata_dir(directory):
+    """What the directory says other than about a table or a function.
+
+    One file per section at the top, holding what an export has under the same
+    key, but for the two that are special-cased. Actions and remote schemas
+    are read only for the roles they mention.
+    """
+    sections = {}
+    for key, filename in (("inherited_roles", "inherited_roles.yaml"),
+                          ("remote_schemas", "remote_schemas.yaml"),
+                          ("query_collections", "query_collections.yaml"),
+                          ("allowlist", "allow_list.yaml"),
+                          ("actions", "actions.yaml")):
+        path = os.path.join(directory, filename)
+        if os.path.isfile(path):
+            sections[key] = load_yaml(path)
+    if "actions" in sections:
+        sections["actions"] = listed(sections["actions"], "actions")
+    return sections
+
+
+def sections_from_document(document):
+    """The same, of an exported document: the metadata itself."""
+    if not isinstance(document, dict):
+        return {}
+    return document.get("metadata", document)
+
+
 def tables_from_document(document):
     """Walk an exported document, whichever version it is."""
     tables = []
@@ -133,6 +168,7 @@ def tables_from_commands(paths):
     entries = {}
     functions = []
     introspection_disabled = []
+    inherited_roles = []
 
     def entry_for(table):
         schema, name = qualified(table)
@@ -159,6 +195,15 @@ def tables_from_commands(paths):
             kind = (command.get("type") or "")
             if kind.startswith("pg_"):
                 kind = kind[len("pg_"):]
+            # About roles alone. Adding one that is there replaces it.
+            if kind in ("add_inherited_role", "drop_inherited_role"):
+                definition = command.get("args")
+                role = value_of(definition, "role_name")
+                inherited_roles = [defined for defined in inherited_roles
+                                   if value_of(defined, "role_name") != role]
+                if kind == "add_inherited_role":
+                    inherited_roles.append(definition)
+                continue
             args = command.get("args") or {}
             # `track_table` and `track_function` accept the bare name as their
             # whole argument -- `args: employees` -- and the corpus writes it
@@ -231,7 +276,24 @@ def tables_from_commands(paths):
                 if "is_enum" in args:
                     entry["is_enum"] = bool(args["is_enum"])
 
-    return list(entries.values()), functions, introspection_disabled
+    return list(entries.values()), functions, introspection_disabled, inherited_roles
+
+
+def value_of(of, key):
+    """What is under `key`, or None -- also where `of` could not hold any."""
+    return of.get(key) if isinstance(of, dict) else None
+
+
+def listed(of, key):
+    """The list under `key`; anything else is an empty one."""
+    value = value_of(of, key)
+    return value if isinstance(value, list) else []
+
+
+def named(of, key):
+    """The name under `key`, or None. An empty one names nothing."""
+    value = value_of(of, key)
+    return value if isinstance(value, str) and value else None
 
 
 def qualified(table):
@@ -363,7 +425,7 @@ def exposed_base(entry, table):
     return table
 
 
-def convert(tables):
+def convert(tables, inheritance=()):
     names = {}
 
     # What each table is exposed as, which a relationship to it derives from.
@@ -523,7 +585,7 @@ def convert(tables):
         # a document with no `permissions` key anywhere is one with no
         # permission layer, where every role reaches every table its database
         # role may. Leaving the key out turned the first into the second.
-        given["permissions"] = convert_permissions(entry)
+        given["permissions"] = convert_permissions(entry, inheritance)
 
         if given:
             names[key] = given
@@ -550,7 +612,23 @@ PERMISSION_KEYS = {
 MEANINGLESS_KEYS = {"insert": {"allow_upsert"}}
 
 
-def convert_permissions(entry):
+def kept_permission(verb, permission):
+    """The part of a permission this server reads, and the keys it does not."""
+    wanted = PERMISSION_KEYS[verb]
+    unread = sorted(set(permission) - wanted - MEANINGLESS_KEYS.get(verb, set()))
+    kept = {k: v for k, v in permission.items() if k in wanted}
+    # A write permission that names no columns covers all of them.
+    # Worth stating rather than leaving to a default, because getting
+    # it the other way round refuses every insert the permission was
+    # written to allow: `author` for `user` in
+    # `graphql_mutation/insert/permissions` says only `check`, and the
+    # corpus expects an insert naming three columns to succeed.
+    if "columns" in wanted and "columns" not in kept:
+        kept["columns"] = "*"
+    return kept, unread
+
+
+def convert_permissions(entry, inheritance=()):
     """What each role may do with one table, keyed by role.
 
     Unlike the names, a permission is converted whether or not it differs from
@@ -561,14 +639,14 @@ def convert_permissions(entry):
     _, table = qualified(entry.get("table"))
     by_role = {}
 
-    for verb, wanted in PERMISSION_KEYS.items():
+    for verb in PERMISSION_KEYS:
         for granted in entry.get(f"{verb}_permissions") or []:
             role = granted.get("role")
             permission = granted.get("permission")
             if not role or not isinstance(permission, dict):
                 continue
 
-            unread = sorted(set(permission) - wanted - MEANINGLESS_KEYS.get(verb, set()))
+            kept, unread = kept_permission(verb, permission)
             if unread:
                 print(
                     f"note: {table}.{verb} for \"{role}\" says "
@@ -576,21 +654,511 @@ def convert_permissions(entry):
                     file=sys.stderr,
                 )
 
-            kept = {k: v for k, v in permission.items() if k in wanted}
-            # A write permission that names no columns covers all of them.
-            # Worth stating rather than leaving to a default, because getting
-            # it the other way round refuses every insert the permission was
-            # written to allow: `author` for `user` in
-            # `graphql_mutation/insert/permissions` says only `check`, and the
-            # corpus expects an insert naming three columns to succeed.
-            if "columns" in wanted and "columns" not in kept:
-                kept["columns"] = "*"
             by_role.setdefault(role, {})[verb] = kept
+
+    for role, verb, permission in inherited_permissions(entry, inheritance):
+        by_role.setdefault(role, {})[verb] = permission
 
     return by_role
 
 
-def convert_functions(functions):
+# Not a role permissions apply to. Hasura refuses a permission for it and
+# ignores one it would have inherited, so nothing is inherited through it.
+ADMIN = "admin"
+
+
+def read_inheritance(metadata, tables):
+    """The inherited roles as `(role, parents)`, parents before children.
+
+    The document has no such thing as an inherited role, so what each may do
+    is worked out here, and what comes out is a role like any other. The rules
+    are Hasura's, as `src/inherit.rs` in `crates/postrust-hasura-metadata`
+    lists them. Where the document cannot say what Hasura does, the role is
+    granted less, with a note, and never more.
+    """
+    defined = inherited_role_definitions(metadata)
+    known = mentioned_roles(metadata, tables) | {role for role, _ in defined}
+    known.discard(ADMIN)
+
+    # Before looking for cycles, as Hasura does: a role with a parent that is
+    # not there has no parents at all, and so is in no cycle.
+    waiting = []
+    for role, parents in defined:
+        missing = [parent for parent in parents if parent not in known]
+        if missing:
+            print(
+                f"note: inherited role \"{role}\": nothing in this metadata grants "
+                f"its parent {', '.join(missing)} anything. Hasura calls such a role "
+                f"inconsistent and has it inherit nothing, and nothing is inherited "
+                f"here; that is stricter than Hasura if the parent is only mentioned "
+                f"somewhere this does not read",
+                file=sys.stderr,
+            )
+            parents = []
+        waiting.append((role, parents))
+
+    ordered = []
+    while waiting:
+        names = {role for role, _ in waiting}
+        ready = [one for one in waiting if names.isdisjoint(one[1])]
+        if not ready:
+            die(f"inherited roles form a cycle: {role_cycle(waiting)}")
+        ordered += ready
+        waiting = [one for one in waiting if not names.isdisjoint(one[1])]
+    return [(role, parents) for role, parents in ordered if role != ADMIN]
+
+
+def inherited_role_definitions(metadata):
+    """The definitions, checked. One that could not be read would be a role
+    with no access and nobody told, so anything unexpected is an error."""
+    given = value_of(metadata, "inherited_roles")
+    if not given:
+        return []
+    defined = {}
+    for entry in given if isinstance(given, list) else [None]:
+        role = named(entry, "role_name")
+        parents = value_of(entry, "role_set")
+        if (role is None or not isinstance(parents, list)
+                or not all(isinstance(parent, str) for parent in parents)):
+            die("\"inherited_roles\" is not a list of objects with a \"role_name\" "
+                "and a \"role_set\" of names")
+        # Hasura refuses this too; which of the two was meant is a guess.
+        if role in defined:
+            die(f"the inherited role \"{role}\" is defined twice")
+        defined[role] = list(dict.fromkeys(parents))
+    return list(defined.items())
+
+
+def mentioned_roles(metadata, tables):
+    """Every role Hasura has heard of other than by inheritance. It does not
+    look at functions."""
+    holders = [(table, f"{verb}_permissions") for table in tables for verb in PERMISSION_KEYS]
+    for source in listed(metadata, "sources"):
+        holders += [(model, "select_permissions")
+                    for model in listed(source, "logical_models")]
+        holders += [(value_of(query, "returns"), "select_permissions")
+                    for query in listed(source, "native_queries")]
+    for section in ("actions", "remote_schemas"):
+        holders += [(entry, "permissions") for entry in listed(metadata, section)]
+    roles = {named(granted, "role")
+             for holder, field in holders for granted in listed(holder, field)}
+    roles.discard(None)
+    return roles
+
+
+def role_cycle(stuck):
+    """One cycle among roles every one of which has a parent among them."""
+    parents = dict(stuck)
+    path = []
+    role = stuck[0][0]
+    while role not in path:
+        path.append(role)
+        role = next(parent for parent in parents[role] if parent in parents)
+    return " -> ".join(path[path.index(role):] + [role])
+
+
+def inherited_permissions(entry, inheritance):
+    """What the inherited roles may do with one table, as a list of
+    `(role, verb, permission)`.
+
+    A permission of the role's own wins, one verb at a time. A select is
+    combined from the parents'; a write is inherited only where every parent
+    that has one has the same one.
+    """
+    key = ".".join(qualified(entry.get("table")))
+    inherited = []
+    for verb in PERMISSION_KEYS:
+        # What each role's permission is made of: the one it was given, or
+        # those it inherited. One that could not be read is here too: it is
+        # still the role's own, and inheriting in its place could grant what
+        # it was written to refuse.
+        own = {}
+        for granted in listed(entry, f"{verb}_permissions"):
+            role = named(granted, "role")
+            if role not in (None, ADMIN):
+                own[role] = [granted.get("permission")]
+
+        withheld = {}
+        for role, parents in inheritance:
+            if role in own:
+                continue
+            sources = [permission for parent in parents for permission in own.get(parent, [])]
+            # A write a parent might have had: what this role would have got
+            # depends on it, so what the others have does not settle anything.
+            reason = next((withheld[parent] for parent in parents if parent in withheld), None)
+            permission = stricter = None
+            if reason is None:
+                if not sources:
+                    continue
+                if verb == "select":
+                    permission, stricter, reason = combine_selects(sources)
+                else:
+                    agreed, reason = writes_agree(verb, sources)
+                    if agreed is False:
+                        # As in Hasura, so there is nothing to report, and a
+                        # role inheriting from this one gets nothing from it.
+                        continue
+                    if agreed:
+                        permission = kept_permission(verb, sources[0])[0]
+            if reason is not None:
+                stricter = ("is not inherited, which is stricter than Hasura where it "
+                            f"would be: {reason}")
+                withheld[role] = reason
+            else:
+                if permission:
+                    inherited.append((role, verb, permission))
+                # A child is combined from what the parents were written with,
+                # not from what is left of them here.
+                own[role] = sources if verb == "select" else sources[:1]
+            if stricter:
+                print(f"note: {key}.{verb} for \"{role}\" {stricter}", file=sys.stderr)
+    return inherited
+
+
+def name_list(value):
+    """A list of names, or None where it is not one."""
+    if isinstance(value, list) and all(isinstance(name, str) for name in value):
+        return value
+    return None
+
+
+def column_set(value):
+    """`"*"`, a set of names, or None where it is neither."""
+    if value == "*":
+        return value
+    names = name_list(value)
+    return None if names is None else set(names)
+
+
+def columns_beyond(granted, kept):
+    """What is granted and not kept, for a person to read; None for nothing."""
+    if kept == "*":
+        return None
+    if granted == "*":
+        return f"every column but {', '.join(sorted(kept))}" if kept else "every column"
+    return ", ".join(sorted(granted - kept)) or None
+
+
+def permission_obstacle(verb, permission):
+    """Why a parent's permission cannot be handed on, or None.
+
+    For the parent itself, a key this server does not read is dropped with a
+    note. What is worked out for another role is never looser than what it was
+    worked out from, so there it is a reason to hand on nothing.
+    """
+    rows = "check" if verb == "insert" else "filter"
+    if not isinstance(value_of(permission, rows), dict):
+        return f"a parent's permission has no \"{rows}\""
+    unread = [key for key in kept_permission(verb, permission)[1] if permission[key]]
+    if unread:
+        return (f"a parent's permission says {', '.join(unread)}, "
+                f"which this server does not read")
+    return None
+
+
+ROOT_LISTS = ("query_root_fields", "subscription_root_fields")
+
+
+def readable_select(permission):
+    """Whether every key of a select permission is in a shape Hasura writes."""
+    limit = permission.get("limit")
+    return (
+        column_set(permission.get("columns")) is not None
+        and all(permission.get(key) is None or name_list(permission[key]) is not None
+                for key in ("computed_fields", *ROOT_LISTS))
+        and (limit is None or (type(limit) is int and 0 <= limit < 2 ** 64))
+        and isinstance(permission.get("allow_aggregations"), (bool, type(None)))
+    )
+
+
+def combine_selects(sources):
+    """One select permission out of several, as `(permission, stricter, reason)`.
+
+    The rows are those any parent admits. Hasura shows a column any parent
+    grants, null in a row that no parent granting it admits; the document has
+    one list of columns for every row. So a column is kept where it is null in
+    no row -- every distinct filter has a parent granting it, or a parent whose
+    filter admits everything does -- and `stricter` says what was left out.
+
+    `reason` is why nothing can be combined, and then the others are None.
+    """
+    for permission in sources:
+        reason = permission_obstacle("select", permission)
+        if reason is None and not readable_select(permission):
+            reason = "a parent's permission is not in a shape Hasura writes"
+        if reason:
+            return None, None, reason
+    if len(sources) == 1:
+        return kept_permission("select", sources[0])[0], None, None
+
+    # One entry per distinct filter, with everything granted under it.
+    rows = {}
+    for permission in sources:
+        columns = column_set(permission["columns"])
+        computed = set(permission.get("computed_fields") or [])
+        same = rows.setdefault(canonical(normal_filter(permission["filter"])),
+                               {"filter": permission["filter"],
+                                "columns": set(), "computed": set()})
+        same["columns"] = ("*" if "*" in (columns, same["columns"])
+                           else same["columns"] | columns)
+        same["computed"] |= computed
+    everything = rows.get(canonical([]))
+    rows = list(rows.values())
+
+    lists = [one["columns"] for one in rows if one["columns"] != "*"]
+    granted = set().union(*lists) if len(lists) == len(rows) else "*"
+    granted_computed = set().union(*(one["computed"] for one in rows))
+    if everything:
+        columns, computed = everything["columns"], everything["computed"]
+    else:
+        columns = set.intersection(*lists) if lists else "*"
+        computed = set.intersection(*(one["computed"] for one in rows))
+    missing = [columns_beyond(granted, columns)]
+    fields = columns_beyond(granted_computed, computed)
+    missing.append(fields and f"computed fields {fields}")
+    missing = " and ".join(one for one in missing if one)
+
+    if len(rows) == 1:
+        filter_ = rows[0]["filter"]
+    elif everything:
+        # Hasura refuses a request without a session variable that any
+        # parent's filter names, so the others are only dropped where they
+        # name none. Where they stay, "every row" is written as `not (or [])`:
+        # the server leaves an `{}` out of an `_or`, which would turn it round
+        # into *only* the others' rows.
+        others = [one["filter"] for one in rows if one is not everything]
+        filter_ = ({"_or": [{"_not": {"_or": []}}, *others]}
+                   if names_session_variable(others) else {})
+    else:
+        filter_ = {"_or": [one["filter"] for one in rows]}
+
+    combined = {}
+    aggregates = any(permission.get("allow_aggregations") for permission in sources)
+    if not missing or columns or computed or aggregates:
+        combined["columns"] = columns if columns == "*" else sorted(columns)
+        combined["filter"] = filter_
+        # The largest one given: a parent without a limit does not lift it.
+        limits = [permission["limit"] for permission in sources
+                  if permission.get("limit") is not None]
+        if limits:
+            combined["limit"] = max(limits)
+        if aggregates:
+            combined["allow_aggregations"] = True
+        if computed:
+            combined["computed_fields"] = sorted(computed)
+        for key in ROOT_LISTS:
+            # One parent without a list means all of them.
+            roots = [permission.get(key) for permission in sources]
+            if None not in roots:
+                combined[key] = sorted(set().union(*roots))
+
+    stricter = None
+    if missing:
+        stricter = (f"leaves {missing} out of every row, which is stricter than Hasura: "
+                    f"not every parent grants the same, and what Hasura shows in some "
+                    f"rows and answers null for in the others cannot be written down here")
+        if not combined:
+            stricter += "; nothing is left, so the role may not read the table"
+    return combined, stricter, None
+
+
+def writes_agree(verb, sources):
+    """Whether Hasura would find these write permissions the same.
+
+    `(True, None)` where they are written alike, `(False, None)` where they
+    differ however they are read, and `(None, reason)` where it cannot be told
+    from here: Hasura compares them as resolved against the database, and
+    granting would be a guess.
+    """
+    if any(surely_differ(one, other)
+           for i, one in enumerate(sources) for other in sources[:i]):
+        return False, None
+    for permission in sources:
+        reason = permission_obstacle(verb, permission)
+        if reason:
+            return None, reason
+    if len({canonical(spelt_write(permission)) for permission in sources}) == 1:
+        return True, None
+    return None, ("the parents' permissions are not written alike but may mean the same, "
+                  "and Hasura only inherits one they agree on; give the role a permission "
+                  "of its own, or write them the same")
+
+
+def spelt_write(permission):
+    """A write permission with only the spelling Hasura cannot tell apart
+    removed: a key left out or at its default, and the order of the columns."""
+    spelt = {}
+    for key, value in permission.items():
+        # `{}` is a check that anything passes, which is not no check, and no
+        # columns is not every column. Hasura discards `allow_upsert`.
+        said = value is not None if key in ("filter", "check", "columns") else bool(value)
+        if said and key != "allow_upsert":
+            spelt[key] = value
+    columns = column_set(spelt.get("columns"))
+    if columns == "*":
+        # An insert that names no columns covers them all.
+        del spelt["columns"]
+    elif columns is not None:
+        spelt["columns"] = sorted(columns)
+    return spelt
+
+
+def surely_differ(one, other):
+    """Whether two write permissions differ however they are read."""
+    def presets(permission):
+        given = value_of(permission, "set")
+        return canonical({} if given is None else operand(given))
+
+    # A column with a preset is not one a request may write, listed or not.
+    def writable(permission):
+        columns = column_set(value_of(permission, "columns"))
+        given = value_of(permission, "set")
+        if isinstance(columns, set) and isinstance(given, dict):
+            columns = columns - set(given)
+        return columns
+
+    def rows(permission, key):
+        given = value_of(permission, key)
+        return None if given is None else canonical(normal_filter(given))
+
+    columns = [writable(one), writable(other)]
+    return (
+        # "*" may come to the same columns as any list.
+        (all(isinstance(listed_, set) for listed_ in columns) and columns[0] != columns[1])
+        or presets(one) != presets(other)
+        or any(rows(one, key) != rows(other, key) for key in ("filter", "check"))
+        or bool(value_of(one, "backend_only")) != bool(value_of(other, "backend_only"))
+        # Two parents sending a write to two different webhooks do not agree
+        # on what may be written, and neither do one that asks and one that
+        # does not.
+        or canonical(value_of(one, "validate_input"))
+        != canonical(value_of(other, "validate_input"))
+    )
+
+
+def canonical(value):
+    """A value as text to compare by. Python's own `==` finds 1, 1.0 and True
+    equal, and a permission that says one does not say the others."""
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def normal_filter(expression):
+    """A boolean expression with the ways of writing one thing made one: a
+    list of what must hold, sorted, so that two equal ones admit the same rows.
+    An empty list admits every row. Two that mean the same may still come out
+    different."""
+    if not isinstance(expression, dict):
+        return {"unreadable": expression}
+    parts = []
+    for key, value in expression.items():
+        key = str(key)
+        # `$or` is the older spelling of `_or`, and so on for the rest.
+        if key.startswith("$"):
+            key = "_" + key[1:]
+        if key == "_and" and isinstance(value, list):
+            for one in value:
+                one = normal_filter(one)
+                parts += one if isinstance(one, list) else [one]
+        elif key == "_or" and isinstance(value, list):
+            some = in_one_order([normal_filter(one) for one in value])
+            if len(some) == 1 and isinstance(some[0], list):
+                parts += some[0]
+            else:
+                parts.append(["_or", some])
+        elif key == "_not":
+            parts.append(["_not", normal_filter(value)])
+        elif key == "_exists":
+            where = (normal_filter(value["_where"])
+                     if isinstance(value, dict) and "_where" in value else None)
+            parts.append(["_exists", value_of(value, "_table"), where])
+        elif key == "_ne":
+            parts.append(["_neq", operand(value)])
+        elif key.startswith("_"):
+            parts.append([key, operand(value)])
+        # A column or a relationship. A bare value is `_eq` left unsaid.
+        elif isinstance(value, dict):
+            parts.append([key, normal_filter(value)])
+        else:
+            parts.append([key, normal_filter({"_eq": value})])
+    return in_one_order(parts)
+
+
+def in_one_order(values):
+    """Sorted, and each only once."""
+    by_text = {canonical(value): value for value in values}
+    return [by_text[text] for text in sorted(by_text)]
+
+
+def operand(value):
+    """A value to compare with or to set. The names of session variables are
+    the same in either case."""
+    if isinstance(value, str) and is_session_variable(value):
+        return "".join(c.lower() if c.isascii() else c for c in value)
+    if isinstance(value, list):
+        return [operand(one) for one in value]
+    if isinstance(value, dict):
+        return {key: operand(one) for key, one in value.items()}
+    return value
+
+
+def is_session_variable(text):
+    return text[:9].lower() == "x-hasura-"
+
+
+def names_session_variable(value):
+    if isinstance(value, str):
+        return is_session_variable(value)
+    if isinstance(value, dict):
+        value = list(value.values())
+    return isinstance(value, list) and any(names_session_variable(one) for one in value)
+
+
+def convert_allowlist(metadata):
+    """The queries of every collection the allowlist names, each with the
+    roles its collection is allowed to.
+
+    A collection the allowlist does not name allows nothing, in Hasura and
+    here.
+    """
+    allowed = []
+    for entry in listed(metadata, "allowlist"):
+        collection = named(entry, "collection")
+        if collection is None:
+            print("note: allowlist: an entry names no collection; it is left out",
+                  file=sys.stderr)
+            continue
+        # Absent, the scope is global. One that is not global and names no
+        # role allows no one, and is written so.
+        scope = value_of(entry, "scope")
+        roles = None
+        if value_of(scope, "global") is False:
+            roles = [role for role in listed(scope, "roles") if isinstance(role, str)]
+        found = next((given for given in listed(metadata, "query_collections")
+                      if named(given, "name") == collection), None)
+        if found is None:
+            print(
+                f"note: allowlist[{collection}]: no query collection has this name, "
+                f"so the entry allows nothing",
+                file=sys.stderr,
+            )
+            continue
+        for query in listed(value_of(found, "definition"), "queries"):
+            text = value_of(query, "query")
+            if not isinstance(text, str):
+                print(f"note: allowlist[{collection}]: a query has no text; it is left out",
+                      file=sys.stderr)
+                continue
+            written = {"query": text}
+            label = named(query, "name")
+            if label:
+                written["name"] = f"{collection}/{label}"
+            if roles is not None:
+                written["roles"] = roles
+            allowed.append(written)
+    return allowed
+
+
+def convert_functions(functions, inheritance=()):
     """What metadata says about a function that reflection cannot derive.
 
     Two things. Which root it is exposed on: this server places a function by
@@ -638,6 +1206,13 @@ def convert_functions(functions):
                 roles = [role for role in roles if role != revoked.get("role")]
         if spoken:
             placed["roles"] = roles
+    # An inherited role may call what any one of its parents may.
+    for placed in given.values():
+        for role, parents in inheritance:
+            callers = placed.get("roles") or []
+            if role not in callers and any(parent != ADMIN and parent in callers
+                                           for parent in parents):
+                callers.append(role)
     # A function nothing was actually said about is left out, for the same
     # reason a derived name is.
     return {key: placed for key, placed in given.items() if placed}
@@ -657,41 +1232,51 @@ def main():
 
     introspection_disabled = []
     if args.url:
-        tables, functions = tables_from_document(
-            export_from_engine(args.url, args.admin_secret)
-        )
+        document = export_from_engine(args.url, args.admin_secret)
+        tables, functions = tables_from_document(document)
+        metadata = sections_from_document(document)
     elif args.commands:
-        tables, functions, introspection_disabled = tables_from_commands(args.commands)
+        tables, functions, introspection_disabled, inherited_roles = (
+            tables_from_commands(args.commands)
+        )
+        metadata = {"inherited_roles": inherited_roles}
     elif args.metadata_dir:
         tables, functions = tables_from_metadata_dir(args.metadata_dir)
+        metadata = sections_from_metadata_dir(args.metadata_dir)
     else:
-        with open(args.file) as fh:
+        with open(args.file, encoding="utf-8") as fh:
             head = fh.read()
         try:
             document = json.loads(head)
         except json.JSONDecodeError:
             document = load_yaml(args.file)
         tables, functions = tables_from_document(document)
+        metadata = sections_from_document(document)
 
-    if not tables and not functions and not introspection_disabled:
+    inheritance = read_inheritance(metadata, tables)
+    allowlist = convert_allowlist(metadata)
+
+    if not tables and not functions and not introspection_disabled and not allowlist:
         # An empty document is a legitimate answer for a schema that renames
         # nothing, and a caller generating one per group should not have to
         # special-case it.
         print("{}")
         return
 
-    names = convert(tables)
-    placed = convert_functions(functions)
+    names = convert(tables, inheritance)
+    placed = convert_functions(functions, inheritance)
     # The sectioned shape only where there is a second section to write. The
     # flat one came first, is still read, and is shorter for the schemas that
     # need nothing but names.
     document = names
-    if placed or introspection_disabled:
+    if placed or introspection_disabled or allowlist:
         document = {"tables": names}
         if placed:
             document["functions"] = placed
         if introspection_disabled:
             document["introspection_disabled_for"] = sorted(set(introspection_disabled))
+        if allowlist:
+            document["allowlist"] = allowlist
     print(json.dumps(document, indent=2, sort_keys=True))
     print(
         f"note: {len(names)} of {len(tables)} tables need a name written down; "

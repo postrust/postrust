@@ -246,6 +246,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyyaml
+      - name: The Python converter's own tests
+        run: python scripts/test_hasura_names.py
 
       - name: Integration tests (database-backed)
         # --lib/--bins/--tests keeps doctests out of this pass: `-- --ignored`

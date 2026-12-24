@@ -1,7 +1,6 @@
 //! Inherited roles, against Hasura's own test cases and in each source.
 //!
-//! The script this crate agrees with elsewhere does not convert these, so
-//! there is nothing here to compare with it. `fixtures/inherited/corpus/` is
+//! `fixtures/inherited/corpus/` is
 //! the metadata Hasura's tests set up, and each test says which cases the
 //! expectation comes from. Those cases run queries, so what is checked here is
 //! the permission that answers them, or that what is missing is reported.

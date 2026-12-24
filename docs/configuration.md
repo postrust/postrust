@@ -326,9 +326,10 @@ roles it is for; without `roles` it is for every role:
    {"name": "all orders", "query": "{ orders { id user_id } }", "roles": ["editor"]}]}
 ```
 
-From Hasura's own metadata (`PGRST_GRAPHQL_HASURA_METADATA`) the list is the
-queries of every collection in `query_collections` that `allowlist` names,
-with the collection's scope as the roles.
+From Hasura's own metadata (`PGRST_GRAPHQL_HASURA_METADATA`, or a document
+`scripts/hasura-names.py` wrote) the list is the queries of every collection in
+`query_collections` that `allowlist` names, with the collection's scope as the
+roles.
 
 A request matches an entry when the two documents differ only in spacing,
 commas, comments, the order of operations and fragments, and `__typename`
@@ -966,10 +967,14 @@ word is carried as `name`, because it names the generated *types* as well and a
 client reads those too; whatever the word cannot account for is written down
 root by root.
 
-It converts names, descriptions, function placement and
-[permissions](#what-each-role-may-do). Actions, remote schemas and event
-triggers are not converted, and neither is the tracked-table list as such: a
-tracked table is written down only as something that has permissions.
+It converts names, descriptions, function placement,
+[permissions](#what-each-role-may-do), inherited roles and
+[the allowlist](#the-allowlist), which is taken from `query_collections` and
+`allowlist` in an export and from `query_collections.yaml` and `allow_list.yaml`
+in a metadata directory. Commands that build an allowlist are not read. Actions,
+remote schemas and event triggers are not converted, and neither is the
+tracked-table list as such: a tracked table is written down only as something
+that has permissions.
 
 Relationships can be keyed by constraint name, by the foreign key column, or by
 `table.column` on the far side. That is what lets the converter work from the
@@ -1037,8 +1042,8 @@ In a metadata directory, only the files `tables.yaml` includes are read. A
 table file left behind after its include was removed is reported and skipped,
 where the script reads it.
 
-Inherited roles are resolved into ordinary permissions, which the script does
-not do. A role gets the rows of all its parents, a write only where the parents
+Inherited roles are resolved into ordinary permissions, here and by the script.
+A role gets the rows of all its parents, a write only where the parents
 that have one have the same one, and its own permission in place of an
 inherited one, all as in Hasura. One thing is stricter: where Hasura shows a
 column in the rows of one parent and answers null in those of another, the
@@ -1046,7 +1051,8 @@ document cannot say so, and the column is left out of every row. That, and a
 write whose parents' permissions are written differently but may mean the same,
 is logged with the table, the role and what is missing, and so stops a server
 in strict mode; give the inherited role a permission of its own to settle it.
-Roles that inherit from each other in a cycle are an error.
+Roles that inherit from each other in a cycle are an error. The script prints
+the same warnings as notes, and has no strict mode.
 
 ## Example Configurations
 

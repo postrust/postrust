@@ -15,8 +15,9 @@
 //!     $F/commands/2_changes.yaml > $F/expected/commands.json
 //! ```
 //!
-//! None of these inputs has an inherited role: the script does not convert them
-//! and this crate does, so the two are not meant to agree. Those are in
+//! Inherited roles and the allowlist are compared by the script's own tests,
+//! `scripts/test_hasura_names.py`, against expected files this crate's
+//! output was checked to equal. Hasura's own cases for inherited roles are in
 //! `inherited_roles.rs`.
 //!
 //! `the_expected_files_are_what_the_script_prints` runs those and compares. It

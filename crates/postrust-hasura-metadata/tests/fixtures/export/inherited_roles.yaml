@@ -1,0 +1,62 @@
+# Inherited roles in an export: what is combined, what a role's own permission
+# overrides, and each way a role can end up with less than in Hasura.
+version: 3
+sources:
+  - name: default
+    kind: postgres
+    tables:
+      - table: {schema: public, name: employee}
+        select_permissions:
+          - role: employee
+            permission:
+              columns: [id, name, salary]
+              filter: {id: {_eq: X-Hasura-User-Id}}
+              limit: 10
+          - role: manager
+            permission:
+              columns: [id, name, remarks]
+              filter: {manager_id: {_eq: X-Hasura-User-Id}}
+              limit: 50
+              allow_aggregations: true
+          - role: auditor
+            permission:
+              columns: [id, salary]
+              filter: {}
+        insert_permissions:
+          - role: employee
+            permission: {check: {id: X-Hasura-User-Id}, columns: [name, id]}
+          - role: manager
+            permission: {check: {id: X-Hasura-User-Id}, columns: [id, name]}
+        update_permissions:
+          # Different rows, so nobody inherits it, as in Hasura.
+          - role: employee
+            permission: {columns: [name], filter: {id: X-Hasura-User-Id}}
+          - role: manager
+            permission: {columns: [name], filter: {manager_id: X-Hasura-User-Id}}
+        delete_permissions:
+          # The same rows written two ways, which may or may not be the same.
+          - role: employee
+            permission: {filter: {id: X-Hasura-User-Id}}
+          - role: manager
+            permission: {filter: {id: {_eq: X-Hasura-User-Id}}}
+      - table: {schema: public, name: note}
+        select_permissions:
+          - role: employee
+            permission: {columns: [id, body], filter: {author_id: X-Hasura-User-Id}}
+          - role: manager
+            permission: {columns: '*', filter: {}}
+          - role: lead
+            permission: {columns: [id], filter: {}}
+    functions:
+      - function: {schema: public, name: publish}
+        configuration: {exposed_as: mutation}
+        permissions:
+          - role: manager
+inherited_roles:
+  # Before its own parent, which is the order nothing promises.
+  - role_name: lead_auditor
+    role_set: [lead, auditor]
+  - role_name: lead
+    role_set: [employee, manager]
+  - role_name: nobody
+    role_set: [employee, ghost]
