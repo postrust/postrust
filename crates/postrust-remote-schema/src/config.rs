@@ -1,6 +1,7 @@
 //! What a remote schema is.
 
 use crate::introspection::is_name;
+use crate::joined::RemoteTypeRelationship;
 use crate::relationship::RemoteRelationship;
 use crate::subset;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -101,6 +102,7 @@ pub struct RemoteSchema {
     pub(crate) session_variables: bool,
     pub(crate) client_headers: bool,
     pub(crate) relationships: Vec<RemoteRelationship>,
+    pub(crate) type_relationships: Vec<RemoteTypeRelationship>,
     pub(crate) batch_size: usize,
 }
 
@@ -133,6 +135,7 @@ impl RemoteSchema {
             session_variables: false,
             client_headers: false,
             relationships: Vec::new(),
+            type_relationships: Vec::new(),
             batch_size: DEFAULT_BATCH_SIZE,
         }
     }
@@ -297,6 +300,27 @@ impl RemoteSchema {
         self
     }
 
+    /// Put the rows of a table on one of the remote's object types. Hasura's
+    /// remote relationship from a remote schema to a database.
+    ///
+    /// The field is there wherever the type is: below the remote's root
+    /// fields, and below a [`relationship`](Self::relationship). Who has it is
+    /// who has the type and may read the table and the columns joined on. A
+    /// role with a [`role_schema`](Self::role_schema) that leaves out a field
+    /// joined on, or has a `@preset` on it, does not: the rows would tell it
+    /// what the field is.
+    ///
+    /// **One query is made to the database for each object**, however many the
+    /// remote answers with.
+    ///
+    /// One that does not fit the remote or the table stops the start. With
+    /// [`start_without_it`](Self::start_without_it), one that does not fit the
+    /// remote is left out and an error logged.
+    pub fn type_relationship(mut self, relationship: RemoteTypeRelationship) -> Self {
+        self.type_relationships.push(relationship);
+        self
+    }
+
     /// How many rows of a [`relationship`](Self::relationship) go in one
     /// request at most. [`DEFAULT_BATCH_SIZE`] unless given. Lower it for a
     /// remote that limits how large a query may be.
@@ -390,6 +414,21 @@ impl RemoteSchema {
                 .map_err(|reason| ConfigError::Relationship {
                     remote: remote(),
                     relationship: relationship.label(),
+                    reason,
+                })?;
+        }
+        let mut seen = BTreeSet::new();
+        for relationship in &self.type_relationships {
+            let label = relationship.label();
+            relationship
+                .check()
+                .and_then(|()| match seen.insert(label.clone()) {
+                    true => Ok(()),
+                    false => Err("the type has another of that name".to_string()),
+                })
+                .map_err(|reason| ConfigError::Relationship {
+                    remote: remote(),
+                    relationship: label,
                     reason,
                 })?;
         }
@@ -540,11 +579,11 @@ pub enum ConfigError {
 
     /// A relationship that could not be one, whatever the remote has, or that
     /// is declared twice.
-    #[error("relationship {relationship:?} to remote schema {remote:?} is not usable: {reason}")]
+    #[error("relationship {relationship:?} of remote schema {remote:?} is not usable: {reason}")]
     Relationship {
         /// The remote.
         remote: String,
-        /// The table and the field's name.
+        /// The table, or the remote's type, and the field's name.
         relationship: String,
         /// What is wrong.
         reason: String,

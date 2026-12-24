@@ -294,7 +294,9 @@ arguments the table's list field takes. It returns `None` where the schema
 being built has no such rows to give -- a role that may not read the table or
 a column of the join -- and the plugin leaves the field out. A table or column
 that does not exist is an error, and stops the start. A null in the key joins
-to nothing without asking the database. One query is made per object.
+to nothing without asking the database. A number or boolean in the key is
+compared as text cast to the column's type, so `7` finds a text column's
+`"7"`. One query is made per object.
 
 #### A field on a table's rows
 

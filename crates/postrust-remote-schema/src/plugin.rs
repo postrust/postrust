@@ -3,6 +3,7 @@
 use crate::client::{self, Endpoint, Failure};
 use crate::config::{ConfigError, RemoteSchema};
 use crate::introspection::{self, Model};
+use crate::joined::RemoteTypeRelationship;
 use crate::lookup::Lookups;
 use crate::{subset, types};
 use postrust_server::graphql::{SchemaExtender, SchemaExtension, Scope};
@@ -52,12 +53,13 @@ pub enum RemoteSchemaError {
         reason: String,
     },
 
-    /// A relationship to it that it does not have the field for.
+    /// A relationship to it that it does not have the field for, or one from
+    /// a type of its that it does not have or that cannot be joined so.
     #[error("relationship {relationship:?} does not fit remote schema {remote:?}: {reason}")]
     Relationship {
         /// The remote.
         remote: String,
-        /// The table and the field's name.
+        /// The table, or the remote's type, and the field's name.
         relationship: String,
         /// What does not fit.
         reason: String,
@@ -125,27 +127,51 @@ impl Remote {
                 }
             })?;
         let model = Model::read(Value::Object(data), &self.config).map_err(unusable)?;
-        let model = Arc::new(model);
+        let does_not_fit = |relationship: String, reason: String| {
+            let e = RemoteSchemaError::Relationship {
+                remote: self.name().to_string(),
+                relationship,
+                reason,
+            };
+            if !self.config.optional {
+                return Err(e);
+            }
+            tracing::error!("{e}. It is left out");
+            Ok(())
+        };
+        let (mut joined, mut joins) = (Vec::new(), Vec::new());
+        for relationship in &self.config.type_relationships {
+            match relationship.bind(&model) {
+                Ok(join) => {
+                    if !model.registered.contains(&relationship.type_name) {
+                        tracing::warn!(
+                            "No query or mutation of remote schema {:?} gives the type of the \
+                             relationship {:?}, so nobody can ask for it",
+                            self.name(),
+                            relationship.label()
+                        );
+                    }
+                    joined.push(relationship);
+                    joins.push(join);
+                }
+                Err(reason) => does_not_fit(relationship.label(), reason)?,
+            }
+        }
+        let model = Arc::new(model.with_joins(joins));
         types::check(self, &model).map_err(unusable)?;
 
         for relationship in &self.config.relationships {
             if let Err(reason) = relationship.bind(&model) {
-                let e = RemoteSchemaError::Relationship {
-                    remote: self.name().to_string(),
-                    relationship: relationship.label(),
-                    reason,
-                };
-                if !self.config.optional {
-                    return Err(e);
-                }
-                tracing::error!("{e}. It is left out");
+                does_not_fit(relationship.label(), reason)?;
             }
         }
 
         let mut parts = HashMap::new();
         for (role, sdl) in &self.config.role_schemas {
             let part = subset::part(&model, role, &sdl.0, self.config.namespace.is_some())
-                .map(Arc::new)
+                // Of those that fit the whole, and no others: a part may lack
+                // the very thing another clashes with.
+                .map(|part| Arc::new(self.joined(role, part, &joined)))
                 .and_then(|part| types::check(self, &part).map(|()| part));
             match part {
                 Ok(part) => {
@@ -173,6 +199,33 @@ impl Remote {
         })
     }
 
+    /// `part` with those of `relationships` that fit it, saying which do not
+    /// though the type is in it. Nothing else would.
+    ///
+    /// One that joins on a field the part leaves out does not: which rows
+    /// there are would tell the role what is in the field.
+    fn joined(&self, role: &str, part: Model, relationships: &[&RemoteTypeRelationship]) -> Model {
+        let mut joins = Vec::new();
+        for relationship in relationships {
+            if part.get(&relationship.type_name).is_none() {
+                continue;
+            }
+            match relationship.bind(&part) {
+                Ok(join) => joins.push(join),
+                Err(reason) => self.warn_withheld(role, &relationship.label(), &reason),
+            }
+        }
+        part.with_joins(joins)
+    }
+
+    fn warn_withheld(&self, role: &str, relationship: &str, reason: &str) {
+        tracing::warn!(
+            "Role {role:?} does not get the relationship {relationship:?} of remote schema {:?}: \
+             {reason}",
+            self.name()
+        );
+    }
+
     /// Say which relationships a role with a part of the remote does not get
     /// though the root field is in it. Nothing else would.
     fn report_withheld(&self, role: &str, part: &Model) {
@@ -181,12 +234,7 @@ impl Remote {
                 continue;
             }
             if let Err(reason) = relationship.bind(part) {
-                tracing::warn!(
-                    "Role {role:?} does not get the relationship {:?} to remote schema {:?}: \
-                     {reason}",
-                    relationship.label(),
-                    self.name()
-                );
+                self.warn_withheld(role, &relationship.label(), &reason);
             }
         }
     }
@@ -415,9 +463,9 @@ impl SchemaExtension for Remotes {
                 continue;
             };
             if remote.config.whole_in_scope(scope.role) {
-                types::extend(remote, &served.whole, schema);
+                types::extend(remote, &served.whole, schema)?;
             } else if let Some(part) = scope.role.and_then(|role| served.parts.get(role)) {
-                types::extend(remote, part, schema);
+                types::extend(remote, part, schema)?;
             }
         }
         Ok(())

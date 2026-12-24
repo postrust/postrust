@@ -15,7 +15,7 @@ mod stub;
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
-use postrust_actions::{sql, Action, Actions, ObjectType};
+use postrust_actions::{sql, Action, Actions, ObjectType, TableRelationship};
 use postrust_core::AppConfig;
 use postrust_server::{Builder, Host};
 use pretty_assertions::assert_eq;
@@ -619,5 +619,34 @@ async fn a_subscription_follows_a_call_to_its_result_for_who_made_it() {
     let answered = another.next().await;
     assert_eq!(answered, json!({"id": "1", "type": "complete"}));
 
+    database.drop().await;
+}
+
+/// The result of a call made earlier is joined to a table as an answer made
+/// at once is.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_stored_result_is_joined_to_the_rows_of_a_table() {
+    let database = Database::make().await;
+    database
+        .run("INSERT INTO public.actions_later_notes (id) VALUES (7), (8)")
+        .await;
+    let handler = stub::always(200, json!({"id": "7", "note_id": 7})).await;
+    let made = ObjectType::new("Made")
+        .field("id", "ID!")
+        .field("note_id", "Int")
+        .relationship(
+            TableRelationship::object("note", "public", "actions_later_notes").on("note_id", "id"),
+        );
+    let app = build(Actions::new([later(&handler.url)], [made.into()]).unwrap()).await;
+
+    let id = start(&app, "(n: 1)").await;
+    settled(&app, &id).await;
+    let query = format!("{{ later(id: \"{id}\") {{ output {{ note {{ id }} }} }} }}");
+    let answer = ask(&app, "reader", "1", &query).await;
+    assert_eq!(
+        answer,
+        json!({"data": {"later": {"output": {"note": {"id": 7}}}}})
+    );
     database.drop().await;
 }

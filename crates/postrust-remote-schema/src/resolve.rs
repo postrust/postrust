@@ -229,7 +229,7 @@ pub(crate) fn child<'a>(
     }
 }
 
-fn unusable(remote: &Remote, key: &str, reason: &str) -> String {
+pub(crate) fn unusable(remote: &Remote, key: &str, reason: &str) -> String {
     format!(
         "remote schema {:?} gave an answer in which {key:?} {reason}",
         remote.name()
@@ -293,7 +293,7 @@ fn times_selected(
 
 /// What the remote answered for something of type `ty`, as async-graphql takes
 /// it. `object` makes a value of an object, which it goes on to select from.
-fn convert<'j, 'v>(
+pub(crate) fn convert<'j, 'v>(
     model: &Model,
     ty: &TypeRef,
     json: &'j Json,

@@ -5,7 +5,8 @@
 //! each configured [`RemoteSchema`] at start-up, adds what it finds to the
 //! GraphQL schema of the roles it is meant for, and answers those fields by
 //! forwarding the part of the query under them. A [`RemoteRelationship`] puts
-//! one of them on the rows of a table.
+//! one of them on the rows of a table, and a [`RemoteTypeRelationship`] the
+//! rows of a table on one of the remote's types.
 //!
 //! What it does, what it refuses and what it leaves out are in the crate's
 //! README.
@@ -18,6 +19,7 @@ mod config;
 mod document;
 mod headers;
 mod introspection;
+mod joined;
 mod lookup;
 pub mod metadata;
 mod plugin;
@@ -34,6 +36,7 @@ pub use config::{
     ConfigError, RemoteSchema, DEFAULT_BATCH_SIZE, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT,
     MAX_TIMEOUT,
 };
+pub use joined::RemoteTypeRelationship;
 pub use metadata::{HasuraRemoteSchemas, IgnoredSetting, MetadataError, RefusedRemote};
 pub use plugin::{RemoteSchemaError, RemoteSchemas};
 pub use relationship::RemoteRelationship;

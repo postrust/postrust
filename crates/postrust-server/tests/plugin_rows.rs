@@ -65,6 +65,32 @@ impl SchemaExtension for Shelves {
                 shelf = shelf.field(field);
             }
         }
+        // On two columns: the book the owner wrote whose id is the owner's.
+        let both: RowsKey = Arc::new(|ctx| {
+            Ok(ctx
+                .parent_value
+                .try_downcast_ref::<Value>()
+                .ok()
+                .map(|shelf| vec![shelf["owner"].clone(), shelf["owner"].clone()]))
+        });
+        let columns = ["author_id".to_string(), "id".to_string()];
+        if let Some(field) =
+            schema.rows_field("public", BOOK, "namesake", Rows::One, &columns, both)?
+        {
+            shelf = shelf.field(field);
+        }
+        // A number joined to a column of text.
+        let title = ["title".to_string()];
+        if let Some(field) = schema.rows_field(
+            "public",
+            BOOK,
+            "titled",
+            Rows::Many,
+            &title,
+            Arc::clone(&key),
+        )? {
+            shelf = shelf.field(field);
+        }
         schema.register(shelf);
         schema.query_field(
             RootField::new("shelf", TypeRef::named("Shelf"), |ctx| {
@@ -120,7 +146,7 @@ async fn a_plugins_object_is_joined_to_a_tables_rows_as_the_caller_may_read_them
              title text
          );
          INSERT INTO public.{AUTHOR} VALUES (1, 'ada'), (2, 'bob');
-         INSERT INTO public.{BOOK} VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 1, 'c'), (4, 2, 'd');"
+         INSERT INTO public.{BOOK} VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 1, 'c'), (4, 2, 'd'), (5, 2, '1');"
     )))
     .execute(&pool)
     .await
@@ -170,6 +196,28 @@ async fn a_plugins_object_is_joined_to_a_tables_rows_as_the_caller_may_read_them
         json!({"owner_id": 1, "owner": {"name": "ada"},
             "all": [{"id": 3}, {"id": 2}, {"id": 1}],
             "some": [{"title": "a", author: {"name": "ada"}}]}),
+        "{answered}"
+    );
+
+    // Every column of a join has to match: book 1 is author 1's, and book 2
+    // is not author 2's.
+    for (owner, namesake) in [(1, json!({"title": "a"})), (2, Value::Null)] {
+        let answered = ask(
+            &app,
+            "admin",
+            &format!("{{ shelf(owner: {owner}) {{ namesake {{ title }} }} }}"),
+        )
+        .await;
+        assert_eq!(
+            answered["data"]["shelf"]["namesake"], namesake,
+            "{answered}"
+        );
+    }
+
+    let answered = ask(&app, "admin", "{ shelf(owner: 1) { titled { id } } }").await;
+    assert_eq!(
+        answered["data"]["shelf"]["titled"],
+        json!([{"id": 5}]),
         "{answered}"
     );
 

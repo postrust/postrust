@@ -66,6 +66,11 @@ releases are described by their tags and the pull requests behind them.
   read under the caller's permissions on the table. Action object types use
   it for Hasura's `relationships` (`TableRelationship`), read from metadata
   as well.
+- **Remote schemas: relationships from a remote's type to a table**
+  (`RemoteTypeRelationship`, Hasura's `to_source`), read from metadata as
+  well. The fields joined on are asked of the remote whether or not the
+  client selects them, and are not in the client's answer. One query per
+  object; no `_aggregate` field.
 - **Plugins: `SchemaExtender::subscription_field`** adds a field to the
   subscription root, answered by a stream of the plugin's own. Asynchronous
   actions use it for their subscription field.

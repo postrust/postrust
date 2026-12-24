@@ -743,7 +743,19 @@ fn rows_lookup(
                 let conditions: Vec<serde_json::Value> = exposed
                     .iter()
                     .zip(values)
-                    .map(|(column, value)| serde_json::json!({ column: { "_eq": value } }))
+                    .map(|(column, value)| {
+                        // As text, which is cast to the column's type. A
+                        // number is compared as a number, and a column of
+                        // text has no such comparison: the key 7 has to find
+                        // the row whose text is "7".
+                        let value = match value {
+                            serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+                                serde_json::Value::String(value.to_string())
+                            }
+                            other => other,
+                        };
+                        serde_json::json!({ column: { "_eq": value } })
+                    })
                     .collect();
                 let joined = Joined {
                     predicate: serde_json::json!({ "_and": conditions }),

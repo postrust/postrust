@@ -60,7 +60,7 @@ fn row(ctx: &ResolverContext<'_>) -> Row {
 }
 
 fn user(id: &str) -> Row {
-    json!({"is": "User", "id": id, "name": format!("user {id}"), "favorite": "RED"})
+    json!({"is": "User", "id": id, "name": format!("user {id}"), "favorite": "RED", "rank": 7})
 }
 
 fn pet() -> Row {
@@ -104,6 +104,9 @@ fn schema(renamed: Arc<AtomicUsize>) -> Schema {
         .field(column("id", TypeRef::named_nn("ID")))
         .field(column("name", TypeRef::named("String")))
         .field(column("favorite", TypeRef::named("Color")))
+        // Nobody has one.
+        .field(column("boss", TypeRef::named("ID")))
+        .field(column("rank", TypeRef::named("Int")))
         .field(
             Field::new("friend", TypeRef::named("User"), |ctx| {
                 let id = arg(&ctx, "id");

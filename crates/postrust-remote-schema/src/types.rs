@@ -11,6 +11,7 @@ use postrust_server::graphql::async_graphql::dynamic::{
 };
 use postrust_server::graphql::async_graphql::parser::types::OperationType;
 use postrust_server::graphql::{RootField, SchemaExtender};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// `$item`, with a description and a deprecation where there are any. A macro
@@ -53,8 +54,13 @@ fn input_value(model: &Model, name: &str, def: &InputDef) -> InputValue {
     }
 }
 
-/// Every type of `remote` the schema needs.
-pub(crate) fn types(remote: &Arc<Remote>, model: &Arc<Model>) -> Vec<Type> {
+/// Every type of `remote` the schema needs. `joined` are the fields that are
+/// answered from tables, by the remote's name of the type each is on.
+pub(crate) fn types(
+    remote: &Arc<Remote>,
+    model: &Arc<Model>,
+    mut joined: HashMap<String, Vec<Field>>,
+) -> Vec<Type> {
     model
         .registered
         .iter()
@@ -98,11 +104,16 @@ pub(crate) fn types(remote: &Arc<Remote>, model: &Arc<Model>) -> Vec<Type> {
                         described!(Object::new(here), &def.description),
                         |object, interface| object.implement(model.local_name(interface)),
                     );
-                    fields
-                        .iter()
-                        .fold(object, |object, (name, field)| {
-                            object.field(object_field(remote, model, name, field))
-                        })
+                    let object = fields.iter().fold(object, |object, (name, field)| {
+                        object.field(object_field(remote, model, name, field))
+                    });
+                    // None has the name of another: that is checked when they
+                    // are bound, and `field` would end the process.
+                    joined
+                        .remove(name)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .fold(object, Object::field)
                         .into()
                 }
             })
@@ -275,8 +286,21 @@ impl Root {
 }
 
 /// Add everything `remote` has to a schema.
-pub(crate) fn extend(remote: &Arc<Remote>, model: &Arc<Model>, schema: &mut SchemaExtender) {
-    for ty in types(remote, model) {
+///
+/// Fails on a relationship to a table or a column that is not there.
+pub(crate) fn extend(
+    remote: &Arc<Remote>,
+    model: &Arc<Model>,
+    schema: &mut SchemaExtender,
+) -> Result<(), String> {
+    let mut joined: HashMap<String, Vec<Field>> = HashMap::new();
+    for join in model.joins() {
+        if let Some(field) = join.field(remote, model, schema)? {
+            let of = joined.entry(join.type_name().to_string()).or_default();
+            of.push(field);
+        }
+    }
+    for ty in types(remote, model, joined) {
         schema.register(ty);
     }
     for root in roots(remote, model) {
@@ -297,6 +321,7 @@ pub(crate) fn extend(remote: &Arc<Remote>, model: &Arc<Model>, schema: &mut Sche
             schema.table_field(relationship.field(remote, model, bound));
         }
     }
+    Ok(())
 }
 
 /// Build a schema of this remote and nothing else, so that one async-graphql
@@ -327,7 +352,7 @@ pub(crate) fn check(remote: &Arc<Remote>, model: &Arc<Model>) -> Result<(), Stri
     if has_mutation {
         builder = builder.register(mutation);
     }
-    types(remote, model)
+    types(remote, model, HashMap::new())
         .into_iter()
         .fold(builder, |builder, ty| builder.register(ty))
         .finish()

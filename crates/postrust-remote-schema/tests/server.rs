@@ -14,7 +14,9 @@ use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
 use postrust_core::AppConfig;
-use postrust_remote_schema::{RemoteRelationship, RemoteSchema, RemoteSchemas};
+use postrust_remote_schema::{
+    RemoteRelationship, RemoteSchema, RemoteSchemas, RemoteTypeRelationship,
+};
 use postrust_server::{Builder, Host};
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
@@ -25,15 +27,18 @@ use tower::ServiceExt;
 const SECRET: &str = "the admin secret";
 
 /// `reader` and `other` have a schema each. So has `blind`, which may not read
-/// the column that orders are joined by, and `part`. The document is an environment
-/// variable, so every test here shares one.
+/// the column that orders are joined by, and `part`. `few` may read two of the
+/// orders, and `tableless` none. The document is an environment variable, so every
+/// test here shares one.
 const PERMISSIONS: &str = r#"{"tables": {"public.no_such_table": {"permissions": {
     "reader": {"select": {"columns": "*", "filter": {}}},
-    "other": {"select": {"columns": "*", "filter": {}}}}},
+    "other": {"select": {"columns": "*", "filter": {}}},
+    "tableless": {"select": {"columns": "*", "filter": {}}}}},
   "public.remote_schema_orders": {"permissions": {
     "reader": {"select": {"columns": "*", "filter": {}}},
     "other": {"select": {"columns": "*", "filter": {}}},
     "part": {"select": {"columns": "*", "filter": {}}},
+    "few": {"select": {"columns": "*", "filter": {"id": {"_lte": 2}}}},
     "blind": {"select": {"columns": ["id"], "filter": {}}}}}}}"#;
 
 fn database_url() -> String {
@@ -574,6 +579,257 @@ async fn a_relationship_on_a_table_that_is_not_there_stops_the_start() {
     let refused = build(config, Host::LAMBDA, |_| {}).await.err().unwrap();
     let refused = format!("{refused:#}");
     assert!(refused.contains("remote_schema_nothing"), "{refused}");
+}
+
+/// `orders` and `ranked` on the remote's user, and `customer` on the orders.
+fn joined(url: &str) -> RemoteSchema {
+    RemoteSchema::new("stub", url)
+        .type_prefix("Stub_")
+        .type_relationship(
+            RemoteTypeRelationship::array("User", "orders", "public", ORDERS)
+                .on("id", "customer_id"),
+        )
+        .type_relationship(
+            RemoteTypeRelationship::object("User", "ranked", "public", ORDERS).on("rank", "amount"),
+        )
+        .relationship(
+            RemoteRelationship::new("public", ORDERS, "customer", "user")
+                .column("id", "customer_id"),
+        )
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_remotes_object_is_joined_to_the_rows_of_a_table() {
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let _used = orders(&pool).await;
+    let remote = stub::start().await;
+    let app = build(joined(&remote.url), Host::LAMBDA, |_| {})
+        .await
+        .unwrap();
+    remote.received();
+
+    // What is joined on is asked for and is not in the answer.
+    let answer = ask(
+        &app,
+        None,
+        r#"{ user(id: "11") { name orders(order_by: {id: asc}) { id note } ranked { id } } }"#,
+    )
+    .await;
+    assert_eq!(
+        answer,
+        json!({"data": {"user": {
+            "name": "user 11",
+            "orders": [{"id": 1, "note": "a"}, {"id": 3, "note": "c"}],
+            "ranked": {"id": 1}
+        }}})
+    );
+    let received = remote.received();
+    assert_eq!(received.len(), 1);
+    let query = received[0].query();
+    for part in ["postrust__join_id: id", "postrust__join_rank: rank"] {
+        assert!(query.contains(part), "{part}: {query}");
+    }
+    for part in ["orders", "ranked", "note"] {
+        assert!(!query.contains(part), "{part}: {query}");
+    }
+
+    // The table's own arguments, on several at once.
+    let answer = ask(
+        &app,
+        None,
+        r#"{ user(id: "11") { id
+               last: orders(order_by: {id: desc}, limit: 1) { id }
+               b: orders(where: {note: {_eq: "c"}}) { id }
+               none: orders(where: {customer_id: {_eq: 12}}) { id } } }"#,
+    )
+    .await;
+    assert_eq!(
+        answer,
+        json!({"data": {"user": {"id": "11", "last": [{"id": 3}], "b": [{"id": 3}], "none": []}}})
+    );
+
+    // By way of a fragment, on what is behind a union, and with no row.
+    let answer = ask(
+        &app,
+        None,
+        r#"{ user(id: "12") { ...F friends { ...F } } things { ... on Stub_User { ...F } } }
+           fragment F on Stub_User { ... { orders { id } } }"#,
+    )
+    .await;
+    let nothing = json!({"orders": []});
+    assert_eq!(
+        answer,
+        json!({"data": {
+            "user": {"orders": [{"id": 2}], "friends": [nothing, nothing]},
+            "things": [nothing, {}]
+        }})
+    );
+    drop_orders(&pool).await;
+}
+
+/// From the table to the remote and back, and on.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_two_kinds_of_relationship_lead_into_each_other() {
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let _used = orders(&pool).await;
+    let remote = stub::start().await;
+    let app = build(joined(&remote.url), Host::LAMBDA, |_| {})
+        .await
+        .unwrap();
+    remote.received();
+    let query = format!(
+        "{{ {ORDERS}(order_by: {{id: asc}}) {{ id customer {{
+             orders(order_by: {{id: asc}}) {{ id customer {{ name }} }} }} }} }}"
+    );
+    let of = |id: u32, orders: &[u32]| {
+        let orders: Vec<Value> = orders
+            .iter()
+            .map(|order| json!({"id": order, "customer": {"name": format!("user {id}")}}))
+            .collect();
+        json!({ "orders": orders })
+    };
+    let answer = ask(&app, None, &query).await;
+    assert_eq!(
+        answer["data"][ORDERS],
+        json!([
+            {"id": 1, "customer": of(11, &[1, 3])},
+            {"id": 2, "customer": of(12, &[2])},
+            {"id": 3, "customer": of(11, &[1, 3])},
+            {"id": 4, "customer": null},
+        ]),
+        "{answer}"
+    );
+    let received = remote.received();
+    assert!(
+        received[0].query().contains("postrust__join_id: id"),
+        "{}",
+        received[0].query()
+    );
+
+    // In what a write returns, the rows are those that were there before it.
+    let answer = ask(
+        &app,
+        None,
+        &format!(
+            "mutation {{ insert_{ORDERS}(objects: [{{id: 5, customer_id: 11}}]) \
+             {{ returning {{ id customer {{ orders(order_by: {{id: asc}}) {{ id }} }} }} }} }}"
+        ),
+    )
+    .await;
+    assert_eq!(
+        answer["data"][format!("insert_{ORDERS}")]["returning"],
+        json!([{"id": 5, "customer": {"orders": [{"id": 1}, {"id": 3}]}}]),
+        "{answer}"
+    );
+    drop_orders(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_role_is_joined_to_the_rows_it_may_read() {
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let _used = orders(&pool).await;
+    let remote = stub::start().await;
+    let roles = ["reader", "few", "blind", "tableless"];
+    let config = joined(&remote.url).roles(roles).role_schema(
+        "part",
+        // Without the `rank` that `ranked` joins on.
+        "schema { query: Upstream } type Upstream { user(id: ID!): User }
+         type User { id: ID! name: String }",
+    );
+    let app = build(config, Host::LAMBDA, |_| {}).await.unwrap();
+    remote.received();
+
+    let user = |fields: &str| format!(r#"{{ user(id: "11") {{ {fields} }} }}"#);
+    let all = "orders(order_by: {id: asc}) { id }";
+    let widened = "orders(where: {_or: [{id: {_gt: 0}}, {customer_id: {_eq: 12}}]}) { id }";
+    for (role, fields, expected) in [
+        ("reader", all, json!([{"id": 1}, {"id": 3}])),
+        ("part", all, json!([{"id": 1}, {"id": 3}])),
+        ("few", all, json!([{"id": 1}])),
+        ("few", widened, json!([{"id": 1}])),
+    ] {
+        let answer = ask(&app, Some(role), &user(fields)).await;
+        assert_eq!(
+            answer,
+            json!({"data": {"user": {"orders": expected}}}),
+            "{role}"
+        );
+    }
+
+    remote.received();
+    for (role, fields) in [
+        // May read the table, and not the column joined on.
+        ("blind", all),
+        ("tableless", all),
+        ("tableless", "ranked { id }"),
+        ("part", "ranked { id }"),
+    ] {
+        let answer = ask(&app, Some(role), &user(fields)).await;
+        assert_eq!(
+            answer["errors"][0]["extensions"]["code"], "validation-failed",
+            "{role}: {fields}: {answer}"
+        );
+    }
+    assert!(remote.received().is_empty());
+    // They have the rest of it.
+    for role in roles {
+        let answer = ask(&app, Some(role), &user("name")).await;
+        assert_eq!(answer, json!({"data": {"user": {"name": "user 11"}}}));
+    }
+    drop_orders(&pool).await;
+}
+
+/// PostgreSQL's types are not GraphQL's, and what the remote gave may not be a
+/// value of the column's at all.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_key_is_compared_as_the_columns_type() {
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let _used = orders(&pool).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE public.{ORDERS} SET note = '7' WHERE id = 2"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let remote = stub::start().await;
+    let to = |name: &str| RemoteTypeRelationship::object("User", name, "public", ORDERS);
+    let config = RemoteSchema::new("stub", &remote.url)
+        .type_relationship(to("by_text").on("rank", "note"))
+        .type_relationship(to("by_both").on("rank", "note").on("id", "customer_id"))
+        .type_relationship(to("by_word").on("name", "customer_id"));
+    let app = build(config, Host::LAMBDA, |_| {}).await.unwrap();
+
+    let query = r#"{ a: user(id: "11") { by_text { id } by_both { id } }
+                     b: user(id: "12") { by_both { id } } }"#;
+    assert_eq!(
+        ask(&app, None, query).await,
+        json!({"data": {"a": {"by_text": {"id": 2}, "by_both": null},
+                        "b": {"by_both": {"id": 2}}}})
+    );
+    let answer = ask(&app, None, r#"{ user(id: "11") { by_word { id } } }"#).await;
+    assert!(answer["errors"].is_array(), "{answer}");
+    assert!(answer["data"].is_null(), "{answer}");
+    drop_orders(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_relationship_to_a_table_that_is_not_there_stops_the_start() {
+    let remote = stub::start().await;
+    let config = RemoteSchema::new("stub", &remote.url).type_relationship(
+        RemoteTypeRelationship::array("User", "orders", "public", "remote_schema_nothing")
+            .on("id", "customer_id"),
+    );
+    let refused = build(config, Host::LAMBDA, |_| {}).await.err().unwrap();
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains("remote_schema_nothing") && refused.contains("User.orders"),
+        "{refused}"
+    );
 }
 
 /// As much of a WebSocket client as a live query takes.

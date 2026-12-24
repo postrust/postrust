@@ -24,6 +24,21 @@ use std::collections::HashMap;
 /// An alias, so that a client's own `__typename` is untouched.
 pub(crate) const TYPENAME_KEY: &str = "postrust__typename";
 
+/// What the fields asked for to join a table's rows on are aliased with, before
+/// their own names. The one alias a client can write that starts with this is
+/// the one that would be written here for the same field, so whatever comes
+/// back under it is that field.
+///
+/// Refused rather than made longer than all the client's: a server like this
+/// one in front of this one writes the same aliases, and they arrive here as a
+/// client's.
+const JOIN_KEY: &str = "postrust__join_";
+
+/// Where the answer has the field `field` if it was asked for to join on.
+pub(crate) fn join_key(field: &str) -> String {
+    format!("{JOIN_KEY}{field}")
+}
+
 /// The key serde_json wraps a number in to keep its digits. A fractional
 /// number in a variable reaches async-graphql as an object with this one key,
 /// as the comment on the same constant in postrust-graphql explains.
@@ -407,6 +422,13 @@ impl<'a> Writer<'a> {
     fn field(&mut self, field: &Field, parent: &str) -> Result<(), String> {
         let name = field.name.node.as_str();
         if let Some(alias) = &field.alias {
+            let kept = alias.node.strip_prefix(JOIN_KEY);
+            if kept.is_some_and(|of| of != name || !field.arguments.is_empty()) {
+                return Err(format!(
+                    "the alias \"{}\" has a name kept for this server",
+                    alias.node
+                ));
+            }
             self.out.push_str(&alias.node);
             self.out.push_str(": ");
         }
@@ -482,7 +504,13 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// What is selected, but for the relationships to tables: those are this
+    /// server's to answer. The fields they join on are asked for in their
+    /// place, in the same set, so in whichever fragment one is selected its
+    /// fields are asked for on the same objects.
     fn selection_set(&mut self, set: &SelectionSet, parent: &str) -> Result<(), String> {
+        let model = self.model;
+        let mut join_on: IndexSet<&str> = IndexSet::new();
         // Everything in it was skipped. Braces with nothing between them are
         // not GraphQL.
         if set.items.is_empty() {
@@ -490,7 +518,12 @@ impl<'a> Writer<'a> {
         }
         for selection in &set.items {
             match &selection.node {
-                Selection::Field(field) => self.field(&field.node, parent)?,
+                Selection::Field(field) => {
+                    match model.join(parent, field.node.name.node.as_str()) {
+                        Some(join) => join_on.extend(join.fields()),
+                        None => self.field(&field.node, parent)?,
+                    }
+                }
                 Selection::FragmentSpread(spread) => {
                     let name = &spread.node.fragment_name.node;
                     self.out.push_str(&format!("...{name} "));
@@ -512,6 +545,20 @@ impl<'a> Writer<'a> {
                     }
                     self.out.push_str("} ");
                 }
+            }
+        }
+        for name in join_on {
+            // The client's own will do, where it has its own name -- and no
+            // directive, which could leave it out of the answer.
+            let is_selected = set.items.iter().any(|selection| {
+                matches!(&selection.node, Selection::Field(field)
+                    if field.node.name.node == *name
+                        && field.node.response_key().node == *name
+                        && field.node.arguments.is_empty()
+                        && field.node.directives.is_empty())
+            });
+            if !is_selected {
+                self.out.push_str(&format!("{}: {name} ", join_key(name)));
             }
         }
         Ok(())

@@ -90,7 +90,7 @@ impl Rows {
                 TypeRef::named_nn_list_nn("Group"),
                 move |_| FieldFuture::Value(Some(list(&groups))),
             ));
-        let schema = types::types(&remote, &model)
+        let schema = types::types(&remote, &model, Default::default())
             .into_iter()
             .fold(Schema::build("Q", None, None), |schema, ty| {
                 schema.register(ty)

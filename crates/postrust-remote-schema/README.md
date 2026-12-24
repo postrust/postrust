@@ -59,6 +59,7 @@ query ($id: ID!) {
 | `role_schema` | none | Part of the remote for one role, see [below](#part-of-a-remote-for-a-role) |
 | `public` | off | Everyone may use all of it, except a role with a `role_schema` |
 | `relationship` | none | A field on the rows of a table, see [below](#relationships-from-your-tables) |
+| `type_relationship` | none | Rows of a table on one of the remote's types, see [below](#relationships-to-your-tables). One query for each object |
 | `batch_size` | 100 | Rows of a relationship looked up in one request, at most |
 | `start_without_it` | off | Start even if the remote cannot be introspected |
 
@@ -213,9 +214,46 @@ It works in `returning`. The remote is asked while the write's transaction is op
 
 It works in a live query. The remote is asked for the first answer, and again each time the rows of the table, the columns the relationship is answered from included, are other than they were. A change at the remote alone is not noticed.
 
+## Relationships to your tables
+
+`type_relationship` puts rows of a table on one of the remote's object types, joined where columns of the table equal fields of the object: Hasura's remote relationship from a remote schema to a database.
+
+```rust,no_run
+use postrust_remote_schema::{RemoteSchema, RemoteTypeRelationship};
+
+RemoteSchema::new("users", "https://users.example.com/graphql")
+    .type_prefix("Users_")
+    // user(id: 1) { account { plan } }: at most one row, or null
+    .type_relationship(
+        RemoteTypeRelationship::object("User", "account", "public", "accounts")
+            .on("id", "user_id"),
+    )
+    // user(id: 1) { orders(where: {total: {_gt: 10}}, limit: 5) { id } }
+    .type_relationship(
+        RemoteTypeRelationship::array("User", "orders", "public", "orders")
+            .on("id", "customer_id"),
+    );
+```
+
+> **One query is made to the database for each object the remote answers with, and for each such field on it.** A remote's list of 1000 users with `orders` under each is 1000 queries, each in a transaction of its own. They are not gathered, as Hasura gathers them and as the rows of [the other kind of relationship](#how-many-requests) are here. Nothing in this crate limits how long a list the remote gives, so ask for a page at a time, and think twice before putting one on a type that comes in long lists.
+
+- **Names.** The type and its fields go by the remote's own names, as in Hasura: `User`, and not `Users_User`. The table and its columns go by the database's.
+- **The field** has the type of the table's rows. An `array` takes the arguments of the table's own list field (`where`, `order_by`, `limit`, `offset`, `distinct_on`), and what a client gives narrows the join and cannot widen it.
+- **It is wherever the type is**: below any root field, in what a mutation of the remote gives back, behind a fragment on a member of an interface or a union, and below a [relationship from a table](#relationships-from-your-tables). The two kinds may lead into each other.
+- **What it joins on is asked of the remote**, whether or not the client selects it, and a client that did not is not told. It is sent as `postrust__join_<field>`. A client that uses that alias for anything but the field itself is refused. The relationship itself, its arguments and what is selected under it are not sent.
+- **What it can join on** is a field that is a scalar or an enum, not a list, and that needs no argument. With several, all have to be equal. Values are compared as the column's type, so an `ID` can be joined to an `integer`; one that is not a value of that type fails the operation. So does a list or an object in a scalar of the remote's own.
+- **A null in any of them** joins to nothing: null for an `object`, an empty list for an `array`, and the database is not asked.
+- **What does not fit the remote stops the start**, and the error names the relationship: a type that is not there or is not an object, a root type, a field that cannot be joined on, or a name the type has a field of. With `start_without_it` it is left out and an error is logged. One to a table or a column that the server does not have always stops the start.
+
+**Who has it.** A role has the field if it has the type *and* may read the table and every column joined on. The rows are read as the caller, under the role's row filter and row limit. A role with a `role_schema` that leaves out a field the relationship joins on does not have it, nor does one with a `@preset` on such a field: which rows there are would tell the role what is in a field it was not given. A warning is logged that names the role, the relationship and the reason.
+
+**In a write.** The rows are read outside the write's transaction. In what `insert_orders` returns, `customer { orders }` does not have the new order in it, and it takes a second connection from the pool while the first is held.
+
+**In a live query** (below a relationship from a table) a change in the joined rows alone is not noticed, as one at the remote is not.
+
 ## From Hasura metadata
 
-`RemoteSchema::from_hasura_metadata` reads the `remote_schemas` of an exported metadata document (versions 1 to 3, as `serde_json::Value`), or that list alone, permissions included, and from a whole document the relationships its tables have to them.
+`RemoteSchema::from_hasura_metadata` reads the `remote_schemas` of an exported metadata document (versions 1 to 3, as `serde_json::Value`), or that list alone, permissions and relationships to tables included, and from a whole document the relationships its tables have to them.
 
 ```rust,no_run
 # use postrust_remote_schema::{RemoteSchema, RemoteSchemas};
@@ -238,14 +276,29 @@ What would give a caller more than in Hasura, or a client a wrong answer, is an 
 | Read | `name`, `url`, `url_from_env`, `headers`, `timeout_seconds`, `root_fields_namespace`, `type_names.prefix` and `.suffix`, `forward_client_headers`, `permissions` |
 | Refused | `type_names.mapping`, `field_names`, a `{{...}}` template, a key that is not known |
 | Read, of a table | `remote_relationships` with `to_remote_schema` (`remote_schema`, `lhs_fields`, `remote_field`), and the older `remote_schema`, `hasura_fields`, `remote_field` |
-| Ignored and listed | `remote_relationships` of a remote; of a table, those with `to_source`, on a computed field, on a source that is not PostgreSQL, to a remote that is not in the document, or that cannot be read |
+| Read, of a remote | `remote_relationships` with `to_source` (`relationship_type`, `source`, `table`, `field_mapping`) |
+| Ignored and listed | `remote_relationships` of a remote with `to_remote_schema`, to a source that is not PostgreSQL or not in the document, or that cannot be read; of a table, those with `to_source`, on a computed field, on a source that is not PostgreSQL, to a remote that is not in the document, or that cannot be read |
 
 - **Session variables** are sent to every remote read from metadata, as Hasura does: `send_session_variables` is on for each. A remote that is itself a Hasura, reached with its admin secret, is told the caller's role with it and answers as that role.
 - **A remote with no `permissions`** is for administrators only. Hasura gives it to every role unless `HASURA_GRAPHQL_ENABLE_REMOTE_SCHEMA_PERMISSIONS` is on, which the metadata does not say. Call `roles` or `public` on it for that.
-- **Tables**: those of every PostgreSQL source are taken to be in this server's database. A relationship on one that is not stops the start.
+- **Tables**: those of every PostgreSQL source are taken to be in this server's database. A relationship on or to one that is not stops the start. **With more than one such source, look at what `to_source` leads to**: a table of another database whose name this one has too is read from this one. A document with no `sources` has the source `default` and no other.
+- **An array relationship to a table** has a second field in Hasura, `<name>_aggregate`, which is not there. The relationship is loaded, and this is listed.
 - **An object given in part** by a relationship (`{"where": {"order": {"_eq": "$id"}}}`) is one a client may add to in Hasura. Here the argument is not the client's at all. The relationship is loaded, and this is listed.
 
 Stricter than Hasura, on purpose, in what is sent (checked against the source of 2.48.1, `GraphQL/RemoteServer.hs` and `Authentication/Session.hs`): session variables are off for a remote configured in code; one that cannot be a header refuses the request; a client's `x_hasura_...` header is dropped as its `x-hasura-...` is; and the hop-by-hop headers, `Sec-WebSocket-*`, `Content-Encoding` and `Expect` are not forwarded.
+
+Relationships to tables, against the same version (`RemoteSchema/Metadata/RemoteRelationship.hs`, `RQL/DDL/RemoteRelationship.hs`, `GraphQL/Execute/RemoteJoin/`). Different, on purpose or for now:
+
+| | Hasura | Here |
+|---|---|---|
+| Queries | One for all the objects of a relationship | **One for each object** |
+| `<name>_aggregate` beside a list | For a role that may aggregate | Not there |
+| A null in a field joined on, for a list | The field is null | An empty list |
+| A role whose schema lacks a field joined on | Has the relationship | Does not |
+| A field with arguments, to join on | Refused | Refused if one is required |
+| A list or an object field, to join on | Not checked | Refused at start-up |
+| A relationship on a root type | Accepted | Refused, since to ask a mutation root for a field is to run it |
+| One that does not fit | Left out, as inconsistent metadata | Stops the start, unless `start_without_it` |
 
 ## Security
 
@@ -267,7 +320,8 @@ A mutation field selected twice under one name in one operation is refused, beca
 ## Not supported
 
 - Subscriptions. A remote's subscription root is left out.
-- Relationships from a remote's types, to a table or to another remote. Those from a table to a remote [are supported](#relationships-from-your-tables).
+- Relationships from a remote's types to another remote. Those [from a table to a remote](#relationships-from-your-tables) and [from a remote's types to a table](#relationships-to-your-tables) are supported.
+- An aggregate of the rows of a relationship to a table, and reading the rows of many objects in one query.
 - A relationship answered from a computed field.
 - An inherited role having what its roles have. It has to be listed, or given a `role_schema`, itself.
 - `@preset` on a field of an input object.

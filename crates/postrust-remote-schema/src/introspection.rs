@@ -7,6 +7,7 @@
 //! to be there, and nothing may be declared twice.
 
 use crate::config::RemoteSchema;
+use crate::joined::Join;
 use crate::preset::Preset;
 use indexmap::{IndexMap, IndexSet};
 use postrust_server::graphql::async_graphql::dynamic::TypeRef;
@@ -14,6 +15,7 @@ use postrust_server::graphql::async_graphql::parser::parse_query;
 use postrust_server::graphql::async_graphql::Value as ConstValue;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The introspection query. Only what every server since the 2018
 /// specification answers: `specifiedByURL`, `isOneOf` and deprecated arguments
@@ -142,6 +144,8 @@ pub(crate) struct Model {
     /// The types to register: those the roots reach, less the roots where
     /// nothing refers to them.
     pub(crate) registered: IndexSet<String>,
+    /// The fields that rows of a table are put on the types under.
+    joins: Vec<Arc<Join>>,
     local: HashMap<String, String>,
     remote: HashMap<String, String>,
 }
@@ -456,6 +460,7 @@ impl Model {
             subscription: subscription.clone(),
             role: None,
             registered,
+            joins: Vec::new(),
             local,
             remote: original,
         })
@@ -493,9 +498,27 @@ impl Model {
             subscription: None,
             role: Some(role.to_string()),
             registered,
+            joins: Vec::new(),
             local: self.local.clone(),
             remote,
         })
+    }
+
+    /// Put these on its types. Each has to have been bound to it.
+    pub(crate) fn with_joins(mut self, joins: impl IntoIterator<Item = Join>) -> Self {
+        self.joins = joins.into_iter().map(Arc::new).collect();
+        self
+    }
+
+    pub(crate) fn joins(&self) -> &[Arc<Join>] {
+        &self.joins
+    }
+
+    /// The relationship that is the field `field` of the remote's type `ty`.
+    pub(crate) fn join(&self, ty: &str, field: &str) -> Option<&Arc<Join>> {
+        self.joins
+            .iter()
+            .find(|join| join.type_name() == ty && join.name() == field)
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&TypeDef> {
