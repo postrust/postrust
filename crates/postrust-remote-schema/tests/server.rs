@@ -717,7 +717,7 @@ async fn the_two_kinds_of_relationship_lead_into_each_other() {
         received[0].query()
     );
 
-    // In what a write returns, the rows are those that were there before it.
+    // In what a write returns, the rows are read in the write's transaction.
     let answer = ask(
         &app,
         None,
@@ -729,7 +729,7 @@ async fn the_two_kinds_of_relationship_lead_into_each_other() {
     .await;
     assert_eq!(
         answer["data"][format!("insert_{ORDERS}")]["returning"],
-        json!([{"id": 5, "customer": {"orders": [{"id": 1}, {"id": 3}]}}]),
+        json!([{"id": 5, "customer": {"orders": [{"id": 1}, {"id": 3}, {"id": 5}]}}]),
         "{answer}"
     );
     drop_orders(&pool).await;

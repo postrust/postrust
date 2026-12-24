@@ -4476,6 +4476,7 @@ async fn query_rows_joined(
 
     let pool = ctx.data::<PgPool>()?;
     let gql_ctx = ctx.data::<GraphQLContext>()?;
+    let is_joined = joined.is_some();
 
     debug!("Resolving query for table: {}", table_name);
 
@@ -4833,10 +4834,28 @@ async fn query_rows_joined(
     // One transaction for the query and any embeds hanging off it, so the role
     // applies to all of them and the parent and child rows come from a single
     // snapshot.
-    let mut tx = begin_with_session(pool, gql_ctx).await?;
+    //
+    // A joined field under a mutation reads in the mutation's transaction
+    // instead: what it is joined to may be what was just written, and a
+    // second connection taken while the first is held is one a small pool
+    // may not have. Only a joined field can be below a mutation's answer and
+    // still come here, and it does so after the write let go of the lock.
+    let mut shared = match is_joined {
+        true => Some(gql_ctx.write.lock().await).filter(|write| write.is_some()),
+        false => None,
+    };
+    let mut own = match shared {
+        Some(_) => None,
+        None => Some(begin_with_session(pool, gql_ctx).await?),
+    };
+    let tx: &mut sqlx::PgConnection = match (shared.as_deref_mut(), own.as_mut()) {
+        (Some(Some(write)), _) => write,
+        (_, Some(own)) => own,
+        _ => return Err(async_graphql::Error::new("no transaction to read in")),
+    };
 
     // Execute query - returns Vec<serde_json::Value>
-    let mut result = execute_query_on(&mut tx, &sql, &bound_values).await?;
+    let mut result = execute_query_on(tx, &sql, &bound_values).await?;
 
     // Anything the single-query form did not cover.
     if embed_expressions.is_empty() {
@@ -4855,10 +4874,13 @@ async fn query_rows_joined(
             max_rows,
         };
 
-        embed_relationships(&mut tx, &embed_ctx, type_name, ctx.field(), &mut result).await?;
+        embed_relationships(tx, &embed_ctx, type_name, ctx.field(), &mut result).await?;
     }
 
-    tx.commit().await?;
+    // The mutation's is settled by whoever answers the request.
+    if let Some(own) = own {
+        own.commit().await?;
+    }
 
     Ok(result)
 }

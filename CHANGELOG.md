@@ -75,6 +75,8 @@ releases are described by their tags and the pull requests behind them.
   well. The fields joined on are asked of the remote whether or not the
   client selects them, and are not in the client's answer. One query per
   object; no `_aggregate` field.
+- **Plugins: a `rows_field` below a mutation reads in the mutation's
+  transaction**, so it sees what was written and takes no second connection.
 - **Actions: an inherited role has the actions of its roles** when read
   from Hasura metadata.
 - **Actions pass on a handler's `Set-Cookie`**, and a plugin's resolver can
@@ -101,8 +103,8 @@ releases are described by their tags and the pull requests behind them.
   ordinary per-role permissions when the metadata is read. Where Hasura would
   show a column in some rows and null in others, the role is given the
   columns every parent grants and a warning says what was withheld: the
-  result is never looser than Hasura's. The Python converter still only warns
-  about inherited roles.
+  result is never looser than Hasura's. `scripts/hasura-names.py` converts
+  inherited roles, and the allowlist, by the same rules.
 - **Remote schemas**, in the new unpublished `postrust-remote-schema` crate,
   a plugin: another GraphQL server's query and mutation fields appear in this
   server's schema and are forwarded to it, with an optional type prefix,

@@ -101,6 +101,16 @@ impl SchemaExtension for Shelves {
             })
             .with(|field| field.argument(InputValue::new("owner", TypeRef::named(TypeRef::INT)))),
         );
+        // The same below a mutation, which writes nothing itself.
+        schema.mutation_field(
+            RootField::new("touch_shelf", TypeRef::named("Shelf"), |ctx| {
+                FieldFuture::new(async move {
+                    let owner = ctx.args.get("owner").and_then(|owner| owner.i64().ok());
+                    Ok(Some(FieldValue::owned_any(json!({ "owner": owner }))))
+                })
+            })
+            .with(|field| field.argument(InputValue::new("owner", TypeRef::named(TypeRef::INT)))),
+        );
         Ok(())
     }
 }
@@ -134,7 +144,9 @@ async fn ask(app: &Router, role: &str, query: &str) -> Value {
 async fn a_plugins_object_is_joined_to_a_tables_rows_as_the_caller_may_read_them() {
     let mut config = AppConfig::default();
     config.db_uri = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    config.db_pool_size = 3;
+    // Small, so that a read that took a second connection beside a
+    // mutation's would show.
+    config.db_pool_size = 2;
     config.hasura_admin_secret = Some(SECRET.to_string());
     let pool = sqlx::PgPool::connect(&config.db_uri).await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -258,6 +270,31 @@ async fn a_plugins_object_is_joined_to_a_tables_rows_as_the_caller_may_read_them
     assert_eq!(
         answered["data"]["shelf"],
         json!({"owner": null, "books": []}),
+        "{answered}"
+    );
+
+    // Below a mutation the rows are read in its transaction: what was written
+    // before in the operation is there, and gone again when it is undone.
+    let wrote = |id: i64| {
+        format!(
+            "mutation {{
+                insert_{BOOK}(objects: [{{id: {id}, author_id: 2, title: \"new\"}}]) {{ affected_rows }}
+                touch_shelf(owner: 2) {{ books(order_by: {{id: asc}}) {{ id }} }} }}"
+        )
+    };
+    let answered = ask(&app, "admin", &wrote(9)).await;
+    assert_eq!(
+        answered["data"]["touch_shelf"]["books"],
+        json!([{"id": 4}, {"id": 5}, {"id": 9}]),
+        "{answered}"
+    );
+    // A key that is taken: the write fails, and with it the operation.
+    let answered = ask(&app, "admin", &wrote(1)).await;
+    assert!(answered["errors"].is_array(), "{answered}");
+    let answered = ask(&app, "admin", "{ shelf(owner: 2) { books { id } } }").await;
+    assert_eq!(
+        answered["data"]["shelf"]["books"].as_array().map(Vec::len),
+        Some(3),
         "{answered}"
     );
 

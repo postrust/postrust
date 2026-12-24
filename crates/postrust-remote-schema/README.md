@@ -248,7 +248,7 @@ RemoteSchema::new("users", "https://users.example.com/graphql")
 
 **Who has it.** A role has the field if it has the type *and* may read the table and every column joined on. The rows are read as the caller, under the role's row filter and row limit. A role with a `role_schema` that leaves out a field the relationship joins on does not have it, nor does one with a `@preset` on such a field: which rows there are would tell the role what is in a field it was not given. A warning is logged that names the role, the relationship and the reason.
 
-**In a write.** The rows are read outside the write's transaction. In what `insert_orders` returns, `customer { orders }` does not have the new order in it, and it takes a second connection from the pool while the first is held.
+**In a write.** The rows are read in the write's transaction. In what `insert_orders` returns, `customer { orders }` has the new order in it.
 
 **In a live query** (below a relationship from a table) a change in the joined rows alone is not noticed, as one at the remote is not.
 

@@ -352,7 +352,8 @@ impl SchemaExtender {
     /// whoever is asking: the role's row filter and row limit apply, the
     /// selection may name only what the role may read, and relationships and
     /// arguments work as they do there. One query is made for each object the
-    /// field is resolved on.
+    /// field is resolved on, in the transaction of a mutation that has
+    /// written and in one of its own otherwise.
     ///
     /// `Ok(None)` where the schema being built has no rows of the table to
     /// give: a role that may not read it, or may not read one of `columns`,

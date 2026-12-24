@@ -303,7 +303,8 @@ a column of the join -- and the plugin leaves the field out. A table or column
 that does not exist is an error, and stops the start. A null in the key joins
 to nothing without asking the database. A number or boolean in the key is
 compared as text cast to the column's type, so `7` finds a text column's
-`"7"`. One query is made per object.
+`"7"`. One query is made per object. Below a mutation that has written, the
+rows are read in its transaction, so they include what it wrote.
 
 #### A field on a table's rows
 
