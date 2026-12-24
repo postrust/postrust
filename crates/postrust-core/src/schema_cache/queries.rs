@@ -1,5 +1,6 @@
 //! SQL queries for schema introspection.
 
+use super::privileges::Privileges;
 use super::relationship::{
     Cardinality, MediaHandler, MediaHandlerMap, Relationship, RelationshipsMap,
 };
@@ -178,14 +179,124 @@ fn relation_visible() -> String {
 /// act for: `information_schema.table_privileges`' condition -- the grant is
 /// visible when its grantor or its grantee is a role this connection can
 /// become, or the grantee is `PUBLIC` -- with `MEMBER` for `USAGE`.
+///
+/// Held on the table, or on any one of its columns: `GRANT INSERT (title)` is
+/// in the column's ACL and leaves the table's as it was, and a role with it
+/// can insert rows all the same. DELETE has no column form, so no column ACL
+/// ever names it.
 fn privilege_granted(privilege: &str) -> String {
+    let held = |acl: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM aclexplode({acl}) g \
+              WHERE g.privilege_type = '{privilege}' \
+                AND ({grantee} OR pg_has_role(g.grantor, 'MEMBER')))",
+            grantee = can_become("g.grantee"),
+        )
+    };
     format!(
-        "(c.relkind IN ('r', 'v', 'f', 'p') AND EXISTS (\
-            SELECT 1 FROM aclexplode({RELATION_ACL}) g \
-             WHERE g.privilege_type = '{privilege}' \
-               AND ({grantee} OR pg_has_role(g.grantor, 'MEMBER'))))",
-        grantee = can_become("g.grantee"),
+        "(c.relkind IN ('r', 'v', 'f', 'p') AND ({table} \
+          OR EXISTS (SELECT 1 FROM pg_attribute ca \
+                      WHERE ca.attrelid = c.oid AND ca.attnum > 0 \
+                        AND NOT ca.attisdropped AND ca.attacl IS NOT NULL \
+                        AND {column})))",
+        table = held(RELATION_ACL),
+        column = held("ca.attacl"),
     )
+}
+
+/// Load who may do what with each table and column. See [`Privileges`].
+///
+/// Two queries, whatever the size of the schema. The first reads every
+/// exposed relation's ACL and those of its columns that have one, which most
+/// do not. The second asks PostgreSQL which of the grantees found each role
+/// holds the privileges of -- `USAGE`, as opposed to the `MEMBER` used
+/// elsewhere here, because the request has already become the role and what it
+/// can do is what that role holds without becoming another.
+pub async fn load_privileges<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Privileges> {
+    static ACLS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"
+        SELECT n.nspname::text AS table_schema,
+               c.relname::text AS table_name,
+               (SELECT count(*)::int FROM pg_attribute a
+                 WHERE a.attrelid = c.oid AND a.attnum > 0
+                   AND NOT a.attisdropped) AS column_count,
+               r.rolname::text AS grantee,
+               g.column_name,
+               g.privileges
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN LATERAL (
+              SELECT x.grantee, NULL::text AS column_name,
+                     array_agg(DISTINCT x.privilege_type) AS privileges
+                FROM aclexplode({RELATION_ACL}) x
+               GROUP BY x.grantee
+              UNION ALL
+              SELECT x.grantee, a.attname::text,
+                     array_agg(DISTINCT x.privilege_type)
+                FROM pg_attribute a
+                CROSS JOIN LATERAL aclexplode(a.attacl) x
+               WHERE a.attrelid = c.oid AND a.attnum > 0
+                 AND NOT a.attisdropped AND a.attacl IS NOT NULL
+               GROUP BY x.grantee, a.attname
+          ) g
+          LEFT JOIN pg_roles r ON r.oid = g.grantee
+         WHERE n.nspname = ANY($1)
+           AND c.relkind IN ('r', 'v', 'f', 'p', 'm')
+           AND NOT c.relispartition
+           -- A grantee that is neither PUBLIC (0) nor a role is a role that
+           -- was dropped, and must not be taken for PUBLIC.
+           AND (g.grantee = 0 OR r.oid IS NOT NULL)
+        "#
+        )
+    });
+    // The superuser's list is left empty: it holds everything, whoever was
+    // granted it.
+    const ROLES: &str = r#"
+        SELECT r.rolname::text AS role,
+               r.rolsuper AS superuser,
+               EXISTS (SELECT 1 FROM pg_roles p
+                        WHERE p.rolname = 'pg_read_all_data'
+                          AND pg_has_role(r.oid, p.oid, 'USAGE')) AS reads_all,
+               EXISTS (SELECT 1 FROM pg_roles p
+                        WHERE p.rolname = 'pg_write_all_data'
+                          AND pg_has_role(r.oid, p.oid, 'USAGE')) AS writes_all,
+               CASE WHEN r.rolsuper THEN ARRAY[]::text[]
+                    ELSE COALESCE(
+                        (SELECT array_agg(g.rolname::text) FROM pg_roles g
+                          WHERE g.rolname = ANY($1)
+                            AND pg_has_role(r.oid, g.oid, 'USAGE')),
+                        ARRAY[]::text[])
+               END AS holds
+          FROM pg_roles r
+         WHERE pg_has_role(r.oid, 'MEMBER')
+        "#;
+
+    let mut privileges = Privileges::default();
+    for row in catalog(tx, &ACLS, &[], &[texts(schemas)]).await? {
+        let schema: String = row.get("table_schema")?;
+        let name: String = row.get("table_name")?;
+        let column: Option<String> = row.get("column_name")?;
+        let granted: Vec<String> = row.get("privileges")?;
+        privileges.record(
+            QualifiedIdentifier::new(&schema, &name),
+            row.get("column_count")?,
+            row.get("grantee")?,
+            column.as_deref(),
+            &granted,
+        );
+    }
+    let grantees = privileges.grantees();
+    for row in catalog(tx, ROLES, &[], &[texts(&grantees)]).await? {
+        privileges.record_role(
+            row.get("role")?,
+            row.get("superuser")?,
+            row.get("reads_all")?,
+            row.get("writes_all")?,
+            row.get("holds")?,
+        );
+    }
+    Ok(privileges)
 }
 
 /// Load all tables and their columns.

@@ -100,6 +100,15 @@ releases are described by their tags and the pull requests behind them.
 - **`PGRST_JWT_ALLOWED_SKEW`, `PGRST_JWT_TYP`** (an allow-list for the
   token's `typ` header, off by default) **and a JSON array in
   `PGRST_JWT_AUD`**, which must be a valid array if it starts with `[`.
+- **GraphQL works for roles granted privileges by column.** Queries list
+  the columns the role may read instead of `SELECT *`, and `GRANT INSERT
+  (..)` / `GRANT UPDATE (..)` now give the role its mutations, with only
+  those columns. Each database role's schema shows what it is granted, so
+  an ungranted table or column answers "not found in type" and no longer
+  "permission denied"; a permission document is intersected with those
+  grants, with a warning where it allows more. The schema cache now records
+  column privileges: reload any stored snapshot. A role created after the
+  cache loaded has only PUBLIC's grants until a reload.
 - **Storage plugin** (`postrust-storage`, unpublished): files in an
   S3-compatible store, with their rows in `storage.files`. A caller uploads,
   downloads and deletes by presigned URL if their role may insert, select

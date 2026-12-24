@@ -1300,12 +1300,18 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
     // them. Asked here for the table's own root, for every relationship to it
     // and for every function returning its rows, so that the three cannot
     // disagree. The unrestricted schema aggregates whatever the database will.
-    let may_aggregate = |schema: &str, table: &str| {
-        config
-            .role
-            .as_deref()
-            .is_none_or(|role| crate::role::allows_aggregations(&config.names, schema, table, role))
-    };
+    //
+    // `count(*)` names no column and still needs SELECT on one, so a table the
+    // database lets this role read nothing of is not one it may count.
+    let may_aggregate =
+        |schema: &str, table: &str| {
+            config.role.as_deref().is_none_or(|role| {
+                crate::role::allows_aggregations(&config.names, schema, table, role)
+            }) && config
+                .names
+                .listed_columns(schema, table)
+                .is_none_or(|columns| !columns.is_empty())
+        };
 
     // The tables this role may read. Needed after the loop, by
     // anything that would answer with a row of one.
@@ -1337,15 +1343,20 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // Asked of the permission rather than of the fields, because the
         // fields are not split into the readable and the writable half until
         // every rewrite below has been applied to both.
-        let readable = config.role.as_deref().is_none_or(|role| {
-            config
-                .names
-                .permissions(&table.schema, &table.name, role)
-                .is_none_or(|granted| crate::role::reads_anything(granted, table))
-        });
+        let role = config.role.as_deref();
+        let readable = crate::grants::reads_anything(&config.names, role, table);
         if readable {
             readable_tables.insert(table.qualified_identifier());
         }
+        // Whether a row can be addressed by its key: `WHERE id = 1` reads `id`
+        // whatever is done with the row, so a key this role may only write is
+        // no way to find one -- and answering whether it is there would be
+        // reading it.
+        let key_readable = has_whole_key(table)
+            && table
+                .pk_cols
+                .iter()
+                .all(|column| crate::grants::reads_column(&config.names, role, table, column));
         // What each computed field takes from the caller. Read from the
         // routine, for the reason `caller_arguments` gives.
         for field in &mut obj_type.fields {
@@ -1428,7 +1439,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         if readable || list.aggregates {
             query_fields.push(list);
         }
-        if readable {
+        if readable && key_readable {
             if let Some(mut by_pk) =
                 QueryField::by_pk_typed(table, &base_name, &type_name, &local_type_name)
             {
@@ -1466,6 +1477,14 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                         MutationType::InsertOne
                             | MutationType::UpdateByPk
                             | MutationType::DeleteByPk
+                    )
+                });
+            }
+            if !key_readable {
+                fields.retain(|field| {
+                    !matches!(
+                        field.mutation_type,
+                        MutationType::UpdateByPk | MutationType::DeleteByPk
                     )
                 });
             }
@@ -1526,6 +1545,21 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             ),
         };
 
+        // A table no grant lets this role read has no type to answer with, and
+        // a join on a column it cannot read is one the database refuses. A
+        // permission document's own part in this was played when the cache was
+        // reduced, where a mapping onto a table it withholds finds no table.
+        if config.names.is_granted() {
+            rels.retain(|rel| {
+                config.names.database_joins(&rel.relationship)
+                    && schema_cache
+                        .get_table(rel.relationship.foreign_table())
+                        .is_some_and(|target| {
+                            crate::grants::reads_anything(&config.names, role, target)
+                        })
+            });
+        }
+
         // The permission that decides is the one on the far side: it is those
         // rows being counted.
         for rel in &mut rels {
@@ -1542,7 +1576,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // entity whatever `query_root_fields` says -- but there a table is an
         // entity only where its own metadata makes it one, and here federation
         // is one switch for every table, so nobody decided it for this one.
-        if config.enable_federation && readable && by_pk_exposed.query && has_whole_key(table) {
+        if config.enable_federation && readable && by_pk_exposed.query && key_readable {
             let key_fields: Vec<String> = obj_type
                 .fields
                 .iter()
@@ -1705,12 +1739,10 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // write inputs are built from this list, and leaving it as it was when
         // the type was first made would leave it behind every rewrite since.
         object.writable_fields = object.fields.clone();
-        if let Some(role) = &config.role {
+        let role = config.role.as_deref();
+        if role.is_some() || config.names.is_granted() {
             let (schema_name, table_name) =
                 (object.table.schema.clone(), object.table.name.clone());
-            let Some(granted) = config.names.permissions(&schema_name, &table_name, role) else {
-                continue;
-            };
             let table = object.table.clone();
             object.fields.retain(|field| {
                 let column = config
@@ -1721,10 +1753,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                     // A computed field rather than a column, and those were
                     // reduced to the granted ones with the cache.
                     None => true,
-                    Some(_) => granted
-                        .select
-                        .as_ref()
-                        .is_some_and(|select| select.columns.allows(column)),
+                    Some(_) => crate::grants::reads_column(&config.names, role, &table, column),
                 }
             });
         }
@@ -1992,6 +2021,7 @@ mod tests {
             media_handlers: HashMap::new(),
             pg_version: 150000,
             representations: Default::default(),
+            privileges: Default::default(),
         }
     }
 

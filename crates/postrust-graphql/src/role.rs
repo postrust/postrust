@@ -136,17 +136,25 @@ pub fn cache_for_role(
         // The write inputs are built from the union instead and narrowed again
         // by the write permission that names them.
         let (insertable, updatable) = (table.insertable, table.updatable);
+        let (schema_name, table_name) = (table.schema.clone(), table.name.clone());
         table.columns.retain(|name, _| {
-            let read = granted
-                .select
-                .as_ref()
-                .is_some_and(|select| select.columns.allows(name));
+            // Each verb by the document and by the database's own grants, not
+            // by the union of either: a column the database lets this role read
+            // and the document lets it only write is one it may do neither to.
+            let database = |verb| names.database_allows(&schema_name, &table_name, verb, name);
+            let read = database(Verb::Select)
+                && granted
+                    .select
+                    .as_ref()
+                    .is_some_and(|select| select.columns.allows(name));
             let written = insertable
+                && database(Verb::Insert)
                 && granted
                     .insert
                     .as_ref()
                     .is_some_and(|insert| insert.columns.allows(name))
                 || updatable
+                    && database(Verb::Update)
                     && granted
                         .update
                         .as_ref()
@@ -198,11 +206,7 @@ pub fn cache_for_role(
     let readable: std::collections::HashSet<_> = view
         .tables
         .iter()
-        .filter(|(_, table)| {
-            names
-                .permissions(&table.schema, &table.name, role)
-                .is_some_and(|granted| reads_anything(granted, table))
-        })
+        .filter(|(_, table)| crate::grants::reads_anything(names, Some(role), table))
         .map(|(key, _)| key.clone())
         .collect();
     // A table whose rows are a generated enum is the exception. A column with
@@ -983,6 +987,7 @@ mod tests {
             media_handlers: HashMap::new(),
             pg_version: 150000,
             representations: Default::default(),
+            privileges: Default::default(),
         }
     }
 

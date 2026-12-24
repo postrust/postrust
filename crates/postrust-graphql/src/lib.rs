@@ -18,6 +18,7 @@ pub mod schema;
 pub mod subscription;
 
 pub mod context;
+mod grants;
 pub mod handler;
 pub mod hasura;
 pub(crate) mod joined;

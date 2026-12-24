@@ -591,6 +591,10 @@ pub struct NameOverrides {
     /// server enforces a list. Empty where the document has none, which
     /// under enforcement allows nothing.
     allowlist: crate::allowlist::Allowlist,
+    /// What the database grants the role a schema is built for. No part of the
+    /// document: set on the copy that schema is built with, and `None` on the
+    /// one that was read. See [`crate::grants`].
+    pub(crate) database: Option<std::sync::Arc<crate::grants::DatabaseGrants>>,
 }
 
 /// The document in its sectioned shape.
@@ -799,6 +803,7 @@ impl NameOverrides {
             introspection_disabled_for,
             permissions_declared,
             allowlist,
+            database: None,
         })
     }
 
