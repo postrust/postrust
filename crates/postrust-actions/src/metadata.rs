@@ -235,6 +235,25 @@ impl Action {
             return Err(MetadataError::Refused(refused));
         }
 
+        // An inherited role may do what any role it is made of may: Hasura's
+        // rule for what is permitted or not, with nothing to combine. Until
+        // nothing changes, for one made of another that is inherited.
+        let inherited = inherited_roles(document)?;
+        loop {
+            let mut grew = false;
+            for action in &mut read.actions {
+                for (role, of) in &inherited {
+                    if !action.roles.contains(role) && of.iter().any(|r| action.roles.contains(r)) {
+                        action.roles.insert(role.clone());
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
         // Hasura lets an action name a column type of its database without
         // declaring it, and exports only metadata in which every other type is
         // declared.
@@ -253,6 +272,35 @@ impl Action {
         }
         Ok(read)
     }
+}
+
+/// Each inherited role of the document, and the roles it is made of.
+fn inherited_roles(document: &Object) -> Result<Vec<(String, Vec<String>)>, MetadataError> {
+    const WRONG: &str = "an entry of inherited_roles is not a role_name and a role_set of names";
+    let entries = match document.get("inherited_roles") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return Err(shape("inherited_roles is not a list")),
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let name = entry.get("role_name").and_then(Value::as_str);
+            let of = entry.get("role_set").and_then(Value::as_array);
+            let (Some(name), Some(of)) = (name, of) else {
+                return Err(shape(WRONG));
+            };
+            let of = of
+                .iter()
+                .map(|role| {
+                    role.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| shape(WRONG))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok((name.to_string(), of))
+        })
+        .collect()
 }
 
 fn shape(message: &str) -> MetadataError {
@@ -838,5 +886,30 @@ mod tests {
         assert!(read(json!({"version": 3, "sources": []}))
             .actions
             .is_empty());
+    }
+
+    #[test]
+    fn an_inherited_role_has_the_actions_of_its_roles() {
+        let permitted = |roles: &[&str]| {
+            let roles: Vec<Value> = roles.iter().map(|role| json!({"role": role})).collect();
+            json!(roles)
+        };
+        let mut a = entry("a", json!({}));
+        a["permissions"] = permitted(&["user"]);
+        let mut b = entry("b", json!({}));
+        b["permissions"] = permitted(&["editor"]);
+        let read = read(json!({"actions": [a, b], "inherited_roles": [
+            {"role_name": "both", "role_set": ["staff", "editor"]},
+            {"role_name": "staff", "role_set": ["user", "guest"]},
+        ]}));
+        let roles: Vec<Vec<&str>> = read
+            .actions
+            .iter()
+            .map(|action| action.roles.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            roles,
+            [vec!["both", "staff", "user"], vec!["both", "editor"]]
+        );
     }
 }

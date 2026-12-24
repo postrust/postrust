@@ -231,6 +231,8 @@ Nothing is run in another way than it was in Hasura. **Look at `ignored`**, whic
 
 A configured `Content-Type` is passed over, since Hasura sends its own in its place.
 
+An inherited role (`inherited_roles` in the metadata) has the actions of any role it is made of. In code, name it in `roles` itself.
+
 ## Differences from Hasura
 
 Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Schema/Action.hs`, `RQL/Types/Action.hs`, `Authentication/Session.hs`).
@@ -238,7 +240,6 @@ Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Sche
 Not supported:
 
 - Request and response transforms.
-- An inherited role having the actions of its roles. It has to be listed itself.
 
 Different:
 
