@@ -2192,6 +2192,33 @@ fn agg_select_column(base_name: &str) -> String {
     crate::input::order_by::select_column_type_name(base_name)
 }
 
+/// The key a relationship's rows are kept under in their parent's row.
+///
+/// A relationship can be asked for more than once in one selection, each
+/// time under another alias and with its own arguments and fields:
+/// `printed: books(where: ..)` beside `gone: books(where: ..)`. Each is a
+/// reading of its own, so each has a key of its own. The alias alone would
+/// not do, since `name: author { .. }` may sit beside a column called `name`,
+/// which is kept under the column's name whatever it is aliased to; a colon
+/// is in no GraphQL name.
+fn embed_key(name: &str, alias: Option<&str>) -> String {
+    match alias {
+        Some(alias) if alias != name => format!("{name}:{alias}"),
+        _ => name.to_string(),
+    }
+}
+
+/// The field an [`embed_key`] is a reading of.
+fn embed_field(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(name, _)| name)
+}
+
+/// The key of the field being resolved.
+fn own_embed_key(ctx: &ResolverContext<'_>) -> String {
+    let field = ctx.ctx.field();
+    embed_key(field.name(), field.alias())
+}
+
 /// One key of the parent object, as a value.
 fn child_value(ctx: &ResolverContext<'_>, key: &str) -> Option<Value> {
     match ctx.parent_value.as_value() {
@@ -2449,7 +2476,6 @@ fn create_object_type(
             );
             continue;
         }
-        let field_name = rel.name.clone();
         let field_type = if rel.is_list {
             TypeRef::named_nn_list_nn(&rel.target_type)
         } else if always_present(rel, &obj.table) {
@@ -2460,10 +2486,9 @@ fn create_object_type(
 
         let is_list = rel.is_list;
         let mut gql_field = Field::new(&rel.name, field_type, move |ctx| {
-            let field_name = field_name.clone();
             FieldFuture::new(async move {
                 if let Some(Value::Object(map)) = ctx.parent_value.as_value() {
-                    let key = async_graphql::Name::new(&field_name);
+                    let key = async_graphql::Name::new(own_embed_key(&ctx));
                     match map.get(&key) {
                         // A row that points at nothing has no related row, and
                         // the answer to that is null -- not an object whose
@@ -2533,7 +2558,6 @@ fn create_object_type(
         if rel.is_list && rel.aggregates {
             let aggregate_field = format!("{}_aggregate", rel.name);
             if taken.insert(aggregate_field.clone()) {
-                let key = aggregate_field.clone();
                 fields.push((
                     aggregate_field.clone(),
                     Field::new(
@@ -2542,13 +2566,12 @@ fn create_object_type(
                             &rel.target_local_name,
                         )),
                         move |ctx| {
-                            let key = key.clone();
                             FieldFuture::new(async move {
                                 // Absent where the parent has no children at
                                 // all; the aggregate type's own resolvers read
                                 // a missing key as zero and an empty list.
                                 Ok(Some(FieldValue::value(
-                                    child_value(&ctx, &key).unwrap_or(Value::Null),
+                                    child_value(&ctx, &own_embed_key(&ctx)).unwrap_or(Value::Null),
                                 )))
                             })
                         },
@@ -10159,7 +10182,9 @@ fn nested_aggregate_select(
                 let mut whole_row = false;
                 for column in child.selection_set() {
                     let name = column.name();
-                    if name == "__typename" || embeds.iter().any(|(field, _)| field == name) {
+                    if name == "__typename"
+                        || embeds.iter().any(|(key, _)| embed_field(key) == name)
+                    {
                         continue;
                     }
                     if child_table.is_some_and(|table| {
@@ -10651,7 +10676,24 @@ fn build_embed_expressions<'a>(
 
     let mut expressions = Vec::new();
 
+    // The same field under the same key, written twice, is one reading whose
+    // selections add up: two fragments that each name `books` with fields of
+    // their own. They are answered by one expression over all of them.
+    let mut readings: Vec<(String, Vec<SelectionField<'a>>)> = Vec::new();
     for field in fields {
+        let key = embed_key(field.name(), field.alias());
+        match readings.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, same)) => same.push(field),
+            None => readings.push((key, vec![field])),
+        }
+    }
+
+    for (key, same) in readings {
+        // What narrows the rows is the same on each, or the document would not
+        // have been valid; the first speaks for all of them. An aggregate is
+        // read from the first alone.
+        let field = same[0];
+        let selected = || same.iter().flat_map(|field| field.selection_set());
         // `<relationship>_aggregate` is the same embed with an aggregate
         // select list, so it is resolved here rather than by a resolver of its
         // own -- the correlation is what makes it a per-parent answer.
@@ -10767,7 +10809,7 @@ fn build_embed_expressions<'a>(
                     }),
             }
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
-            expressions.push((field.name().to_string(), expression));
+            expressions.push((key, expression));
             continue;
         }
 
@@ -10787,7 +10829,9 @@ fn build_embed_expressions<'a>(
             relationships,
             &rel.target_type,
             &child_alias,
-            field.selection_set(),
+            // Collected, so that the recursion is over one type of iterator
+            // however deep it goes.
+            selected().collect::<Vec<_>>(),
             max_rows,
             alias_counter,
             param_idx,
@@ -10826,7 +10870,7 @@ fn build_embed_expressions<'a>(
         // is answered from columns of the row that it does not name here.
         let mut named: HashSet<&str> = HashSet::new();
         let mut whole_row = false;
-        for sub in field.selection_set() {
+        for sub in selected() {
             let name = sub.name();
             let is_relationship = child_relationships
                 .map(|rels| {
@@ -10943,7 +10987,7 @@ fn build_embed_expressions<'a>(
             )
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
-        expressions.push((rel.name.clone(), expression));
+        expressions.push((key, expression));
     }
 
     Ok(expressions)

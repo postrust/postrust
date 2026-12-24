@@ -100,6 +100,17 @@ releases are described by their tags and the pull requests behind them.
 - **`PGRST_JWT_ALLOWED_SKEW`, `PGRST_JWT_TYP`** (an allow-list for the
   token's `typ` header, off by default) **and a JSON array in
   `PGRST_JWT_AUD`**, which must be a valid array if it starts with `[`.
+- **A relationship can be asked for more than once in a GraphQL selection.**
+  `printed: books(where: ..)` beside `gone: books(where: ..)`, or `books`
+  named by two fragments with different fields, answered "non-null types
+  require a return value" or lost fields: every reading was kept under the
+  relationship's name. Each alias is now a reading of its own, and
+  selections under one name add up. Two `_aggregate` selections under one
+  name are still read from the first alone.
+- **A permission document that itself needs an ungranted column says so.**
+  A `filter` or `check` comparing a column the database role may not
+  SELECT, or a `set` preset writing one it may not write, is warned of at
+  start-up and at the role's first request, as ungranted `columns` are.
 - **GraphQL works for roles granted privileges by column.** Queries list
   the columns the role may read instead of `SELECT *`, and `GRANT INSERT
   (..)` / `GRANT UPDATE (..)` now give the role its mutations, with only

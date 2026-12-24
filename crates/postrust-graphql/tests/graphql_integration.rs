@@ -2264,6 +2264,107 @@ async fn to_one_relationship_is_embedded() {
     drop_schema(&pool, &schema).await;
 }
 
+/// One relationship asked for twice, under two aliases, is two readings of
+/// it: each with its own arguments and its own selection. A client compares
+/// "in print" with "out of print" this way, and a fragment-heavy one names the
+/// same relationship in several places with different fields.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_relationship_asked_for_twice_is_read_twice() {
+    let pool = connect().await;
+    let schema = unique_schema_name("reltwice");
+    create_related_schema(&pool, &schema).await;
+
+    let state = build_state(&pool, &schema, None, false).await;
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ authors(order_by: [{id: asc}]) { \
+             name \
+             printed: books(where: {in_print: {_eq: true}}, order_by: [{id: asc}]) { title } \
+             gone: books(where: {in_print: {_eq: false}}) { id in_print } \
+             books(order_by: [{id: desc}]) { id chapters { heading } } \
+           } \
+           books(order_by: [{id: asc}]) { \
+             writer: author { name } \
+             author { id } \
+           } }",
+    )
+    .await;
+
+    assert_eq!(
+        data["authors"][0],
+        serde_json::json!({
+            "name": "ada",
+            "printed": [{"title": "a-one"}],
+            "gone": [{"id": 2, "in_print": false}],
+            "books": [
+                {"id": 2, "chapters": []},
+                {"id": 1, "chapters": [{"heading": "a-one-c1"}, {"heading": "a-one-c2"}]},
+            ],
+        })
+    );
+    assert_eq!(
+        data["books"][2],
+        serde_json::json!({"writer": {"name": "grace"}, "author": {"id": 2}})
+    );
+
+    // Under one key the selections add up, as two fragments naming the same
+    // relationship do; an alias may be the name of a column beside it; and an
+    // aggregate is aliased like the list it counts.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "fragment Titles on authors { books(order_by: [{id: asc}]) { title } } \
+         fragment Chapters on authors { books(order_by: [{id: asc}]) { chapters { heading } } } \
+         { authors(where: {id: {_eq: 1}}) { \
+             ...Titles ...Chapters \
+             called: name \
+             name: books(where: {in_print: {_eq: false}}) { title } \
+             all: books_aggregate { aggregate { count } } \
+             printed: books_aggregate(where: {in_print: {_eq: true}}) { \
+               aggregate { count } \
+               nodes { title by: author { name } } \
+             } \
+           } }",
+    )
+    .await;
+    assert_eq!(
+        data["authors"][0],
+        serde_json::json!({
+            "books": [
+                {"title": "a-one", "chapters": [{"heading": "a-one-c1"}, {"heading": "a-one-c2"}]},
+                {"title": "a-two", "chapters": []},
+            ],
+            "called": "ada",
+            "name": [{"title": "a-two"}],
+            "all": {"aggregate": {"count": 2}},
+            "printed": {
+                "aggregate": {"count": 1},
+                "nodes": [{"title": "a-one", "by": {"name": "ada"}}],
+            },
+        })
+    );
+
+    // And in what a write hands back.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "mutation { update_authors(where: {id: {_eq: 2}}, _set: {name: \"hopper\"}) { \
+           returning { name mine: books { title } books { id } } } }",
+    )
+    .await;
+    assert_eq!(
+        data["update_authors"]["returning"][0],
+        serde_json::json!({"name": "hopper", "mine": [{"title": "g-one"}], "books": [{"id": 3}]})
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// `__typename` inside a relationship is answered by the schema, as it is at
 /// the root. Apollo Client asks for it in every selection set, and a
 /// Federation router asks for it on every entity reference it follows, so a
