@@ -115,8 +115,9 @@ Only the public note, and not whose it is: the database role `anon` is granted
 the columns `id`, `body` and `is_public`, which holds on both APIs. Over GraphQL
 the `owner` column does not exist for an anonymous caller. Over REST, asking for
 it is refused with a 401, and so is `$API/api/notes` without a `select=`, which
-asks for every column. The body says only `Database error`; PostgreSQL's own
-words (`permission denied for table notes`) are in Postrust's log.
+asks for every column. The body says `Permission denied`, with a hint to name
+columns in `select`; PostgreSQL's own words (`permission denied for table
+notes`) are in Postrust's log.
 
 `is_public` is granted because the permission document filters on it. GraphQL
 does not show it, since the document does not list it; over REST, which does not
