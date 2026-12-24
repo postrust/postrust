@@ -36,6 +36,8 @@ fn main() -> anyhow::Result<()> {
     println!("{}", sql::grant_scheduled_sql("authenticator")?);
     // Only if old events are to be deleted. See "Retention".
     println!("{}", sql::grant_retention_sql("authenticator")?);
+    // Only if triggers may be fired by hand. See "Admin routes".
+    println!("{}", sql::grant_manual_sql("authenticator")?);
     // For each trigger.
     println!("{}", sql::create_trigger_sql(&trigger)?);
     println!("COMMIT;");
@@ -71,6 +73,8 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+**Variables.** `{{NAME}}` in a webhook, or in a header's `value`, stands for the environment variable `NAME`: `https://{{HOOKS_HOST}}/orders`. `webhook_from_env` and a header's `value_from_env` name one that holds all of it. They are read when the plugin is made, which fails where one is not set, so no request goes to an address half filled in. What was filled in is neither logged nor stored; the error names the variable.
 
 The server does not start when the outbox is missing or its role may not use it, and the error names the SQL to apply. A capture trigger that is missing is a warning, so the migration may land after the binary. A host without background work (AWS Lambda) is refused.
 
@@ -110,7 +114,7 @@ It is the same plugin, with or without event triggers. The server's role needs `
 
 A one-off event has no `name`, and has a `created_at`.
 
-**`retry_conf`** has Hasura's keys and defaults: `num_retries` (0), `retry_interval_seconds` (10), `timeout_seconds` (60) and `tolerance_seconds` (21600, 6 hours). A `Retry-After` header is not read, for event triggers neither; Hasura does.
+**`retry_conf`** has Hasura's keys and defaults: `num_retries` (0), `retry_interval_seconds` (10), `timeout_seconds` (60) and `tolerance_seconds` (21600, 6 hours). A webhook can [ask for another time](#what-is-promised-about-delivery) with `Retry-After`.
 
 ### One-off events
 
@@ -123,7 +127,7 @@ $ curl -H "x-hasura-admin-secret: $SECRET" -H 'content-type: application/json' \
 {"event_id":"...","message":"success"}
 ```
 
-They are off until `scheduled_events()` is called, because **they let an administrator have this server send a request to any address it can reach**, internal ones included, and read the start of the answer. The webhook and the headers are stored in `postrust.scheduled_event`, readable to whoever may read that table. An event may take them from the environment (`webhook_from_env`, `value_from_env`), but only from variables you name with `scheduled_event_variable("...")`.
+They are off until `scheduled_events()` is called, because **they let an administrator have this server send a request to any address it can reach**, internal ones included, and read the start of the answer. The webhook and the headers are stored in `postrust.scheduled_event`, readable to whoever may read that table. An event may take them from the environment (`webhook_from_env`, `value_from_env`, `{{NAME}}`), and is then stored as it was written, but only from variables you name with `scheduled_event_variable("...")`.
 
 ### What is promised
 
@@ -159,11 +163,11 @@ A trigger is loaded in full or not at all:
 | In the metadata | What happens |
 |---|---|
 | Not metadata, or two event triggers or two cron triggers of one name | The load fails |
-| `request_transform`, `response_transform`, a payload of selected columns, `trigger_on_replication: true`, a `{{...}}` template in the URL or a header, a schedule that cannot be read, a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
+| `request_transform`, `response_transform`, a payload of selected columns, `trigger_on_replication: true`, a schedule that cannot be read, a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
 | A trigger on another source than the PostgreSQL one named `default` (or the only PostgreSQL one there is) | The same |
 | `cleanup_config` | The trigger is loaded, and the key is listed in `ignored`. Use retention instead |
 
-**Look at `skipped`**: nothing is delivered for a trigger in it. `read.complete_all()?` gives the triggers only if there are none. A webhook Hasura takes from the environment is exported as a template, so its trigger is skipped: write it with `webhook_from_env`. The capture triggers still have to be created, with `sql::create_trigger_sql` for each event trigger loaded. Turn a trigger off in Hasura before it is created here, or both deliver.
+**Look at `skipped`**: nothing is delivered for a trigger in it. `read.complete_all()?` gives the triggers only if there are none. A `{{NAME}}` template is kept as it is, and a variable that is not set is found by `EventTriggers::new` and `cron_triggers`, which fail. The capture triggers still have to be created, with `sql::create_trigger_sql` for each event trigger loaded. Turn a trigger off in Hasura before it is created here, or both deliver.
 
 ## Admin routes
 
@@ -172,12 +176,13 @@ A trigger is loaded in full or not at all:
 | `GET /_/events` | Events, newest first, without their rows |
 | `GET /_/events/{id}` | One event with its rows, session variables and latest 100 attempts |
 | `POST /_/events/{id}/redeliver` | Deliver it again. Answers 202 |
+| `POST /_/events/invoke` | Fire a trigger by hand. Answers 201 |
 | `GET /_/events/scheduled` | Occurrences of cron triggers and one-off events, latest scheduled first |
 | `GET /_/events/scheduled/{id}` | One of them with its payload and latest 100 attempts |
 | `POST /_/events/scheduled` | Create a one-off event. Answers 201 |
 | `POST /_/events/scheduled/{id}/cancel` | Have a one-off event not delivered. 409 if it is being delivered, or was settled before |
 
-Those under `scheduled` are there with cron triggers or one-off events, and the last two only with one-off events. Their list also takes `type` (`cron` or `one_off`) and the status `cancelled`. A scheduled delivery cannot be redelivered.
+`invoke` is there with `EventTriggers::manual_invocation()`. Those under `scheduled` are there with cron triggers or one-off events, and the last two only with one-off events. Their list also takes `type` (`cron` or `one_off`) and the status `cancelled`. A scheduled delivery cannot be redelivered, in Hasura neither.
 
 The list takes `trigger`, `status`, `limit` (50 unless given, at most 200) and `before`, which is the `next` of the page before. The statuses are:
 
@@ -202,7 +207,17 @@ $ curl -X POST -H "x-hasura-admin-secret: $SECRET" http://localhost:3000/_/event
 
 Redelivering makes the event as it was when it was captured: `pending`, due now, and with `tries` back at 0, so it has all its trigger's retries again. The attempts already logged are kept, and the new ones are numbered from 1 again. The `id` stays the same, so a webhook that deduplicates may ignore it. An event that is being delivered at that moment is refused with 409, and so is one of a trigger this server does not have.
 
-No response holds a webhook's URL or a header's value. The log of an attempt has the names of the headers, and a webhook's response that repeats the URL or a header as it was sent is masked before it is stored. One shorter than 8 bytes, or encoded differently, is not recognised.
+**Firing a trigger by hand** takes the arguments of Hasura's `invoke_event_trigger`, for a trigger with `enable_manual`:
+
+```console
+$ curl -H "x-hasura-admin-secret: $SECRET" -H 'content-type: application/json' \
+    -d '{"name": "order_paid", "payload": {"id": 7}}' http://localhost:3000/_/events/invoke
+{"event_id":"..."}
+```
+
+The webhook receives an event with the `op` `MANUAL`, the payload as `data.new` and `{"x-hasura-role": "admin"}` as the session variables. It is retried, logged and redelivered like any other. A trigger with `enable_manual` needs no operations. It is off until `manual_invocation()` is called, because the server's role then has to be able to write to the outbox: it needs `sql::grant_manual_sql`, and an outbox from before this needs `sql::install_sql` applied again. The server says so and does not start otherwise.
+
+No response holds a webhook's URL or a header's value. The log of an attempt has the names of the headers, and a webhook's response that repeats the URL, a header or what a variable held as it was sent is masked before it is stored. One shorter than 8 bytes, or encoded differently, is not recognised.
 
 ## Retention
 
@@ -230,6 +245,7 @@ The time counts from the delivery, or from the last attempt of a dead event, and
 - **Not in order.** Neither across rows nor for one row.
 - **Several servers** can deliver from one outbox. An event is attempted by one of them at a time.
 - Only a 2xx counts as delivered. A redirect is a failure, and is not followed.
+- **`Retry-After`** on any other answer is when the next attempt is made, instead of the trigger's own interval, shorter or longer. It gets the webhook another attempt even when there are no retries left. It has to be a whole number of seconds above 0; a date, or anything else, is as if it were not there. It puts an attempt off by 24 hours at most, or by the trigger's own interval if that is longer, and it adds at most 100 attempts to those of `num_retries`, after which the event is `dead`. A scheduled delivery is still dropped once it is later than its tolerance. Redelivering an event that waits makes it due now.
 
 Every attempt that fails, every event given up on and every cleanup that deleted something is logged through `tracing`, with the fields `trigger`, `event_id`, `attempt` and `status`. Deliveries are logged at debug.
 
@@ -238,6 +254,31 @@ Every attempt that fails, every event given up on and every cleanup that deleted
 `event.session_variables` holds Hasura's session variables for a write made over GraphQL. For one made over REST it holds **every claim of the verified token**: `sub`, `email`, `exp` and whatever private claims the issuer adds. The signature is not in it, so a webhook cannot act as the user, but it reads everything the token says about them. The same document is kept in `postrust.event_log` and in the log of every attempt.
 
 So point a trigger only at a webhook that may know all of it, and keep out of the token what no webhook should.
+
+## Differences from Hasura
+
+Checked against the source of graphql-engine v2.48.1.
+
+| | Hasura | Here |
+|---|---|---|
+| `Retry-After` | No limit on the time, nor on how often it gets another attempt | At most 24 hours, and 100 attempts beyond `num_retries` |
+| `{{ NAME }}` with spaces | The spaces are part of the name | They are not |
+| A `{{` that is never closed | Sent as it is written | Refused |
+| A variable that is not set | The metadata is inconsistent, and the trigger is left out | The plugin is not made, so the server does not start |
+| Variables of a one-off event | Any | Only those offered with `scheduled_event_variable` |
+| Redirects | Followed, as its HTTP client does by default | A failure |
+| Redelivering | Keeps the time of the next attempt, if one was set | Due now |
+| Redelivering an event of a trigger that is gone | Accepted, and not delivered | Refused |
+| Firing by hand | On for every trigger with `enable_manual` | Also has to be turned on for the server |
+| Session variables of an event fired by hand | The caller's | Always `{"x-hasura-role": "admin"}` |
+| Session variables of a write over REST | There is no such write | Every claim of the token |
+
+Not there:
+
+- `request_transform`, `response_transform`, a payload of selected columns and `trigger_on_replication`.
+- `cleanup_config`: retention is set for all triggers at once.
+- Hasura's metadata API. Redelivering, firing by hand and one-off events have routes of their own, and triggers are configured, not created at run time.
+- Any limit on the addresses a webhook may be at.
 
 ## Tests
 

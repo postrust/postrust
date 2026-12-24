@@ -5,6 +5,7 @@
 //! | `GET /_/events` | lists events, newest first |
 //! | `GET /_/events/{id}` | one event with its rows and its attempts |
 //! | `POST /_/events/{id}/redeliver` | has it delivered again |
+//! | `POST /_/events/invoke` | makes one by hand, on a server that offers it |
 //!
 //! Those for scheduled deliveries are under `/_/events/scheduled`, in
 //! [`scheduled`]: a plugin has one prefix.
@@ -20,7 +21,8 @@
 
 mod scheduled;
 
-use axum::extract::rejection::QueryRejection;
+use crate::schedule::check_content;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, FromRequestParts, OptionalFromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -32,7 +34,7 @@ use postrust_auth::hasura::{self, HasuraAuthConfig, SecretOutcome};
 use postrust_server::{AppState, User};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -54,6 +56,9 @@ pub(crate) struct Settings {
     pub(crate) admin_role: Option<String>,
     /// The triggers this server delivers for.
     pub(crate) triggers: Vec<String>,
+    /// The same by name, with what an event made by hand needs, or `None` if
+    /// none may be made.
+    pub(crate) manual: Option<HashMap<String, Invocable>>,
     /// Whether there are scheduled deliveries to show.
     pub(crate) scheduled: bool,
     /// The variables a one-off event may name, or `None` if none may be
@@ -61,11 +66,22 @@ pub(crate) struct Settings {
     pub(crate) one_off: Option<BTreeSet<String>>,
 }
 
+/// A trigger as invoking it by hand sees it.
+#[derive(Clone)]
+pub(crate) struct Invocable {
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    pub(crate) enabled: bool,
+}
+
 pub(crate) fn router(settings: Settings) -> Router<Arc<AppState>> {
     let mut router = Router::new()
         .route("/", get(list))
         .route("/{id}", get(show))
         .route("/{id}/redeliver", post(redeliver));
+    if settings.manual.is_some() {
+        router = router.route("/invoke", post(invoke));
+    }
     if settings.scheduled {
         router = router.merge(scheduled::router(settings.one_off.is_some()));
     }
@@ -612,16 +628,91 @@ async fn redeliver(
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
-    // Sent on commit, as the capture trigger's is.
-    sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(crate::WAKE_CHANNEL)
-        .bind(&trigger)
-        .execute(&mut *tx)
-        .await?;
+    wake(&mut tx, &trigger).await?;
     tx.commit().await?;
 
     info!(%trigger, event_id = %id, "Event reset by an administrator, to be delivered again");
     Ok((StatusCode::ACCEPTED, Json(event.json())).into_response())
+}
+
+/// Have the deliveries of `trigger` looked at. Sent on commit, as the capture
+/// trigger's is.
+async fn wake(tx: &mut sqlx::PgTransaction<'_>, trigger: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(crate::WAKE_CHANNEL)
+        .bind(trigger)
+        .execute(&mut **tx)
+        .await
+        .map(drop)
+}
+
+/// The arguments of Hasura's `invoke_event_trigger`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invoke {
+    name: String,
+    /// Any JSON, null included, but it has to be there.
+    payload: Value,
+    source: Option<String>,
+}
+
+/// Make an event with the payload given, as if a row had been written. What
+/// becomes of it from here on is what becomes of any other.
+///
+/// Its session is an administrator's, whichever way that was proved: the
+/// claims of a token are not passed on, since whoever invokes a trigger to try
+/// it out does not expect the webhook to read them.
+async fn invoke(
+    _: Administrator,
+    State(state): State<Arc<AppState>>,
+    Extension(settings): Extension<Arc<Settings>>,
+    invoke: Result<Json<Invoke>, JsonRejection>,
+) -> Result<Response, Refusal> {
+    let Json(invoke) = invoke.map_err(|e| Refusal::invalid(e.body_text()))?;
+    // Hasura's name for the one database there is here.
+    if invoke.source.is_some_and(|source| source != "default") {
+        return Err(Refusal::invalid(
+            "there is one source here, and it is called \"default\"",
+        ));
+    }
+    let trigger = invoke.name;
+    let found = settings.manual.as_ref().and_then(|all| all.get(&trigger));
+    let Some(invocable) = found else {
+        return Err(Refusal::new(
+            StatusCode::NOT_FOUND,
+            "EVENTS_NOT_CONFIGURED",
+            format!("this server has no event trigger {trigger:?}"),
+        ));
+    };
+    if !invocable.enabled {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "EVENTS_NOT_MANUAL",
+            format!("event trigger {trigger:?} does not have enable_manual"),
+        ));
+    }
+    let payload = Some(invoke.payload);
+    check_content(&trigger, &payload, &None).map_err(|e| Refusal::invalid(e.to_string()))?;
+
+    let mut tx = state.pool.begin().await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO postrust.event_log
+             (trigger_name, schema_name, table_name, op, new, session_variables)
+         VALUES ($1, $2, $3, 'MANUAL', $4, $5)
+         RETURNING id",
+    )
+    .bind(&trigger)
+    .bind(&invocable.schema)
+    .bind(&invocable.table)
+    .bind(&payload)
+    .bind(json!({"x-hasura-role": hasura::ADMIN_ROLE}))
+    .fetch_one(&mut *tx)
+    .await?;
+    wake(&mut tx, &trigger).await?;
+    tx.commit().await?;
+
+    info!(%trigger, event_id = %id, "Event trigger invoked by an administrator");
+    Ok((StatusCode::CREATED, Json(json!({"event_id": id}))).into_response())
 }
 
 #[cfg(test)]

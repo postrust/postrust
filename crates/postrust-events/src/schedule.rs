@@ -3,8 +3,9 @@
 //! Both are read as Hasura writes them: a [`CronTrigger`] as the arguments of
 //! `create_cron_trigger` or an entry of `cron_triggers` in exported metadata,
 //! and a [`ScheduledEvent`] as the arguments of `create_scheduled_event`.
-//! `webhook_from_env` is this crate's own, for the URL Hasura would have as a
-//! `{{TEMPLATE}}`. As for event triggers, a key that is not understood is an
+//! `{{NAME}}` in a webhook or a header's `value` stands for an environment
+//! variable, and `webhook_from_env`, this crate's own, names one that holds the
+//! whole URL. As for event triggers, a key that is not understood is an
 //! error rather than ignored.
 //!
 //! # Schedules
@@ -55,7 +56,8 @@ pub struct CronTrigger {
     /// Unique among cron triggers. Any text, since nothing in the database is
     /// named after it. An event trigger may have the same name.
     pub name: String,
-    /// Where it is delivered. Either this or `webhook_from_env`.
+    /// Where it is delivered. Either this or `webhook_from_env`. `{{NAME}}` in
+    /// it stands for the environment variable `NAME`.
     #[serde(default)]
     pub webhook: Option<String>,
     /// The name of an environment variable holding the URL.
@@ -95,7 +97,8 @@ fn yes() -> bool {
 ///
 /// Unlike a trigger's, its webhook and the values of its headers are stored in
 /// the database, for whoever may read `postrust.scheduled_event` to see. Name
-/// a variable instead where that matters.
+/// a variable instead where that matters, whole or as a `{{NAME}}` template: it
+/// is stored as written, and filled in for each attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -106,7 +109,8 @@ pub struct ScheduledEvent {
     /// The name of an environment variable holding the URL, read when the
     /// event is delivered. Only one that
     /// [`EventTriggers::scheduled_event_variable`](crate::EventTriggers::scheduled_event_variable)
-    /// allows, and so with `value_from_env` of a header.
+    /// allows, and so with `value_from_env` of a header and with a template in
+    /// either.
     #[serde(default)]
     pub webhook_from_env: Option<String>,
     /// When. A time that has passed is due at once, unless it is further back
@@ -283,19 +287,14 @@ impl ScheduledEvent {
             });
         }
         check_content(ONE_OFF, &self.payload, &self.comment)?;
-        // For what only making the headers finds. The variables are not read:
-        // the server that delivers the event may have others than this one.
-        crate::delivery::Target::resolve(self, |_| Some("http://variable.invalid".to_string()))?;
-        Ok(())
+        // The variables are not read: the server that delivers the event may
+        // have others than this one.
+        crate::delivery::check_headers(ONE_OFF, &self.headers)
     }
 
     /// The variables it names.
     pub(crate) fn variables(&self) -> impl Iterator<Item = &str> {
-        self.webhook_from_env.as_deref().into_iter().chain(
-            self.headers
-                .iter()
-                .filter_map(|header| header.value_from_env.as_deref()),
-        )
+        Endpoint::from(self).variables()
     }
 }
 
@@ -314,7 +313,7 @@ impl<'a> From<&'a ScheduledEvent> for Endpoint<'a> {
 /// PostgreSQL has no text with a NUL in it, in a document neither. Found when
 /// an attempt is recorded it would be too late: the attempt could never be, and
 /// would be repeated for ever.
-fn check_content(
+pub(crate) fn check_content(
     trigger: &str,
     payload: &Option<Value>,
     comment: &Option<String>,
@@ -724,8 +723,8 @@ mod tests {
             (bad(|t| t.schedule = "SECRET".into()), "schedule"),
             (bad(|t| t.webhook = None), "exactly one of webhook"),
             (
-                bad(|t| t.webhook = Some("{{SECRET}}/a".into())),
-                "templates",
+                bad(|t| t.webhook = Some("{{SECRET/a".into())),
+                "never closed",
             ),
             (
                 bad(|t| {
@@ -788,5 +787,15 @@ mod tests {
         named.headers = vec![Header::new("a", "b"), Header::from_env("c", "TOKEN")];
         named.validate().unwrap();
         assert_eq!(named.variables().collect::<Vec<_>>(), ["HOOK", "TOKEN"]);
+
+        // Templates name some too. What they make of the URL is not known here.
+        named.webhook_from_env = None;
+        named.webhook = Some("https://example.com:{{PORT}}/{{KEY}}".into());
+        named.headers = vec![Header::new("a", "Bearer {{TOKEN}}")];
+        named.validate().unwrap();
+        assert_eq!(
+            named.variables().collect::<Vec<_>>(),
+            ["PORT", "KEY", "TOKEN"]
+        );
     }
 }

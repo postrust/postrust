@@ -711,6 +711,54 @@ async fn one_off_events_are_created_listed_and_cancelled() {
     assert_eq!(ask(Method::POST, &url, Some(&event(1))).await.0, 405);
 }
 
+/// A template reads the environment as `webhook_from_env` does, so it is held to
+/// the same list.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_one_off_event_fills_in_only_the_variables_offered() {
+    let name = "schedule_templates";
+    let pool = database(name).await;
+    let hook = Webhook::start(ok).await;
+    std::env::set_var("IT_SCHEDULE_TEMPLATE_HOOK", &hook.url);
+    let events = serve(
+        name,
+        plugin().scheduled_event_variable("IT_SCHEDULE_TEMPLATE_HOOK"),
+    )
+    .await;
+    let url = format!("{events}/scheduled");
+
+    let mut event = json!({
+        "webhook": "{{IT_SCHEDULE_TEMPLATE_HOOK}}",
+        "schedule_at": in_seconds(0),
+        "headers": [{"name": "authorization", "value": "Bearer {{PGRST_DB_URI}}"}]
+    });
+    let (status, refused) = ask(Method::POST, &url, Some(&event)).await;
+    assert_eq!(status, 400, "{refused}");
+    assert!(refused.to_string().contains("PGRST_DB_URI"), "{refused}");
+
+    // Stored without asking anyone, it is refused by the server delivering it.
+    let mut stored = ScheduledEvent::new(in_seconds(0), &hook.url);
+    stored.headers = vec![Header::new("authorization", "Bearer {{PGRST_DB_URI}}")];
+    let id = stored.create(&pool).await.unwrap();
+    until(
+        &pool,
+        &format!("SELECT status = 'dead' FROM postrust.scheduled_event WHERE id = '{id}'"),
+    )
+    .await;
+    assert_eq!(hook.received.lock().unwrap().len(), 0);
+
+    event["headers"] = json!([{"name": "authorization", "value": "Bearer HEADER-SECRET"}]);
+    let (status, created) = ask(Method::POST, &url, Some(&event)).await;
+    assert_eq!(status, 201, "{created}");
+    until(
+        &pool,
+        "SELECT count(*) = 1 FROM postrust.scheduled_event
+         WHERE status = 'delivered' AND webhook = '{{IT_SCHEDULE_TEMPLATE_HOOK}}'",
+    )
+    .await;
+    assert_eq!(hook.received.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 #[ignore = "requires DATABASE_URL"]
 async fn one_off_events_are_created_and_cancelled_from_rust() {

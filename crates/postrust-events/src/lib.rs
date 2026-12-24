@@ -78,8 +78,10 @@
 //! cleanup that deleted something, through `tracing` and with the fields
 //! `trigger`, `event_id`, `attempt` and `status`; a delivery is logged at
 //! debug. A webhook's URL, a header's value and a row's contents are in none
-//! of them. In the invocation log, a response that repeats the URL or a header
-//! as it was sent has it masked, unless it is shorter than 8 bytes.
+//! of them, nor is the URL as it was written, which may have a credential
+//! beside its `{{NAME}}` templates. In the invocation log, a response that
+//! repeats the URL, a header or what a variable held as it was sent has it
+//! masked, unless it is shorter than 8 bytes.
 //!
 //! # What is an event
 //!
@@ -116,6 +118,7 @@ mod retention;
 pub mod schedule;
 mod scheduler;
 pub mod sql;
+mod template;
 pub mod worker;
 
 pub use config::{ConfigError, EventTrigger, Header, Operation, RetryPolicy};

@@ -34,6 +34,9 @@ use tracing::warn;
 /// the log would grow for as long as nobody looked, on a server that was told
 /// to keep it short.
 ///
+/// With `manual`, whether administrators may invoke triggers by hand, so is not
+/// being allowed to insert, for a trigger that has it enabled.
+///
 /// `scheduled` is whether there are cron triggers or one-off events. An outbox
 /// from before their tables is an error only then.
 pub(crate) async fn check(
@@ -41,6 +44,7 @@ pub(crate) async fn check(
     triggers: &[EventTrigger],
     retention: &Retention,
     scheduled: bool,
+    manual: bool,
 ) -> anyhow::Result<()> {
     // Its own question: a server with one kind of trigger needs nothing the
     // other would.
@@ -53,10 +57,19 @@ pub(crate) async fn check(
     if triggers.is_empty() {
         return Ok(());
     }
-    if let Some(problem) = outbox(pool).await?.problem(retention) {
+    let invoked = manual && triggers.iter().any(|trigger| trigger.enable_manual);
+    if let Some(problem) = outbox(pool).await?.problem(retention, invoked) {
         anyhow::bail!(problem);
     }
     for trigger in triggers {
+        if trigger.operations.is_empty() && !manual {
+            warn!(
+                trigger = %trigger.name,
+                "Event trigger {} has no operations and is only fired by hand, which this server \
+                 does not offer: it will never fire. See EventTriggers::manual_invocation",
+                trigger.name
+            );
+        }
         let missing = missing_captures(pool, trigger).await?;
         if !missing.is_empty() {
             warn!(
@@ -85,8 +98,10 @@ struct Outbox {
     update_events: bool,
     insert_invocations: bool,
     settled_at: bool,
+    manual_op: bool,
     select_invocations: bool,
     delete_events: bool,
+    insert_events: bool,
 }
 
 /// Read from the catalog, which every role may do. `to_regclass` and a trial
@@ -106,8 +121,14 @@ async fn outbox(pool: &PgPool) -> Result<Outbox, sqlx::Error> {
                     WHERE a.attrelid = e.oid AND a.attname = 'settled_at'
                       AND NOT a.attisdropped
                 ) AS settled_at,
+                NOT EXISTS (
+                    SELECT FROM pg_catalog.pg_constraint o
+                    WHERE o.conrelid = e.oid AND o.conname = 'event_log_op_check'
+                      AND pg_get_constraintdef(o.oid) NOT LIKE '%MANUAL%'
+                ) AS manual_op,
                 coalesce(has_table_privilege(i.oid, 'SELECT'), false) AS select_invocations,
-                coalesce(has_table_privilege(e.oid, 'DELETE'), false) AS delete_events
+                coalesce(has_table_privilege(e.oid, 'DELETE'), false) AS delete_events,
+                coalesce(has_table_privilege(e.oid, 'INSERT'), false) AS insert_events
          FROM (SELECT) AS always
          LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = $1
          LEFT JOIN pg_catalog.pg_class e
@@ -122,7 +143,11 @@ async fn outbox(pool: &PgPool) -> Result<Outbox, sqlx::Error> {
 
 impl Outbox {
     /// What is wrong and what to do about it, or `None` if nothing is.
-    fn problem(&self, retention: &Retention) -> Option<String> {
+    ///
+    /// `manual` is whether events are to be made by hand. What only that needs
+    /// is asked for only then, so that an outbox from before it still serves a
+    /// server that does without.
+    fn problem(&self, retention: &Retention, manual: bool) -> Option<String> {
         let list = |found: &[(bool, &'static str)]| {
             let lacking: Vec<&str> = found
                 .iter()
@@ -152,6 +177,14 @@ impl Outbox {
                     .to_string(),
             );
         }
+        if manual && !self.manual_op {
+            return Some(
+                "the event outbox is from an earlier version of postrust-events (missing: \
+                 MANUAL among the operations postrust.event_log takes), and triggers may be \
+                 invoked by hand. Apply the SQL from postrust_events::sql::install_sql() again"
+                    .to_string(),
+            );
+        }
         if let Some(privileges) = list(&[
             (self.usage, "USAGE on schema postrust"),
             (self.select_events, "SELECT on postrust.event_log"),
@@ -168,6 +201,14 @@ impl Outbox {
             return Some(format!(
                 "role {role:?} may not deliver events (lacking: {privileges}). Apply the SQL \
                  from postrust_events::sql::grant_sql({role:?})",
+                role = self.role
+            ));
+        }
+        if manual && !self.insert_events {
+            return Some(format!(
+                "role {role:?} may not make events (lacking: INSERT on postrust.event_log), and \
+                 triggers may be invoked by hand. Apply the SQL from \
+                 postrust_events::sql::grant_manual_sql({role:?})",
                 role = self.role
             ));
         }
@@ -286,8 +327,10 @@ mod tests {
             update_events: true,
             insert_invocations: true,
             settled_at: true,
+            manual_op: true,
             select_invocations: true,
             delete_events: false,
+            insert_events: false,
         }
     }
 
@@ -298,7 +341,29 @@ mod tests {
 
     #[test]
     fn a_usable_outbox_has_no_problem() {
-        assert_eq!(usable().problem(&KEEP), None);
+        assert_eq!(usable().problem(&KEEP, false), None);
+    }
+
+    #[test]
+    fn what_invoking_by_hand_needs_is_required_only_with_it() {
+        let older = Outbox {
+            manual_op: false,
+            ..usable()
+        };
+        assert_eq!(older.problem(&KEEP, false), None);
+        let problem = older.problem(&KEEP, true).unwrap();
+        assert!(problem.contains("sql::install_sql()"), "{problem}");
+
+        let problem = usable().problem(&KEEP, true).unwrap();
+        assert!(
+            problem.contains(r#"sql::grant_manual_sql("server")"#),
+            "{problem}"
+        );
+        let granted = Outbox {
+            insert_events: true,
+            ..usable()
+        };
+        assert_eq!(granted.problem(&KEEP, true), None);
     }
 
     #[test]
@@ -307,7 +372,7 @@ mod tests {
             delivered: Some(std::time::Duration::from_secs(1)),
             dead: None,
         };
-        let problem = usable().problem(&limited).unwrap();
+        let problem = usable().problem(&limited, false).unwrap();
         assert!(
             problem.contains(r#"sql::grant_retention_sql("server")"#),
             "{problem}"
@@ -316,7 +381,7 @@ mod tests {
             delete_events: true,
             ..usable()
         };
-        assert_eq!(granted.problem(&limited), None);
+        assert_eq!(granted.problem(&limited, false), None);
     }
 
     #[test]
@@ -325,7 +390,7 @@ mod tests {
             settled_at: false,
             ..usable()
         };
-        let problem = older.problem(&KEEP).unwrap();
+        let problem = older.problem(&KEEP, false).unwrap();
         assert!(problem.contains("sql::install_sql()"), "{problem}");
     }
 
@@ -336,7 +401,7 @@ mod tests {
             insert_invocations: false,
             ..usable()
         }
-        .problem(&KEEP)
+        .problem(&KEEP, false)
         .unwrap();
         assert!(
             problem.contains("(missing: postrust.event_invocation_log)"),
@@ -352,7 +417,7 @@ mod tests {
             update_events: false,
             ..usable()
         }
-        .problem(&KEEP)
+        .problem(&KEEP, false)
         .unwrap();
         assert!(
             problem.contains("(lacking: UPDATE on postrust.event_log)"),

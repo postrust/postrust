@@ -120,7 +120,12 @@ releases are described by their tags and the pull requests behind them.
   Hasura's five-field schedules, payload and tolerance. One-off scheduled
   events are off unless asked for, since they let an administrator have the
   server call any address it can reach; an event may name only the
-  environment variables the operator offered.
+  environment variables the operator offered. `{{NAME}}` in a webhook
+  address or a header value is filled in from the environment, and a missing
+  variable stops the start. A failed delivery's `Retry-After` (whole seconds)
+  is honoured, capped at 24 hours and at 100 attempts beyond the configured
+  retries. A trigger with `enable_manual` can be invoked by an administrator
+  (`POST /_/events/invoke`) where the server turns that on.
 - **Plugins can add a field to a table's rows** (`TableField`), answered from
   columns of the row. A role gets it only if it can read the table and every
   column the field requires.

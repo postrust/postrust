@@ -8,7 +8,7 @@
 //! |---|---|
 //! | a document that is not metadata, or whose lists are not lists | the load fails |
 //! | two event triggers, or two cron triggers, of one name | the load fails |
-//! | a setting that changes what is captured or what the webhook receives (`request_transform`, `response_transform`, a payload of selected columns, a `{{...}}` template) | that trigger is left out, and listed in [`HasuraTriggers::skipped`] |
+//! | a setting that changes what is captured or what the webhook receives (`request_transform`, `response_transform`, a payload of selected columns) | that trigger is left out, and listed in [`HasuraTriggers::skipped`] |
 //! | a key that is not known | the same: what it would have changed is not known either |
 //! | a trigger on another source | the same |
 //! | `cleanup_config` | the trigger is loaded, and the key is listed in [`HasuraTriggers::ignored`] |
@@ -19,9 +19,13 @@
 //! settles for all triggers at once.
 //!
 //! `cron_triggers` are read by the same rules, and a schedule that cannot be read
-//! is one more reason to leave a trigger out. Hasura exports a webhook taken from
-//! the environment as a template, `{{HOOK}}`, which is one too: write it as
-//! `webhook_from_env` instead. One-off scheduled events are not in metadata.
+//! is one more reason to leave a trigger out. One-off scheduled events are not in
+//! metadata.
+//!
+//! `{{NAME}}` in a webhook or a header is kept as it is written, and filled in
+//! from the environment by [`EventTriggers::new`](crate::EventTriggers::new) and
+//! [`EventTriggers::cron_triggers`](crate::EventTriggers::cron_triggers), which
+//! fail where a variable is not set.
 //!
 //! One trigger that cannot be honoured does not stop the others from loading,
 //! since a document has many and they are independent. A caller that would
@@ -482,16 +486,6 @@ fn check_headers(entry: &Map<String, Value>) -> Result<(), SkipReason> {
             "headers",
             &["name", "value", "value_from_env"],
         )?;
-        // Hasura fills it in; sent as it is, it would be a wrong credential.
-        if header
-            .get("value")
-            .and_then(Value::as_str)
-            .is_some_and(|value| value.contains("{{"))
-        {
-            return Err(SkipReason::Unsupported(
-                "a {{...}} template in a header".into(),
-            ));
-        }
     }
     Ok(())
 }
@@ -728,11 +722,11 @@ mod tests {
             (json!({"definition": null}), "definition"),
             (json!({"definition": {}}), "no operations"),
             (json!({"name": "not valid"}), "not valid"),
-            (json!({"webhook": "{{SECRET}}/hook"}), "templates"),
+            (json!({"webhook": "{{SECRET/hook"}), "never closed"),
             (json!({"webhook": null}), "exactly one of webhook"),
             (
-                json!({"headers": [{"name": "a", "value": "x {{SECRET}}"}]}),
-                "template in a header",
+                json!({"headers": [{"name": "a", "value": "x {{SECRET"}]}),
+                "never closed",
             ),
             (
                 json!({"headers": [{"name": "a", "value": "SECRET", "z": 1}]}),
@@ -757,6 +751,44 @@ mod tests {
             let refused = read.complete().unwrap_err().to_string();
             assert!(refused.contains(&reason), "{refused}");
         }
+    }
+
+    /// Whether the variables are there is for the plugin to find.
+    #[test]
+    fn templates_are_kept_as_written() {
+        let templated = json!({
+            "webhook": "{{HOOKS}}/a",
+            "headers": [{"name": "authorization", "value": "Bearer {{TOKEN}}"}]
+        });
+        let mut metadata = v3(vec![source(
+            "default",
+            "postgres",
+            vec![with("a", templated.clone())],
+        )]);
+        metadata["cron_triggers"] = json!([cron(templated)]);
+        let read = load(metadata);
+        assert_eq!(read.skipped, []);
+        let headers = [config::Header::new("authorization", "Bearer {{TOKEN}}")];
+        let (event, cron) = (&read.triggers[0], &read.cron_triggers[0]);
+        for (webhook, found) in [
+            (&event.webhook, &event.headers),
+            (&cron.webhook, &cron.headers),
+        ] {
+            assert_eq!(webhook.as_deref(), Some("{{HOOKS}}/a"));
+            assert_eq!(found, &headers);
+        }
+    }
+
+    #[test]
+    fn a_trigger_may_be_fired_by_hand_only() {
+        let read = load(v3(vec![source(
+            "default",
+            "postgres",
+            vec![with("a", json!({"definition": {"enable_manual": true}}))],
+        )]));
+        assert_eq!(read.skipped, []);
+        assert!(read.triggers[0].enable_manual);
+        assert_eq!(read.triggers[0].operations, []);
     }
 
     #[test]
@@ -904,7 +936,7 @@ mod tests {
             (json!({"request_transform": {"a": 1}}), "request_transform"),
             (json!({"response_transform": {}}), "response_transform"),
             (json!({"new_in_v9": 1}), "new_in_v9"),
-            (json!({"webhook": "{{SECRET}}/eod"}), "templates"),
+            (json!({"webhook": "{{SECRET/eod"}), "never closed"),
             (json!({"webhook": {"from_env": "SECRET"}}), "webhook"),
             (json!({"webhook": null}), "exactly one of webhook"),
             (json!({"schedule": "0 0 30 2 *"}), "never comes due"),
@@ -921,8 +953,8 @@ mod tests {
                 "timeout_seconds is 0",
             ),
             (
-                json!({"headers": [{"name": "a", "value": "{{SECRET}}"}]}),
-                "template in a header",
+                json!({"headers": [{"name": "a", "value": "{{SECRET"}]}),
+                "never closed",
             ),
             (
                 json!({"headers": [{"name": "a", "value": "SECRET", "z": 1}]}),

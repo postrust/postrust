@@ -420,12 +420,6 @@ impl OneOffQueue {
                 }
             })?,
         };
-        let variables = row.webhook_from_env.as_deref().into_iter().chain(
-            headers
-                .iter()
-                .filter_map(|header| header.value_from_env.as_deref()),
-        );
-        allowed(variables, &self.variables)?;
         let endpoint = Endpoint {
             trigger: ONE_OFF,
             webhook: &row.webhook,
@@ -433,6 +427,7 @@ impl OneOffQueue {
             headers: &headers,
             retry,
         };
+        allowed(endpoint.variables(), &self.variables)?;
         Target::resolve(endpoint, |name| std::env::var(name).ok())
     }
 }

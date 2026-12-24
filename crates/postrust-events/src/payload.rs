@@ -28,7 +28,8 @@ pub struct Event {
     pub schema: String,
     /// The table the row is in. For a partitioned table, the partition.
     pub table: String,
-    /// `INSERT`, `UPDATE` or `DELETE`.
+    /// `INSERT`, `UPDATE` or `DELETE`, or `MANUAL` for one an administrator
+    /// made, which has their payload in `new`.
     pub op: String,
     pub old: Option<Value>,
     pub new: Option<Value>,

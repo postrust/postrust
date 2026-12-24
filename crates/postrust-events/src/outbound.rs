@@ -38,27 +38,26 @@ pub(crate) fn client() -> Result<reqwest::Client, ConfigError> {
         .map_err(|e| ConfigError::HttpClient(describe(e)))
 }
 
-/// The URL of `trigger`'s webhook. The errors do not repeat it.
+/// The URL of `trigger`'s webhook, with its templates filled in. The errors
+/// repeat no part of it, the scheme included: with a template or a variable for
+/// the whole of it, what comes before the first `:` may be anything.
 pub(crate) fn parse_webhook(trigger: &str, webhook: &str) -> Result<Url, ConfigError> {
     let refused = |reason: String| ConfigError::InvalidWebhook {
         trigger: trigger.to_string(),
         reason,
     };
-    // Hasura fills `{{VARIABLE}}` in from the environment. The URL parser
-    // would take some of these as a host name.
+    // Out of a variable, since those written down are filled in by now. The URL
+    // parser would take some of these as a host name.
     if webhook.contains("{{") {
         return Err(refused(
-            "{{...}} templates are not supported; put the whole URL in a variable and name it \
-             in webhook_from_env"
+            "an environment variable it is read from holds a {{...}} template, which is not \
+             filled in"
                 .to_string(),
         ));
     }
     let url = Url::parse(webhook).map_err(|e| refused(e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(refused(format!(
-            "the scheme is {:?}, not http or https",
-            url.scheme()
-        )));
+        return Err(refused("the scheme is not http or https".to_string()));
     }
     // SSRF HOOK POINT: `url.host()` as an address. See the module documentation.
     Ok(url)
@@ -97,6 +96,7 @@ mod tests {
             "secret.example.com/hook",
             "file:///secret",
             "ftp://secret/",
+            "secret:hook",
             "{{SECRET}}/hook",
             "http://{{SECRET}}/hook",
         ] {

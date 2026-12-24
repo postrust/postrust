@@ -16,7 +16,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use postrust_core::AppConfig;
-use postrust_events::{sql, EventTrigger, EventTriggers, Header, Operation, Worker};
+use postrust_events::{
+    sql, ConfigError, CronTrigger, EventTrigger, EventTriggers, Header, Operation, Worker,
+};
 use postrust_server::{Builder, Host};
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
@@ -384,6 +386,160 @@ async fn a_failure_is_retried_until_it_succeeds() {
         received[1].1["delivery_info"],
         json!({"current_retry": 1, "max_retries": 3})
     );
+}
+
+/// Seconds from now until the one event of `trigger` is attempted again.
+async fn due_in(pool: &PgPool, trigger: &str) -> f64 {
+    sqlx::query_scalar(
+        "SELECT extract(epoch FROM next_retry_at - now())::float8
+         FROM postrust.event_log WHERE trigger_name = $1",
+    )
+    .bind(trigger)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn retry_after_puts_the_next_attempt_off() {
+    let schema = "events_retry_after";
+    fn busy(seconds: &'static str) -> Response {
+        (StatusCode::TOO_MANY_REQUESTS, [("retry-after", seconds)]).into_response()
+    }
+    let hour = Webhook::start(|_| busy("3600")).await;
+    let years = Webhook::start(|_| busy("99999999999999999999")).await;
+    // A date, which is not read.
+    let date = Webhook::start(|n| match n {
+        0 => busy("Wed, 21 Oct 2099 07:28:00 GMT"),
+        _ => ok(n),
+    })
+    .await;
+    let once = Webhook::start(|n| match n {
+        0 => busy("1"),
+        _ => ok(n),
+    })
+    .await;
+
+    let named = |name, hook: &Webhook, num_retries| {
+        let mut trigger = trigger(name, schema, vec![Operation::Insert], hook);
+        trigger.retry_conf.num_retries = num_retries;
+        // At once, if it were not for the header.
+        trigger.retry_conf.interval_sec = 0;
+        trigger
+    };
+    let triggers = vec![
+        named("it-after-hour", &hour, 1),
+        named("it-after-years", &years, 1),
+        named("it-after-date", &date, 1),
+        // Out of retries, but for the header.
+        named("it-after-once", &once, 0),
+    ];
+    let pool = admin().await;
+    install(&pool, schema, &triggers).await;
+    serve(database_url(), schema, triggers).await;
+    run(
+        &pool,
+        "INSERT INTO events_retry_after.orders VALUES (1, 1, 'a')".into(),
+    )
+    .await;
+
+    // Both of these are past another poll, so the first two had their chance.
+    settled(&pool, "it-after-date", &[("delivered", 2)]).await;
+    settled(&pool, "it-after-once", &[("delivered", 2)]).await;
+    settled(&pool, "it-after-hour", &[("error", 1)]).await;
+    settled(&pool, "it-after-years", &[("error", 1)]).await;
+    assert_eq!((hour.received().len(), years.received().len()), (1, 1));
+
+    let due = due_in(&pool, "it-after-hour").await;
+    assert!((3500.0..=3600.0).contains(&due), "{due}");
+    let day = 24.0 * 60.0 * 60.0;
+    let due = due_in(&pool, "it-after-years").await;
+    assert!((day - 100.0..=day).contains(&due), "{due}");
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_webhook_written_as_a_template_is_delivered_to() {
+    let (schema, name) = ("events_template", "it-template");
+    let hook = Webhook::start(|_| "no such key: URL-SECRET".into_response()).await;
+    let host = hook
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/hook")
+        .to_string();
+    std::env::set_var("IT_EVENTS_TEMPLATE_HOST", host);
+    std::env::set_var("IT_EVENTS_TEMPLATE_KEY", "URL-SECRET");
+    std::env::set_var("IT_EVENTS_TEMPLATE_TOKEN", "HEADER-SECRET");
+
+    // As Hasura exports it.
+    let metadata = json!({"version": 3, "sources": [{
+        "name": "default", "kind": "postgres", "tables": [{
+            "table": {"schema": schema, "name": "orders"},
+            "event_triggers": [{
+                "name": name,
+                "definition": {"enable_manual": false, "insert": {"columns": "*"}},
+                "retry_conf": {"num_retries": 0, "interval_sec": 10, "timeout_sec": 60},
+                "webhook": "http://{{IT_EVENTS_TEMPLATE_HOST}}/hook?key={{IT_EVENTS_TEMPLATE_KEY}}",
+                "headers": [
+                    {"name": "authorization", "value": "Bearer {{IT_EVENTS_TEMPLATE_TOKEN}}"}
+                ]
+            }]
+        }]
+    }]});
+    let triggers = EventTrigger::from_hasura_metadata(&metadata)
+        .unwrap()
+        .complete()
+        .unwrap();
+    let pool = admin().await;
+    install(&pool, schema, &triggers).await;
+    serve(database_url(), schema, triggers).await;
+    run(
+        &pool,
+        "INSERT INTO events_template.orders VALUES (1, 1, 'a')".into(),
+    )
+    .await;
+    settled(&pool, name, &[("delivered", 1)]).await;
+
+    let received = hook.received();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].0["authorization"], "Bearer HEADER-SECRET");
+    // What was filled in is not in the database, though the webhook said it.
+    let stored: String = sqlx::query_scalar(
+        "SELECT string_agg(e::text || i::text, '') FROM postrust.event_log e
+         JOIN postrust.event_invocation_log i ON i.event_id = e.id WHERE e.trigger_name = $1",
+    )
+    .bind(name)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stored.contains("no such key: ****"), "{stored}");
+    assert!(!stored.contains("SECRET"), "{stored}");
+}
+
+/// Making the plugin fails, so a binary has nothing to start.
+#[test]
+fn a_template_naming_a_variable_that_is_not_set_stops_the_start() {
+    let missing = |trigger: &str| ConfigError::MissingVariable {
+        trigger: trigger.into(),
+        variable: "IT_EVENTS_NOT_SET".into(),
+    };
+    let url = "https://example.com/{{IT_EVENTS_NOT_SET}}";
+    let event = EventTrigger::new("a", "orders", vec![Operation::Insert], url);
+    assert_eq!(
+        EventTriggers::new(vec![event.clone()]).err(),
+        Some(missing("a"))
+    );
+    let mut header = event;
+    header.webhook = Some("https://example.com".into());
+    header.headers = vec![Header::new("a", "Bearer {{IT_EVENTS_NOT_SET}}")];
+    assert_eq!(EventTriggers::new(vec![header]).err(), Some(missing("a")));
+
+    let cron = CronTrigger::new("b", "* * * * *", url);
+    let refused = EventTriggers::new(vec![])
+        .unwrap()
+        .cron_triggers(vec![cron]);
+    assert_eq!(refused.err(), Some(missing("b")));
 }
 
 /// With a webhook that redirects, which is a failure and is not followed.

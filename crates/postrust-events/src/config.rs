@@ -13,10 +13,15 @@
 //! not name its table, since it sits under it;
 //! [`EventTrigger::from_hasura_metadata`] reads a whole document and fills it in.
 //!
+//! `{{NAME}}` in a webhook or in a header's `value` stands for the environment
+//! variable `NAME`, as in Hasura. The variables are read when the worker is
+//! made, and one that is not set is an error then.
+//!
 //! A key that is not understood is an error rather than ignored. Hasura's
 //! `request_transform` changes the body a handler receives, for one, and
 //! dropping it silently would deliver something the handler cannot read.
 
+use crate::template;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -54,6 +59,7 @@ pub struct EventTrigger {
     /// what counts as a change, see [`crate::sql::create_trigger_sql`].
     pub update_columns: Vec<String>,
     /// Where the event is delivered. Either this or `webhook_from_env`.
+    /// `{{NAME}}` in it stands for the environment variable `NAME`.
     pub webhook: Option<String>,
     /// The name of an environment variable holding the URL, so it need not be
     /// written into a document that is checked in.
@@ -62,6 +68,11 @@ pub struct EventTrigger {
     pub headers: Vec<Header>,
     /// How failure is handled.
     pub retry_conf: RetryPolicy,
+    /// Whether an administrator may invoke it with a payload of their own, on a
+    /// server with
+    /// [`EventTriggers::manual_invocation`](crate::EventTriggers::manual_invocation).
+    /// With this a trigger needs no operations.
+    pub enable_manual: bool,
 }
 
 pub(crate) fn default_schema() -> String {
@@ -78,8 +89,9 @@ pub enum Operation {
     Delete,
 }
 
-/// A header sent with a delivery: a literal value, or one read from the
-/// environment when the worker is made.
+/// A header sent with a delivery: a value, in which `{{NAME}}` stands for the
+/// environment variable `NAME`, or the name of a variable that holds all of it.
+/// Either is read when the worker is made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Header {
@@ -91,7 +103,7 @@ pub struct Header {
 }
 
 impl Header {
-    /// A header with a literal value.
+    /// A header with a value, in which `{{NAME}}` stands for a variable.
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
         Header {
             name: name.into(),
@@ -186,6 +198,14 @@ pub enum ConfigError {
     #[error("header {header:?} of trigger {trigger:?} is not a valid HTTP header")]
     InvalidHeader { trigger: String, header: String },
 
+    /// A `{{...}}` template in a header's value that cannot be read.
+    #[error("the value of header {header:?} of trigger {trigger:?} is not usable: {reason}")]
+    HeaderTemplate {
+        trigger: String,
+        header: String,
+        reason: String,
+    },
+
     #[error("retry_conf of trigger {trigger:?}: {reason}")]
     InvalidRetry { trigger: String, reason: String },
 
@@ -242,6 +262,7 @@ impl EventTrigger {
             webhook_from_env: None,
             headers: Vec::new(),
             retry_conf: RetryPolicy::default(),
+            enable_manual: false,
         }
     }
 
@@ -266,7 +287,7 @@ impl EventTrigger {
     /// DDL needs no webhook, and must not fail for want of one.
     pub(crate) fn validate_capture(&self) -> Result<(), ConfigError> {
         self.validate_names()?;
-        if self.operations.is_empty() {
+        if self.operations.is_empty() && !self.enable_manual {
             return Err(ConfigError::NoOperations(self.name.clone()));
         }
         if !self.update_columns.is_empty() && !self.operations.contains(&Operation::Update) {
@@ -295,7 +316,8 @@ impl EventTrigger {
 }
 
 /// Where deliveries of `trigger` go: one webhook, and headers with one value
-/// each. What a variable holds is not looked at.
+/// each. What a variable holds is not looked at, so a URL with a template in it
+/// is only known to be one once it is filled in.
 pub(crate) fn check_endpoint(
     trigger: &str,
     webhook: &Option<String>,
@@ -304,7 +326,16 @@ pub(crate) fn check_endpoint(
 ) -> Result<(), ConfigError> {
     match (webhook, webhook_from_env) {
         (Some(url), None) => {
-            crate::outbound::parse_webhook(trigger, url)?;
+            let pieces = template::parse(url).map_err(|reason| ConfigError::InvalidWebhook {
+                trigger: trigger.to_string(),
+                reason: reason.to_string(),
+            })?;
+            let written_out = pieces
+                .iter()
+                .all(|piece| matches!(piece, template::Piece::Text(_)));
+            if written_out {
+                crate::outbound::parse_webhook(trigger, url)?;
+            }
         }
         (None, Some(_)) => {}
         _ => return Err(ConfigError::WebhookSource(trigger.to_string())),
@@ -314,6 +345,13 @@ pub(crate) fn check_endpoint(
             return Err(ConfigError::HeaderSource {
                 trigger: trigger.to_string(),
                 header: header.name.clone(),
+            });
+        }
+        if let Some(Err(reason)) = header.value.as_deref().map(template::parse) {
+            return Err(ConfigError::HeaderTemplate {
+                trigger: trigger.to_string(),
+                header: header.name.clone(),
+                reason: reason.to_string(),
             });
         }
     }
@@ -416,10 +454,7 @@ pub(crate) struct Definition {
     insert: Option<Changes>,
     update: Option<Changes>,
     delete: Option<Changes>,
-    /// Whether Hasura's console may fire the trigger by hand. Read and not
-    /// used: there is no such button here, so either answer means the same.
-    #[serde(rename = "enable_manual")]
-    _enable_manual: Option<bool>,
+    enable_manual: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -469,7 +504,7 @@ impl TryFrom<Document> for EventTrigger {
             insert: document.insert,
             update: document.update,
             delete: document.delete,
-            _enable_manual: document.enable_manual,
+            enable_manual: document.enable_manual,
         };
         let has_beside =
             beside.insert.is_some() || beside.update.is_some() || beside.delete.is_some();
@@ -484,6 +519,11 @@ impl TryFrom<Document> for EventTrigger {
             (None, false) => None,
         };
 
+        let enable_manual = definition
+            .as_ref()
+            .and_then(|definition| definition.enable_manual)
+            .or(document.enable_manual)
+            .unwrap_or(false);
         let (operations, update_columns) = match definition {
             None => (
                 document.operations.unwrap_or_default(),
@@ -540,6 +580,7 @@ impl TryFrom<Document> for EventTrigger {
             webhook_from_env: document.webhook_from_env,
             headers: document.headers.unwrap_or_default(),
             retry_conf: document.retry_conf.unwrap_or_default(),
+            enable_manual,
         })
     }
 }
@@ -598,6 +639,7 @@ mod tests {
             interval_sec: 15,
             timeout_sec: 30,
         };
+        expected.enable_manual = true;
         assert_eq!(read, expected);
         read.validate().unwrap();
     }
@@ -616,6 +658,7 @@ mod tests {
         assert_eq!(read.operations, [Operation::Delete, Operation::Update]);
         assert!(read.update_columns.is_empty());
         assert_eq!(read.retry_conf, RetryPolicy::default());
+        assert!(!read.enable_manual);
     }
 
     #[test]
@@ -624,6 +667,7 @@ mod tests {
         given.operations = vec![Operation::Update];
         given.update_columns = vec!["x".into()];
         given.headers = vec![Header::new("a", "b")];
+        given.enable_manual = true;
         assert_eq!(read(serde_json::to_value(&given).unwrap()).unwrap(), given);
     }
 
@@ -708,10 +752,32 @@ mod tests {
     }
 
     #[test]
+    fn templates_are_checked_as_far_as_they_can_be() {
+        let mut good = trigger("a");
+        good.webhook = Some("{{HOOK}}".into());
+        good.headers = vec![Header::new("a", "Bearer {{TOKEN}}")];
+        good.validate().unwrap();
+
+        let mut bad = good.clone();
+        bad.webhook = Some("https://SECRET/{{HOOK".into());
+        let refused = bad.validate().unwrap_err();
+        assert!(matches!(refused, ConfigError::InvalidWebhook { .. }));
+        assert!(!refused.to_string().contains("SECRET"), "{refused}");
+
+        good.headers = vec![Header::new("a", "SECRET {{TOKEN")];
+        let refused = good.validate().unwrap_err();
+        assert!(matches!(refused, ConfigError::HeaderTemplate { .. }));
+        assert!(!refused.to_string().contains("SECRET"), "{refused}");
+    }
+
+    #[test]
     fn operations_are_required_and_agree_with_the_columns() {
         let mut bad = trigger("a");
         bad.operations.clear();
         assert_eq!(bad.validate(), Err(ConfigError::NoOperations("a".into())));
+        // Fired by hand and by nothing else, as Hasura allows.
+        bad.enable_manual = true;
+        bad.validate().unwrap();
 
         let mut bad = trigger("a");
         bad.update_columns = vec!["x".into()];

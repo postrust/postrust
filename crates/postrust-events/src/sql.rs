@@ -7,7 +7,8 @@
 //! 2. [`grant_sql`] for the role the server connects as, unless that role
 //!    owns the outbox, and [`grant_retention_sql`] if it is to delete old
 //!    events; [`grant_scheduled_sql`] if it runs cron triggers or one-off
-//!    events,
+//!    events; [`grant_manual_sql`] if administrators may invoke triggers by
+//!    hand,
 //! 3. [`create_trigger_sql`] for each event trigger. A cron trigger needs
 //!    nothing of its own.
 //!
@@ -39,7 +40,9 @@ CREATE TABLE IF NOT EXISTS postrust.event_log (
     trigger_name text NOT NULL,
     schema_name text NOT NULL,
     table_name text NOT NULL,
-    op text NOT NULL CHECK (op IN ('INSERT', 'UPDATE', 'DELETE')),
+    -- MANUAL is an administrator's, and has no change to a row behind it.
+    op text NOT NULL CONSTRAINT event_log_op_check
+        CHECK (op IN ('INSERT', 'UPDATE', 'DELETE', 'MANUAL')),
     old jsonb,
     new jsonb,
     session_variables jsonb,
@@ -65,6 +68,25 @@ BEGIN
         ALTER TABLE postrust.event_log ADD COLUMN settled_at timestamptz;
         UPDATE postrust.event_log SET settled_at = now()
         WHERE status IN ('delivered', 'dead');
+    END IF;
+END;
+$postrust$;
+
+-- An outbox from before MANUAL takes it from here on. NOT VALID, because every
+-- row there is was held to the narrower check: reading them all again would only
+-- keep the table locked for longer. New rows are checked all the same.
+DO $postrust$
+BEGIN
+    IF EXISTS (
+        SELECT FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'postrust.event_log'::regclass
+          AND conname = 'event_log_op_check'
+          AND pg_get_constraintdef(oid) NOT LIKE '%MANUAL%'
+    ) THEN
+        ALTER TABLE postrust.event_log
+            DROP CONSTRAINT event_log_op_check,
+            ADD CONSTRAINT event_log_op_check
+                CHECK (op IN ('INSERT', 'UPDATE', 'DELETE', 'MANUAL')) NOT VALID;
     END IF;
 END;
 $postrust$;
@@ -258,8 +280,8 @@ pub fn install_sql() -> String {
 
 /// What `role`, the one the server connects as, needs to deliver events and to
 /// answer the admin routes, and nothing more. In particular not `INSERT` on
-/// the outbox, and not the `DELETE` that retention needs: see
-/// [`grant_retention_sql`].
+/// the outbox, which [`grant_manual_sql`] gives, and not the `DELETE` that
+/// retention needs: see [`grant_retention_sql`].
 pub fn grant_sql(role: &str) -> Result<String, ConfigError> {
     check_identifier("role", role)?;
     let role = escape_ident(role);
@@ -316,6 +338,20 @@ pub fn grant_retention_sql(role: &str) -> Result<String, ConfigError> {
     check_identifier("role", role)?;
     Ok(format!(
         "GRANT DELETE ON postrust.event_log TO {};\n",
+        escape_ident(role)
+    ))
+}
+
+/// What `role` needs beside [`grant_sql`] for administrators to invoke triggers
+/// by hand
+/// ([`EventTriggers::manual_invocation`](crate::EventTriggers::manual_invocation)).
+///
+/// Apart, because whoever may insert into the outbox can make up any event, one
+/// of a change that never was included. Without this only a capture trigger can.
+pub fn grant_manual_sql(role: &str) -> Result<String, ConfigError> {
+    check_identifier("role", role)?;
+    Ok(format!(
+        "GRANT INSERT ON postrust.event_log TO {};\n",
         escape_ident(role)
     ))
 }
@@ -549,6 +585,16 @@ CREATE TRIGGER "postrust_on_update_order-paid"
     }
 
     #[test]
+    fn a_trigger_fired_only_by_hand_captures_nothing() {
+        let mut trigger = trigger(vec![]);
+        trigger.enable_manual = true;
+        assert_eq!(
+            create_trigger_sql(&trigger).unwrap(),
+            drop_trigger_sql(&trigger).unwrap()
+        );
+    }
+
+    #[test]
     fn the_longest_name_fits_an_identifier() {
         let mut trigger = trigger(vec![Operation::Insert]);
         trigger.name = "a".repeat(MAX_NAME_LEN);
@@ -570,6 +616,13 @@ CREATE TRIGGER "postrust_on_update_order-paid"
             "GRANT DELETE ON postrust.event_log TO \"a\"\"b\";\n"
         );
         assert!(grant_retention_sql("").is_err());
+
+        assert_eq!(
+            grant_manual_sql(r#"a"b"#).unwrap(),
+            "GRANT INSERT ON postrust.event_log TO \"a\"\"b\";\n"
+        );
+        assert!(grant_manual_sql("").is_err());
+        assert!(!sql.contains("INSERT ON postrust.event_log "), "{sql}");
     }
 
     #[test]

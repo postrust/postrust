@@ -133,7 +133,19 @@ fn token(role: &str) -> String {
 }
 
 async fn send(method: Method, url: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+    send_json(method, url, headers, None).await
+}
+
+async fn send_json(
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&Value>,
+) -> (u16, Value) {
     let mut request = reqwest::Client::new().request(method, url);
+    if let Some(body) = body {
+        request = request.json(body);
+    }
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -148,6 +160,18 @@ async fn send(method: Method, url: &str, headers: &[(&str, &str)]) -> (u16, Valu
 /// As an administrator.
 async fn ask(method: Method, url: &str) -> (u16, Value) {
     send(method, url, &[("x-hasura-admin-secret", SECRET)]).await
+}
+
+/// The same with a body, to fire a trigger by hand.
+async fn invoke(events: &str, body: Value) -> (u16, Value) {
+    let headers = [("x-hasura-admin-secret", SECRET)];
+    send_json(
+        Method::POST,
+        &format!("{events}/invoke"),
+        &headers,
+        Some(&body),
+    )
+    .await
 }
 
 /// Wait until the events of `trigger` are exactly `expected`, oldest first.
@@ -186,7 +210,8 @@ async fn only_id(pool: &PgPool, trigger: &str) -> String {
 async fn only_an_administrator_is_answered() {
     let (schema, name) = ("events_auth", "it-auth");
     let (url, count) = echo(0).await;
-    let trigger = trigger(name, schema, &url);
+    let mut trigger = trigger(name, schema, &url);
+    trigger.enable_manual = true;
     let pool = admin().await;
     install(&pool, schema, &trigger).await;
     run(
@@ -194,7 +219,11 @@ async fn only_an_administrator_is_answered() {
         "INSERT INTO events_auth.orders VALUES (1, 'private')".into(),
     )
     .await;
-    let plugin = || EventTriggers::new(vec![trigger.clone()]).unwrap();
+    let plugin = || {
+        EventTriggers::new(vec![trigger.clone()])
+            .unwrap()
+            .manual_invocation()
+    };
 
     let served = serve(plugin().admin_role(ADMIN_ROLE), |config| {
         // Not even where whoever has no token has the administrator's role.
@@ -214,7 +243,9 @@ async fn only_an_administrator_is_answered() {
         (Method::GET, format!("/{id}")),
         (Method::GET, "/not-an-id".to_string()),
         (Method::POST, format!("/{id}/redeliver")),
+        (Method::POST, "/invoke".to_string()),
     ];
+    let fire = json!({"name": name, "payload": {}});
     for (method, path) in &requests {
         let served = format!("{served}{path}");
         for (headers, expected) in [
@@ -234,7 +265,7 @@ async fn only_an_administrator_is_answered() {
             // Its claims say `x-hasura-role: admin`.
             (vec![("authorization", &user)], 403),
         ] {
-            let (status, body) = send(method.clone(), &served, &headers).await;
+            let (status, body) = send_json(method.clone(), &served, &headers, Some(&fire)).await;
             assert_eq!(status, expected, "{method} {path} {headers:?}: {body}");
             assert!(!body.to_string().contains("private"), "{body}");
         }
@@ -246,16 +277,17 @@ async fn only_an_administrator_is_answered() {
             vec![("x-hasura-admin-secret", "")],
             vec![("authorization", operator.as_str())],
         ] {
-            let (status, body) = send(method.clone(), &locked, &headers).await;
+            let (status, body) = send_json(method.clone(), &locked, &headers, Some(&fire)).await;
             assert!(
                 matches!(status, 401 | 403),
                 "{method} {path} {headers:?}: {status} {body}"
             );
         }
     }
-    // None of them redelivered it.
+    // None of them redelivered it, or made another.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    settled(&pool, name, &[("delivered", 1)]).await;
 
     for headers in [
         vec![secret],
@@ -408,6 +440,19 @@ async fn events_are_listed_shown_and_redelivered() {
             .all(|e| e["in_flight"] == (status == "pending")));
     }
 
+    // One that is waiting for its next attempt does not have to.
+    let (status, _) = ask(Method::POST, &format!("{events}/{}/redeliver", expected[0])).await;
+    assert_eq!(status, 202);
+    let asked = Instant::now();
+    loop {
+        let (_, shown) = ask(Method::GET, &format!("{events}/{}", expected[0])).await;
+        if shown["status"] == "delivered" {
+            break;
+        }
+        assert!(asked.elapsed() < Duration::from_secs(3), "{shown}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     // Held by a worker, which would record its attempt over the redelivery.
     let (status, body) = ask(Method::POST, &format!("{events}/{}/redeliver", expected[1])).await;
     assert_eq!((status, &body["code"]), (409, &json!("EVENTS_IN_FLIGHT")));
@@ -444,6 +489,88 @@ async fn events_are_listed_shown_and_redelivered() {
         assert_eq!(status, expected, "{path}: {body}");
         assert!(body["message"].is_string(), "{path}: {body}");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_trigger_is_invoked_by_hand() {
+    let (schema, name) = ("events_manual", "it-manual");
+    let (url, count) = echo(1).await;
+    let mut manual = trigger(name, schema, &url);
+    // Fired by hand and by nothing else.
+    manual.operations.clear();
+    manual.enable_manual = true;
+    manual.retry_conf.num_retries = 1;
+    manual.retry_conf.interval_sec = 0;
+    let captured = trigger("it-manual-not", schema, &url);
+    let pool = admin().await;
+    install(&pool, schema, &manual).await;
+    let plugin = || EventTriggers::new(vec![manual.clone(), captured.clone()]).unwrap();
+    let events = serve(plugin().manual_invocation(), |_| {}).await;
+
+    let payload = json!({"id": 7, "note": [null]});
+    let (status, made) = invoke(&events, json!({"name": name, "payload": payload})).await;
+    assert_eq!(status, 201, "{made}");
+    // Retried as any other event is.
+    settled(&pool, name, &[("delivered", 2)]).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let id = only_id(&pool, name).await;
+    assert_eq!(made, json!({"event_id": id}));
+
+    let (_, shown) = ask(Method::GET, &format!("{events}/{id}")).await;
+    assert_eq!(shown["op"], "MANUAL");
+    let sent = &shown["invocations"][1]["request"]["body"];
+    assert_eq!(sent["table"], json!({"schema": schema, "name": "orders"}));
+    assert_eq!(
+        sent["event"],
+        json!({
+            "op": "MANUAL",
+            "data": {"old": null, "new": payload},
+            "session_variables": {"x-hasura-role": "admin"}
+        })
+    );
+
+    for (body, expected, code) in [
+        (
+            json!({"name": "it-manual-not", "payload": {}}),
+            400,
+            "EVENTS_NOT_MANUAL",
+        ),
+        (
+            json!({"name": "nobody", "payload": {}}),
+            404,
+            "EVENTS_NOT_CONFIGURED",
+        ),
+        (json!({"name": name}), 400, "EVENTS_INVALID"),
+        (
+            json!({"name": name, "payload": {}, "source": "other"}),
+            400,
+            "EVENTS_INVALID",
+        ),
+        (
+            json!({"name": name, "payload": {}, "x": 1}),
+            400,
+            "EVENTS_INVALID",
+        ),
+        (
+            json!({"name": name, "payload": ["\0"]}),
+            400,
+            "EVENTS_INVALID",
+        ),
+    ] {
+        let (status, answer) = invoke(&events, body.clone()).await;
+        assert_eq!(
+            (status, &answer["code"]),
+            (expected, &json!(code)),
+            "{body}: {answer}"
+        );
+    }
+    settled(&pool, name, &[("delivered", 2)]).await;
+
+    // A server that was not told to has no such route.
+    let without = serve(plugin(), |_| {}).await;
+    let (status, _) = invoke(&without, json!({"name": name, "payload": {}})).await;
+    assert_eq!(status, 405);
 }
 
 /// How many events of each status `trigger` has, and how many attempts.
@@ -650,4 +777,41 @@ async fn the_grants_are_enough_and_an_older_outbox_is_brought_up_to_date() {
     let (status, shown) = ask(Method::GET, &format!("{events}/{id}")).await;
     assert_eq!(status, 200);
     assert_eq!(shown["invocations"].as_array().unwrap().len(), 2, "{shown}");
+
+    // An outbox from before events could be made by hand serves a server that
+    // makes none, whatever its triggers allow.
+    run(
+        &pool,
+        "ALTER TABLE postrust.event_log DROP CONSTRAINT event_log_op_check,
+             ADD CONSTRAINT event_log_op_check CHECK (op IN ('INSERT', 'UPDATE', 'DELETE'))"
+            .into(),
+    )
+    .await;
+    let manual = || {
+        let mut trigger = trigger.clone();
+        trigger.enable_manual = true;
+        EventTriggers::new(vec![trigger]).unwrap()
+    };
+    build(manual()).await.unwrap();
+    let refused = refusal(build(manual().manual_invocation()).await);
+    for part in ["MANUAL", "sql::install_sql()"] {
+        assert!(refused.contains(part), "{part} not in: {refused}");
+    }
+    run(&pool, sql::install_sql()).await;
+    let refused = refusal(build(manual().manual_invocation()).await);
+    let grant = "sql::grant_manual_sql(\"events_grants_server\")";
+    assert!(refused.contains(grant), "{refused}");
+    run(
+        &pool,
+        sql::grant_manual_sql("events_grants_server").unwrap(),
+    )
+    .await;
+
+    let app = build(manual().manual_invocation()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let events = format!("http://{}/_/events", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app.router).await.unwrap() });
+    let (status, made) = invoke(&events, json!({"name": "it-grants", "payload": null})).await;
+    assert_eq!(status, 201, "{made}");
+    settled(&pool, "it-grants", &[("delivered", 1), ("delivered", 1)]).await;
 }

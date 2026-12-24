@@ -67,6 +67,12 @@ use std::time::Duration;
 /// | `GET /_/events/{id}` | one event, with its rows, session variables and latest 100 attempts |
 /// | `POST /_/events/{id}/redeliver` | deliver it again |
 ///
+/// With [`EventTriggers::manual_invocation`] also:
+///
+/// | route | |
+/// |---|---|
+/// | `POST /_/events/invoke` | fire a trigger with a payload given in the request. The body is the arguments of Hasura's `invoke_event_trigger`, `{"name": ..., "payload": ...}`, and the answer its `event_id` |
+///
 /// With cron triggers or [`EventTriggers::scheduled_events`] also:
 ///
 /// | route | |
@@ -97,6 +103,7 @@ pub struct EventTriggers {
     retention: Retention,
     admin_routes: bool,
     admin_role: Option<String>,
+    manual: bool,
     cron: Vec<CronTrigger>,
     /// The variables one-off events may name, or `None` if there are to be no
     /// such events.
@@ -120,6 +127,7 @@ impl EventTriggers {
             retention: Retention::default(),
             admin_routes: true,
             admin_role: None,
+            manual: false,
             cron: Vec::new(),
             one_off: None,
             scheduler: Scheduler::new(&[], None)?,
@@ -160,13 +168,27 @@ impl EventTriggers {
 
     /// Deliver one-off events, as [`Self::scheduled_events`] does, and let them
     /// take a webhook or a header's value from the environment variable
-    /// `name`.
+    /// `name`, whole or as a `{{NAME}}` template in it.
     ///
     /// Each has to be named here. An event says where it goes, so one that
     /// could name any variable would send the database's password there.
     pub fn scheduled_event_variable(mut self, name: impl Into<String>) -> Self {
         self.one_off.get_or_insert_default().insert(name.into());
         self.scheduled_events()
+    }
+
+    /// Let an administrator fire a trigger that has
+    /// [`enable_manual`](EventTrigger::enable_manual) without a change to its
+    /// table, as Hasura's `invoke_event_trigger` does. The event has the
+    /// operation `MANUAL` and the administrator's payload as its new row, and is
+    /// delivered, retried and logged like any other.
+    ///
+    /// Off unless asked for, because the server has to be able to write to the
+    /// outbox then: its role needs [`crate::sql::grant_manual_sql`], and an
+    /// outbox from before this [`crate::sql::install_sql`] again.
+    pub fn manual_invocation(mut self) -> Self {
+        self.manual = true;
+        self
     }
 
     /// Delete an event, and the log of its attempts, once it was delivered
@@ -240,6 +262,15 @@ impl Plugin for EventTriggers {
             let settings = admin::Settings {
                 admin_role: self.admin_role.clone(),
                 triggers: self.names(),
+                manual: self.manual.then(|| {
+                    let invocable = |t: &EventTrigger| admin::Invocable {
+                        schema: t.schema.clone(),
+                        table: t.table.clone(),
+                        enabled: t.enable_manual,
+                    };
+                    let triggers = self.triggers.iter();
+                    triggers.map(|t| (t.name.clone(), invocable(t))).collect()
+                }),
                 scheduled: self.has_scheduled(),
                 one_off: self.one_off.clone(),
             };
@@ -253,6 +284,7 @@ impl Plugin for EventTriggers {
             &self.triggers,
             &self.retention,
             self.has_scheduled(),
+            self.manual,
         ))
     }
 
