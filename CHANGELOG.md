@@ -51,8 +51,13 @@ releases are described by their tags and the pull requests behind them.
   server's schema and are forwarded to it, with an optional type prefix,
   suffix and namespace. For an administrator only unless roles are listed.
   No client header and no session variable is forwarded; redirects are not
-  followed; answers are bounded in time and size. No subscriptions, remote
-  relationships or per-role subsets of the remote's schema.
+  followed; answers are bounded in time and size. A role may instead be
+  given a part of the remote, as an SDL subset with `@preset` arguments taken
+  from a fixed value or a session variable, and remotes can be read from
+  Hasura's metadata; what cannot be carried over faithfully
+  (`forward_client_headers`, name mappings) is refused rather than dropped.
+  No subscriptions or remote relationships, and session variables are not
+  sent to a remote as headers, which Hasura does.
 - **`PGRST_GRAPHQL_TRACKED_ONLY`** serves an administrator only the tables
   the GraphQL metadata names, as Hasura serves only what it tracks. Off by
   default.

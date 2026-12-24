@@ -70,6 +70,17 @@ impl Gateway {
     }
 
     async fn ask_as(&self, role: Option<&str>, query: &str, variables: Value) -> Value {
+        self.ask_with(role, &[], query, variables).await
+    }
+
+    /// `session` by the names the server keeps: `user_id`.
+    async fn ask_with(
+        &self,
+        role: Option<&str>,
+        session: &[(&str, &str)],
+        query: &str,
+        variables: Value,
+    ) -> Value {
         let schema = self.state.schema_for(role, false).expect("a schema");
         let request = Request::new(query).variables(
             // As the server reads them: out of the text of a request.
@@ -88,7 +99,13 @@ impl Gateway {
             postrust_core::schema_cache::SchemaCacheRef::from_static(cache()),
             auth.unwrap(),
         )
-        .with_identity(role.map(str::to_string), false);
+        .with_identity(role.map(str::to_string), false)
+        .with_session(
+            session
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        );
         hasura::envelope(schema.execute(request.data(context)).await)
     }
 
@@ -463,6 +480,869 @@ async fn without_a_permission_document_a_stranger_is_refused_unless_it_is_public
 
     let public = build(RemoteSchema::new("stub", &remote.url).public()).await;
     assert_eq!(public.ask_as(None, query, json!({})).await, data);
+}
+
+// ------------------------------------------------------- part of it for a role
+
+/// `reader` may look up a user and see its name.
+const READER: &str = r#"
+    schema { query: Upstream }
+    type Upstream {
+        user(id: ID!): User
+        echo(point: PointInput, color: Color): Json
+    }
+    type User { id: ID! name: String favorite: Color }
+    enum Color { GREEN }
+    input PointInput { x: Int!, label: String! = "none", color: Color }
+    scalar Json
+    scalar Int
+"#;
+
+/// `other` may rename, and see pets.
+const OTHER: &str = r#"
+    schema { query: Upstream mutation: UpstreamMutation }
+    type Upstream { things: [Thing!]! node(id: ID!): Node }
+    type UpstreamMutation { rename(id: ID!, name: String!): User }
+    union Thing = User | Pet
+    interface Node { id: ID! }
+    type User implements Node { id: ID! }
+    type Pet implements Node { id: ID! sound: String }
+"#;
+
+fn parts(url: &str) -> RemoteSchema {
+    RemoteSchema::new("stub", url)
+        .role_schema("reader", READER)
+        .role_schema("other", OTHER)
+}
+
+#[tokio::test]
+async fn each_role_can_call_its_part_and_an_administrator_everything() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([parts(&remote.url)]).await;
+    let user = r#"{ user(id: "1") { id name } }"#;
+    let things = r#"{ things { __typename ... on Pet { sound } ... on User { id } } }"#;
+    let rename = r#"mutation { rename(id: "1", name: "n") { id } }"#;
+    let user_is = json!({"data": {"user": {"id": "1", "name": "user 1"}}});
+    let things_are = json!({"data": {"things": [
+        {"__typename": "User", "id": "1"}, {"__typename": "Pet", "sound": "woof"}]}});
+    let renamed = json!({"data": {"rename": {"id": "1"}}});
+
+    for (role, query, data) in [
+        (Some("reader"), user, &user_is),
+        (Some("other"), things, &things_are),
+        (Some("other"), rename, &renamed),
+        (ADMIN, user, &user_is),
+        (ADMIN, things, &things_are),
+        (ADMIN, rename, &renamed),
+    ] {
+        let answer = gateway.ask_as(role, query, json!({})).await;
+        assert_eq!(answer, *data, "{role:?}: {query}");
+        assert_eq!(remote.received().len(), 1);
+    }
+    let everything = gateway
+        .ask(r#"{ user(id: "1") { friend { id } friends { id } } numbers }"#)
+        .await;
+    assert!(everything["data"]["numbers"].is_array(), "{everything}");
+    remote.received();
+
+    // The other's part, and what neither has: a root field, a field, an
+    // argument, an enum value and an input field.
+    for (role, query) in [
+        ("reader", things),
+        ("reader", rename),
+        ("reader", "{ numbers }"),
+        ("reader", r#"{ user(id: "1") { friend { id } } }"#),
+        ("reader", r#"{ echo(text: "a") }"#),
+        ("reader", "{ echo(color: RED) }"),
+        ("reader", "{ echo(point: {x: 1, y: 2.5}) }"),
+        ("other", user),
+        ("other", "{ things { ... on User { name } } }"),
+        ("other", r#"{ node(id: "1") { ... on User { name } } }"#),
+        (
+            "other",
+            r#"mutation { rename(id: "1", name: "n") { name } }"#,
+        ),
+        ("nobody named", user),
+    ] {
+        let answer = gateway.ask_as(Some(role), query, json!({})).await;
+        assert!(
+            answer["refused"].is_string() || answer["errors"].is_array(),
+            "{role}: {query}: {answer}"
+        );
+        assert!(answer.get("data").is_none(), "{role}: {query}: {answer}");
+        assert!(remote.received().is_empty(), "{role}: {query} was sent");
+    }
+    assert_eq!(remote.renamed.load(Ordering::SeqCst), 2);
+}
+
+/// Refused as fields that do not exist, so that nothing says they do.
+#[tokio::test]
+async fn what_is_not_in_a_part_is_not_in_the_roles_schema() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([parts(&remote.url)]).await;
+    let sdl = |role| gateway.state.schema_for(role, false).unwrap().sdl();
+    let reader = sdl(Some("reader"));
+    for gone in [
+        "friend", "numbers", "RED", "y: Float", "Thing", "Node", "rename", "text",
+    ] {
+        assert!(sdl(ADMIN).contains(gone), "{gone}");
+        assert!(!reader.contains(gone), "{gone}: {reader}");
+    }
+    let answer = gateway
+        .ask_as(Some("reader"), "{ numbers }", json!({}))
+        .await;
+    let refused = answer["refused"].as_str().unwrap();
+    assert!(refused.contains("'numbers' not found"), "{refused}");
+}
+
+/// async-graphql does not look into an argument with a variable in it that
+/// was not given, and a variable's value is not in the query at all.
+#[tokio::test]
+async fn a_variable_does_not_get_a_name_past_the_part() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([parts(&remote.url)]).await;
+    for (query, variables) in [
+        (
+            "query ($c: Color) { echo(point: {x: 1, y: 2.5, color: $c}) }",
+            json!({}),
+        ),
+        (
+            "query ($p: PointInput) { echo(point: $p) }",
+            json!({"p": {"x": 1, "y": 2.5}}),
+        ),
+        (
+            "query ($p: PointInput = {x: 1, y: 2.5}) { echo(point: $p) }",
+            json!({}),
+        ),
+        ("query ($c: Color) { echo(color: $c) }", json!({"c": "RED"})),
+        (
+            "query ($c: Color = RED) { echo(point: {x: 1, color: $c}) }",
+            json!({}),
+        ),
+        (
+            "query ($c: Json) { echo(point: {x: 1, color: $c}) }",
+            json!({"c": "RED"}),
+        ),
+        (
+            "query ($c: String) { echo(color: $c) }",
+            json!({"c": "RED"}),
+        ),
+    ] {
+        let answer = gateway.ask_as(Some("reader"), query, variables).await;
+        assert!(answer.get("data").is_none(), "{query}: {answer}");
+        assert!(remote.received().is_empty(), "{query} was sent");
+    }
+    let query = "query ($p: PointInput, $c: Color) { echo(point: $p, color: $c) }";
+    let given = json!({"p": {"x": 1, "color": "GREEN"}, "c": "GREEN"});
+    let answer = gateway.ask_as(Some("reader"), query, given).await;
+    assert_eq!(answer["data"]["echo"]["color"], "GREEN", "{answer}");
+}
+
+/// Without the validation in front of it, which refuses the same: what is
+/// written for the remote does not depend on that having run.
+#[test]
+fn a_query_outside_the_part_is_not_written_even_unvalidated() {
+    use crate::document::{outgoing, Operation};
+    use postrust_server::graphql::async_graphql::parser::{parse_query, types::Selection};
+
+    let mut echo = field("echo", named("SCALAR", "ID"));
+    echo["args"] = json!([{"name": "point", "type": named("INPUT_OBJECT", "P")},
+                          {"name": "color", "type": named("ENUM", "C")},
+                          {"name": "by", "type": named("SCALAR", "ID")},
+                          {"name": "hidden", "type": named("SCALAR", "ID")}]);
+    let types = introspected(json!([
+        object("Q", json!([echo, field("other", named("SCALAR", "ID"))])),
+        {"kind": "INPUT_OBJECT", "name": "P", "inputFields": [
+            {"name": "x", "type": named("SCALAR", "ID")},
+            {"name": "y", "type": named("SCALAR", "ID")},
+            {"name": "c", "type": named("ENUM", "C")}]},
+        {"kind": "ENUM", "name": "C", "enumValues": [{"name": "RED"}, {"name": "GREEN"}]},
+    ]));
+    let whole = Model::read(types, &RemoteSchema::new("m", "")).unwrap();
+    let sdl = "schema { query: Q } input P { x: ID c: C } enum C { GREEN }
+               type Q { echo(point: P, color: C, by: ID @preset(value: \"me\")): ID }";
+    let part = crate::subset::part(&whole, "reader", sdl, false).unwrap();
+
+    let write = |query: &str, variables: Value| {
+        let document = parse_query(query).unwrap();
+        let operation = &document.operations.iter().next().unwrap().1.node;
+        let Selection::Field(field) = &operation.selection_set.node.items[0].node else {
+            panic!("{query}")
+        };
+        let given = Operation {
+            ty: operation.ty,
+            fragments: &document.fragments,
+            definitions: &operation.variable_definitions,
+            variables: &serde_json::from_value(variables).unwrap(),
+            session: json!({}),
+        };
+        outgoing(&part, &given, &field.node, false).map(|outgoing| outgoing.query)
+    };
+    for (query, variables, said) in [
+        ("{ other }", json!({}), "no field \"other\""),
+        ("{ echo(hidden: 1) }", json!({}), "no argument \"hidden\""),
+        ("{ echo(by: 1) }", json!({}), "no argument \"by\""),
+        ("{ echo(color: RED) }", json!({}), "no value \"RED\""),
+        (
+            "query ($c: C) { echo(point: {y: 1, c: $c}) }",
+            json!({}),
+            "no field \"y\"",
+        ),
+        (
+            "query ($p: P) { echo(point: $p) }",
+            json!({"p": {"y": 1}}),
+            "no field \"y\"",
+        ),
+        (
+            "query ($p: P = {y: 1}) { echo(point: $p) }",
+            json!({}),
+            "no field \"y\"",
+        ),
+        (
+            "query ($c: C) { echo(color: $c) }",
+            json!({"c": "RED"}),
+            "no value \"RED\"",
+        ),
+        (
+            "query ($c: ID) { echo(color: $c) }",
+            json!({"c": "RED"}),
+            "not declared as C",
+        ),
+        (
+            "query ($c: ID) { echo(point: {c: $c}) }",
+            json!({"c": "RED"}),
+            "not declared as C",
+        ),
+        ("{ echo(point: [{x: 1}]) }", json!({}), "is not one"),
+    ] {
+        let refused = write(query, variables).unwrap_err();
+        assert!(refused.contains(said), "{query}: {refused}");
+    }
+    let sent = write("{ echo(point: {x: 1, c: GREEN}) }", json!({})).unwrap();
+    assert!(sent.contains("by: \"me\""), "{sent}");
+}
+
+/// The remote gives RED, which the role's `Color` does not have.
+#[tokio::test]
+async fn an_answer_outside_the_part_is_an_error_that_does_not_repeat_it() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([RemoteSchema::new("stub", &remote.url)
+        .role_schema("reader", READER)
+        .role_schema(
+            "other",
+            "schema { query: Upstream } type Upstream { things: [Thing!]! }
+             union Thing = Pet type Pet { id: ID! }",
+        )])
+    .await;
+    for (role, query, said) in [
+        (
+            "reader",
+            r#"{ user(id: "1") { favorite } }"#,
+            "a value its enum does not have",
+        ),
+        ("other", "{ things { __typename } }", "does not allow there"),
+    ] {
+        let answer = gateway.ask_as(Some(role), query, json!({})).await;
+        assert!(message(&answer).contains(said), "{answer}");
+        assert!(answer.get("data").is_none());
+        assert!(!answer.to_string().contains("RED") && !answer.to_string().contains("User"));
+    }
+}
+
+#[tokio::test]
+async fn a_part_is_written_in_the_remotes_names_and_served_in_ours() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([parts(&remote.url)
+        .namespace("up")
+        .type_prefix("P_")
+        .type_suffix("_s")])
+    .await;
+    let answer = gateway
+        .ask_as(
+            Some("reader"),
+            r#"query ($p: P_PointInput_s) {
+                 up { __typename user(id: "1") { ...F } echo(point: $p) } }
+               fragment F on P_User_s { __typename name }"#,
+            json!({"p": {"x": 1}}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        json!({"data": {"up": {"__typename": "upUpstream",
+            "user": {"__typename": "P_User_s", "name": "user 1"},
+            "echo": {"point": {"x": 1}}}}})
+    );
+    assert!(remote.received()[0].query().contains("fragment F on User"));
+    for query in [
+        "{ up { numbers } }",
+        r#"mutation { up { rename(id: "1", name: "n") { id } } }"#,
+    ] {
+        let answer = gateway.ask_as(Some("reader"), query, json!({})).await;
+        assert!(answer["refused"].is_string(), "{query}: {answer}");
+    }
+    let answer = gateway
+        .ask_as(
+            Some("other"),
+            r#"mutation { up { rename(id: "1", name: "n") { id } } }"#,
+            json!({}),
+        )
+        .await;
+    assert_eq!(answer, json!({"data": {"up": {"rename": {"id": "1"}}}}));
+}
+
+/// `public` and a list of roles do not widen it.
+#[tokio::test]
+async fn a_public_remote_is_still_a_part_for_a_role_that_has_one() {
+    let remote = stub::start().await;
+    let config = || {
+        RemoteSchema::new("stub", &remote.url)
+            .role_schema("reader", READER)
+            .public()
+    };
+    let gateway = Gateway::with([config()]).await;
+    let numbers = json!({"data": {"numbers": [1, null, 3]}});
+    assert_eq!(
+        gateway
+            .ask_as(Some("other"), "{ numbers }", json!({}))
+            .await,
+        numbers
+    );
+    let answer = gateway
+        .ask_as(Some("reader"), "{ numbers }", json!({}))
+        .await;
+    assert!(answer["refused"].is_string(), "{answer}");
+    remote.received();
+
+    // With no permission document the schema is the whole, and the role was
+    // not given that.
+    let plugin = RemoteSchemas::new([config()]).unwrap();
+    plugin.load().await.unwrap();
+    let gateway = Gateway::build(&plugin, "{}").unwrap();
+    for query in ["{ numbers }", r#"{ user(id: "1") { id } }"#] {
+        let answer = gateway.ask_as(Some("reader"), query, json!({})).await;
+        assert!(message(&answer).contains("permission document"), "{answer}");
+        assert_eq!(answer["errors"][0]["extensions"]["code"], "access-denied");
+    }
+    assert!(remote.received().is_empty());
+    for role in [ADMIN, None] {
+        assert_eq!(
+            gateway.ask_as(role, "{ numbers }", json!({})).await,
+            numbers
+        );
+    }
+}
+
+/// Why a schema for `reader` does not fit the stub.
+async fn misfit(sdl: &str) -> String {
+    let remote = stub::start().await;
+    let plugin =
+        RemoteSchemas::new([RemoteSchema::new("stub", &remote.url).role_schema("reader", sdl)])
+            .unwrap_or_else(|e| panic!("{e}: {sdl}"));
+    match plugin.load().await {
+        Err(RemoteSchemaError::RoleSchema {
+            remote,
+            role,
+            reason,
+        }) => {
+            assert_eq!((remote.as_str(), role.as_str()), ("stub", "reader"));
+            reason
+        }
+        other => panic!("{other:?}: {sdl}"),
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_is_not_part_of_the_remote_stops_the_start() {
+    let on_user = |user: &str| {
+        format!("schema {{ query: Upstream }} type Upstream {{ user(id: ID!): User }} {user}")
+    };
+    let on_echo = |args: &str, rest: &str| {
+        format!(
+            "schema {{ query: Upstream }} type Upstream {{ echo({args}): Json }} scalar Json {rest}"
+        )
+    };
+    let color = "enum Color { RED }";
+    for (sdl, said) in [
+        // The roots.
+        ("type User { id: ID! }".to_string(), "no query root, which is \"Upstream\""),
+        ("type Query { a: Int }".to_string(), "no type \"Query\""),
+        ("type Upstream { numbers: [Int] }".to_string(), "`schema { query: Upstream }`"),
+        (
+            "schema { query: User } type User { id: ID! }".to_string(),
+            "not the remote's query root",
+        ),
+        ("schema { query: Upstream }".to_string(), "is not declared"),
+        (
+            "schema { query: Upstream mutation: User } type Upstream { numbers: [Int] }
+             type User { id: ID! }".to_string(),
+            "not the remote's mutation root",
+        ),
+        (
+            "schema { query: Upstream subscription: User } type Upstream { numbers: [Int] }
+             type User { id: ID! }".to_string(),
+            "not the remote's subscription root",
+        ),
+        // Types.
+        (on_user("type User { id: ID! } type Gone { id: ID! }"), "no type \"Gone\""),
+        (on_user("input User { id: ID! }"), "another kind"),
+        (on_user("type User { id: ID! } type User { id: ID! }"), "declared twice"),
+        (on_user("type User { id: ID! } type Int { id: ID! }"), "built-in"),
+        (on_user("type User"), "nothing in it"),
+        (on_user(""), "\"User\", which is not declared"),
+        // Fields.
+        (on_user("type User { gone: ID! }"), "no field User.gone"),
+        (on_user("type User { id: ID }"), "User.id is ID here and ID! in the remote"),
+        (on_user("type User { name: String! }"), "User.name is String! here"),
+        (on_user("type User { friends: [User]! }"), "User.friends"),
+        (on_user("type User { id: ID! id: ID! }"), "declared twice"),
+        // Arguments.
+        (on_user("type User { friend(x: ID): User }"), "no input User.friend(x)"),
+        (on_user("type User { friend(id: ID!): User }"), "User.friend(id) is ID! here"),
+        (on_user("type User { friend(id: ID = 8): User }"), "not the remote's"),
+        (
+            "schema { query: Upstream } type Upstream { user: User } type User { id: ID! }"
+                .to_string(),
+            "Upstream.user(id) is non-null in the remote and is left out",
+        ),
+        // Inputs and enums.
+        (on_echo("color: Color", "enum Color { BLUE }"), "no value \"BLUE\""),
+        (on_echo("color: Color", "enum Color { RED RED }"), "declared twice"),
+        (
+            on_echo("point: PointInput", "input PointInput { x: Int! label: String! z: Int }"),
+            "no input PointInput(z)",
+        ),
+        (
+            on_echo("point: PointInput", "input PointInput { x: Int label: String! }"),
+            "PointInput(x) is Int here",
+        ),
+        (
+            on_echo("point: PointInput", "input PointInput { x: Int! }"),
+            "PointInput(label) is non-null",
+        ),
+        // Interfaces and unions.
+        (
+            on_user("type User implements Thing { id: ID! } union Thing = User"),
+            "not an interface of",
+        ),
+        (on_user("type User implements Node { id: ID! }"), "\"Node\", which is not declared"),
+        (
+            on_user("interface Node { id: ID! } type User implements Node { name: String }"),
+            "User.id is left out",
+        ),
+        (
+            format!(
+                "schema {{ query: Upstream }} type Upstream {{ things: [Thing!]! echo(color: Color): Json }}
+                 scalar Json union Thing = Color {color}"
+            ),
+            "not a member of",
+        ),
+    ] {
+        let reason = misfit(&sdl).await;
+        assert!(reason.contains(said), "{said}: {reason} for {sdl}");
+    }
+}
+
+/// With `start_without_it` the role goes without, and never gets the whole.
+#[tokio::test]
+async fn a_part_that_does_not_fit_leaves_the_role_with_nothing() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([RemoteSchema::new("stub", &remote.url)
+        .role_schema(
+            "reader",
+            "schema { query: Upstream } type Upstream { gone: Int }",
+        )
+        .role_schema("other", OTHER)
+        .public()
+        .start_without_it()])
+    .await;
+    let sdl = |role| gateway.state.schema_for(role, false).unwrap().sdl();
+    assert!(!sdl(Some("reader")).contains("Upstream") && !sdl(Some("reader")).contains("numbers"));
+    assert!(sdl(Some("other")).contains("rename"));
+    remote.received();
+    let answer = gateway
+        .ask_as(Some("reader"), "{ numbers }", json!({}))
+        .await;
+    assert!(answer["refused"].is_string(), "{answer}");
+    assert!(remote.received().is_empty());
+    assert!(gateway.ask("{ numbers }").await["data"].is_object());
+}
+
+// ------------------------------------------------------------------- presets
+
+/// The types of the arguments of `echo`, less the enum value GREEN.
+const ECHOED: &str = r#"enum Color { RED } input PointInput {
+    x: Int! y: Float label: String! = "none" color: Color next: PointInput }"#;
+
+/// A stub whose `echo` is all `reader` has, with these arguments.
+async fn echoing(args: &str) -> (stub::Remote, Gateway) {
+    let remote = stub::start().await;
+    let sdl = format!(
+        r#"schema {{ query: Upstream }} scalar Json {ECHOED}
+           type Upstream {{ echo({args}): Json }}"#
+    );
+    let config = RemoteSchema::new("stub", &remote.url).role_schema("reader", sdl);
+    let gateway = Gateway::with([config]).await;
+    (remote, gateway)
+}
+
+#[tokio::test]
+async fn a_static_preset_is_sent_and_is_not_the_roles_to_give() {
+    let (remote, gateway) = echoing(
+        r#"text: String @preset(value: "a \"b\" ) {")
+           color: Color @preset(value: RED)
+           number: Float @preset(value: 1.5)
+           points: [PointInput!] @preset(value: [{x: 1, label: "a", color: RED}, {x: 2, label: "b"}])
+           any: Json"#,
+    )
+    .await;
+    let sent = json!({
+        "text": "a \"b\" ) {", "color": "RED", "number": 1.5,
+        "points": [{"x": 1, "label": "a", "color": "RED"}, {"x": 2, "label": "b"}]
+    });
+    let answer = gateway.ask_as(Some("reader"), "{ echo }", json!({})).await;
+    assert_eq!(answer, json!({"data": {"echo": sent}}));
+    // Beside what the role does give, and in a fragment.
+    let answer = gateway
+        .ask_as(
+            Some("reader"),
+            "{ ...F } fragment F on query_root { echo(any: 4) }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(answer["data"]["echo"]["any"], 4, "{answer}");
+    assert_eq!(answer["data"]["echo"]["text"], sent["text"]);
+
+    remote.received();
+    let sdl = gateway.state.schema_for(Some("reader"), false).unwrap();
+    assert!(sdl.sdl().contains("echo(any: Json): Json"), "{}", sdl.sdl());
+    for query in [
+        r#"{ echo(text: "mine") }"#,
+        r#"{ echo(any: 1, color: RED) }"#,
+        "{ echo(text: null) }",
+    ] {
+        let answer = gateway.ask_as(Some("reader"), query, json!({})).await;
+        assert!(answer["refused"].is_string(), "{query}: {answer}");
+    }
+    assert!(remote.received().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_preset_is_the_callers_own_and_of_the_arguments_type() {
+    let (_remote, gateway) = echoing(
+        r#"text: String @preset(value: "X-Hasura-User-Id")
+           color: Color @preset(value: "x-hasura-color")
+           number: Float @preset(value: "x-hasura-number")
+           any: Json @preset(value: "x-hasura-role")
+           point: PointInput @preset(value: {x: "x-hasura-count", label: "x-hasura-user-id"})"#,
+    )
+    .await;
+    let session = |id: &'static str, color: &'static str, count: &'static str| {
+        [
+            ("user_id", id),
+            ("color", color),
+            ("number", "2.5"),
+            ("count", count),
+        ]
+    };
+    // What would end the string and add an argument, if it were not escaped.
+    let id = "7\", number: 1) { x \\";
+    let answer = gateway
+        .ask_with(
+            Some("reader"),
+            &session(id, "RED", "3"),
+            "{ echo }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        json!({"data": {"echo": {"text": id, "color": "RED", "number": 2.5, "any": "reader",
+                                 "point": {"x": 3, "label": id}}}})
+    );
+    for (color, count, said) in [
+        ("BLUE) { x", "3", "x-hasura-color"),
+        // The remote has it, and the role does not.
+        ("GREEN", "3", "x-hasura-color"),
+        ("RED", "3.5", "x-hasura-count"),
+        ("RED", "99999999999", "x-hasura-count"),
+        ("RED", "", "x-hasura-count"),
+    ] {
+        let answer = gateway
+            .ask_with(
+                Some("reader"),
+                &session("7", color, count),
+                "{ echo }",
+                json!({}),
+            )
+            .await;
+        assert!(message(&answer).contains(said), "{answer}");
+        assert!(message(&answer).contains("not of the type"), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_variable_the_caller_does_not_have_refuses_the_request() {
+    let remote = stub::start().await;
+    let gateway = Gateway::with([RemoteSchema::new("stub", &remote.url).role_schema(
+        "reader",
+        r#"schema { query: Upstream }
+           type Upstream { user(id: ID! @preset(value: "x-hasura-user-id")): User }
+           type User { id: ID! friend(id: ID @preset(value: "x-hasura-friend")): User }"#,
+    )])
+    .await;
+    // The second is nullable, and a null would have been taken.
+    for (session, query, missing) in [
+        (&[][..], "{ user { id } }", "x-hasura-user-id"),
+        (
+            &[("user_id", "4")][..],
+            "{ user { friend { id } } }",
+            "x-hasura-friend",
+        ),
+    ] {
+        let answer = gateway
+            .ask_with(Some("reader"), session, query, json!({}))
+            .await;
+        assert!(message(&answer).contains(missing), "{answer}");
+        assert!(answer.get("data").is_none());
+        assert!(remote.received().is_empty(), "{query} was sent");
+    }
+    let session = [("user_id", "4"), ("friend", "5")];
+    assert_eq!(
+        gateway
+            .ask_with(
+                Some("reader"),
+                &session,
+                "{ user { id friend { id } } }",
+                json!({})
+            )
+            .await,
+        json!({"data": {"user": {"id": "4", "friend": {"id": "5"}}}})
+    );
+}
+
+#[tokio::test]
+async fn a_static_preset_that_looks_like_a_session_variable_is_text() {
+    let (_remote, gateway) =
+        echoing(r#"text: String @preset(value: "x-hasura-user-id", static: true)"#).await;
+    let answer = gateway
+        .ask_with(Some("reader"), &[("user_id", "4")], "{ echo }", json!({}))
+        .await;
+    assert_eq!(answer["data"]["echo"]["text"], "x-hasura-user-id");
+}
+
+#[tokio::test]
+async fn a_preset_of_the_wrong_type_does_not_fit() {
+    for (args, said) in [
+        (r#"number: Float @preset(value: "SECRET")"#, "type Float"),
+        ("text: String @preset(value: 3)", "type String"),
+        (r#"color: Color @preset(value: "RED")"#, "type Color"),
+        ("color: Color @preset(value: BLUE)", "type Color"),
+        ("color: Color @preset(value: GREEN)", "type Color"),
+        ("point: PointInput @preset(value: 3)", "type PointInput"),
+        ("point: PointInput @preset(value: {x: null})", "null is not"),
+        (
+            "point: PointInput @preset(value: {})",
+            "needs the field \"x\"",
+        ),
+        (
+            "point: PointInput @preset(value: {x: 1, z: 1})",
+            "no field \"z\"",
+        ),
+        ("point: PointInput @preset(value: {x: 1.5})", "type Int"),
+        (
+            r#"points: [PointInput!] @preset(value: "x-hasura-points")"#,
+            "cannot be a list",
+        ),
+        (
+            r#"any: Json @preset(value: {a: "x-hasura-user-id"})"#,
+            "type Json",
+        ),
+        (
+            r#"gone: Json @preset(value: 1)"#,
+            "no input Upstream.echo(gone)",
+        ),
+    ] {
+        let sdl = format!(
+            "schema {{ query: Upstream }} scalar Json {ECHOED}
+             type Upstream {{ echo({args}): Json }}"
+        );
+        let reason = misfit(&sdl).await;
+        assert!(reason.contains(said), "{said}: {reason}");
+        assert!(!reason.contains("SECRET"), "{reason}");
+    }
+}
+
+/// Hasura leaves the mutations out and GraphQL has them in, so it is asked
+/// for. A preset is read by the types the role has.
+#[test]
+fn a_mutation_root_and_a_presets_type_have_to_be_declared() {
+    let mut a = field("a", named("SCALAR", "ID"));
+    a["args"] = json!([{"name": "c", "type": named("ENUM", "C")}]);
+    let types = json!([
+        object("Query", json!([a])),
+        object("Mutation", json!([field("b", named("SCALAR", "ID"))])),
+        {"kind": "ENUM", "name": "C", "enumValues": [{"name": "RED"}]},
+    ]);
+    let schema = json!({"__schema": {"queryType": {"name": "Query"},
+        "mutationType": {"name": "Mutation"}, "types": types}});
+    let whole = Model::read(schema, &RemoteSchema::new("m", "")).unwrap();
+    let part = |sdl: &str| crate::subset::part(&whole, "reader", sdl, false);
+
+    let both = "type Query { a: ID } type Mutation { b: ID }";
+    let refused = part(both).unwrap_err();
+    assert!(
+        refused.contains("schema { mutation: Mutation }"),
+        "{refused}"
+    );
+    let block = format!("schema {{ query: Query mutation: Mutation }} {both}");
+    assert_eq!(part(&block).unwrap().mutation.as_deref(), Some("Mutation"));
+    let without = part("schema { query: Query } type Query { a: ID }").unwrap();
+    assert_eq!(without.mutation, None);
+
+    let preset = "type Query { a(c: C @preset(value: RED)): ID }";
+    let refused = part(preset).unwrap_err();
+    assert!(refused.contains("type C is not declared"), "{refused}");
+    part(&format!("{preset} enum C {{ RED }}")).unwrap();
+}
+
+/// What is wrong whatever the remote has is found before it is asked.
+#[test]
+fn a_role_schema_that_cannot_be_kept_to_is_refused_without_repeating_secrets() {
+    let with = |sdl: &str| RemoteSchema::new("r", "http://localhost/").role_schema("user", sdl);
+    let fine = "type Query { a(x: Int): Int }";
+    for (config, said) in [
+        (
+            with(r#"type Query { a(x: ID @preset(value: "SECRET") }"#),
+            "syntax error at line 1",
+        ),
+        (with(""), "not a GraphQL schema"),
+        (with("schema { mutation: M }"), "no query root"),
+        (
+            with("schema { query: Q } schema { query: Q }"),
+            "one schema block",
+        ),
+        (with("extend type Query { a: Int }"), "extend"),
+        (
+            with("type Query { a(x: Int @presets(value: 1)): Int }"),
+            "@presets",
+        ),
+        (
+            with("type Query { a: Int @preset(value: 1) }"),
+            "nowhere else",
+        ),
+        (with("type Query { a: Int @auth }"), "@auth"),
+        (with("type Query @key(fields: \"id\") { a: Int }"), "@key"),
+        (
+            with("input I { a: Int @preset(value: 1) }"),
+            "I.a has @preset",
+        ),
+        (with("enum E { A @preset(value: 1) }"), "E.A has @preset"),
+        (with("type Query { a(x: Int @preset): Int }"), "no value"),
+        (
+            with("type Query { a(x: Int @preset(val: 1)): Int }"),
+            "\"val\"",
+        ),
+        (
+            with(r#"type Query { a(x: Int @preset(value: 1, static: "SECRET")): Int }"#),
+            "static",
+        ),
+        (
+            with("type Query { a(x: Int @preset(value: 1) @preset(value: 2)): Int }"),
+            "@preset twice",
+        ),
+        (with(fine).role_schema("user", fine), "given two"),
+        (with(fine).roles(["user"]), "by `roles`"),
+        (with(fine).role_schema("admin", fine), "administrator"),
+        (with(fine).role_schema(" ", fine), "empty name"),
+    ] {
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        let refused = RemoteSchemas::new([config]).err().expect(said).to_string();
+        assert!(refused.contains(said), "{said}: {refused}");
+        assert!(!refused.contains("SECRET"), "{refused}");
+    }
+    RemoteSchemas::new([with(fine)]).unwrap();
+}
+
+/// An object's field can be asked for through its interface, so a preset on
+/// one alone would keep nothing from anybody.
+#[tokio::test]
+async fn an_interface_does_not_get_around_a_preset() {
+    let nn = |ty: Value| json!({"kind": "NON_NULL", "ofType": ty});
+    let mut posts = field("posts", named("SCALAR", "Int"));
+    posts["args"] = json!([{"name": "by", "type": named("SCALAR", "ID")}]);
+    let types = json!([
+        object("Query", json!([field("node", nn(named("INTERFACE", "Node")))])),
+        {"kind": "INTERFACE", "name": "Node", "possibleTypes": [{"name": "A"}],
+         "fields": [posts]},
+        {"kind": "OBJECT", "name": "A", "interfaces": [{"name": "Node"}], "fields": [posts]},
+    ]);
+    let schema =
+        json!({"data": {"__schema": {"queryType": {"name": "Query"}, "types": types}}}).to_string();
+    let load = |interface: &'static str, object: &'static str| {
+        let schema = schema.clone();
+        async move {
+            let url = stub::scripted(vec![(200, vec![], schema)]).await;
+            let sdl = format!(
+                "type Query {{ node: Node! }} interface Node {{ {interface} }}
+                 type A implements Node {{ {object} }}"
+            );
+            let config = RemoteSchema::new("r", url).role_schema("reader", sdl);
+            let plugin = RemoteSchemas::new([config]).unwrap();
+            plugin.load().await.err().map(|e| e.to_string())
+        }
+    };
+    const PRESET: &str = "posts(by: ID @preset(value: \"x-hasura-user-id\")): Int";
+    assert_eq!(load(PRESET, PRESET).await, None);
+    for (interface, object, said) in [
+        ("posts(by: ID): Int", PRESET, "does not take \"by\""),
+        ("posts: Int", PRESET, "same presets"),
+        (PRESET, "posts(by: ID): Int", "same presets"),
+        (
+            PRESET,
+            "posts(by: ID @preset(value: \"1\")): Int",
+            "same presets",
+        ),
+        ("posts(by: ID): Int", "posts: Int", "does not take \"by\""),
+    ] {
+        let refused = load(interface, object).await.unwrap_or_default();
+        assert!(refused.contains(said), "{interface} / {object}: {refused}");
+    }
+}
+
+/// From the metadata a Hasura exports to the answer.
+#[tokio::test]
+async fn a_remote_read_from_hasura_metadata_is_served_by_its_permissions() {
+    let remote = stub::start().await;
+    let metadata = json!({"version": 3, "sources": [], "remote_schemas": [{
+        "name": "stub",
+        "definition": {
+            "url": remote.url, "timeout_seconds": 60,
+            "customization": {"type_names": {"prefix": "S_"}}
+        },
+        "permissions": [{"role": "reader", "definition": {"schema":
+            "schema { query: Upstream }\n\
+             type Upstream { user(id: ID! @preset(value: \"x-hasura-user-id\")): User }\n\
+             type User { id: ID! }"}}]
+    }]});
+    let read = RemoteSchema::from_hasura_metadata(&metadata).unwrap();
+    let gateway = Gateway::with(read.remotes).await;
+    let answer = gateway
+        .ask_with(
+            Some("reader"),
+            &[("user_id", "3")],
+            "{ user { __typename id } }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        json!({"data": {"user": {"__typename": "S_User", "id": "3"}}})
+    );
+    let answer = gateway
+        .ask_as(Some("other"), r#"{ user(id: "1") { id } }"#, json!({}))
+        .await;
+    assert!(answer["refused"].is_string(), "{answer}");
 }
 
 /// The configured headers and nothing about the caller.

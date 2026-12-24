@@ -1,6 +1,7 @@
 //! What a remote schema is.
 
 use crate::introspection::is_name;
+use crate::subset;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Url;
 use std::collections::BTreeSet;
@@ -50,6 +51,17 @@ impl fmt::Debug for Source {
     }
 }
 
+/// A role's schema as it was given. Not shown, since a preset in it may be a
+/// credential for the remote.
+#[derive(Clone)]
+pub(crate) struct Sdl(pub(crate) String);
+
+impl fmt::Debug for Sdl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<given>")
+    }
+}
+
 /// Another GraphQL server, and how its fields are added to this one's.
 ///
 /// ```
@@ -77,6 +89,8 @@ pub struct RemoteSchema {
     pub(crate) type_suffix: String,
     pub(crate) namespace: Option<String>,
     pub(crate) roles: BTreeSet<String>,
+    /// A list, so that a role given two is found rather than given the last.
+    pub(crate) role_schemas: Vec<(String, Sdl)>,
     pub(crate) public: bool,
     pub(crate) optional: bool,
 }
@@ -104,6 +118,7 @@ impl RemoteSchema {
             type_suffix: String::new(),
             namespace: None,
             roles: BTreeSet::new(),
+            role_schemas: Vec::new(),
             public: false,
             optional: false,
         }
@@ -174,9 +189,49 @@ impl RemoteSchema {
         self
     }
 
+    /// Let one role use part of the remote: what `sdl` declares and nothing
+    /// else. Hasura's `add_remote_schema_permissions`.
+    ///
+    /// `sdl` is a GraphQL schema in the remote's own names, whatever the
+    /// [prefix](Self::type_prefix) or [namespace](Self::namespace) here. Each
+    /// type, field, argument and enum value in it has to be the remote's, with
+    /// the same type. An argument may have `@preset(value: ...)`, which takes
+    /// it from the role and sends the value, or the session variable it names.
+    ///
+    /// ```
+    /// # use postrust_remote_schema::{RemoteSchema, RemoteSchemas};
+    /// let billing = RemoteSchema::new("billing", "https://billing.example.com/graphql")
+    ///     .role_schema("customer", r#"
+    ///         type Query {
+    ///             invoices(customer: ID! @preset(value: "x-hasura-user-id")): [Invoice!]!
+    ///         }
+    ///         type Invoice { id: ID! due: String }
+    ///     "#);
+    /// RemoteSchemas::new([billing])?;
+    /// # Ok::<(), postrust_remote_schema::ConfigError>(())
+    /// ```
+    ///
+    /// The role gets this part and no more even where the remote is
+    /// [`public`](Self::public). Naming it in [`roles`](Self::roles) as well is
+    /// refused, as is a schema for the administrator, who has everything.
+    ///
+    /// A schema that does not parse is refused by
+    /// [`RemoteSchemas::new`](crate::RemoteSchemas::new). One that does not fit
+    /// the remote stops the start or, with
+    /// [`start_without_it`](Self::start_without_it), leaves the role with
+    /// nothing of this remote. It never gets the whole instead.
+    ///
+    /// This needs a permission document that names the role: without one there
+    /// is a single schema for everybody, and the role is refused.
+    pub fn role_schema(mut self, role: impl Into<String>, sdl: impl Into<String>) -> Self {
+        self.role_schemas.push((role.into(), Sdl(sdl.into())));
+        self
+    }
+
     /// Let everyone use every field of the remote: each role the permission
     /// document names and, on a server with no such document, every caller,
-    /// an anonymous one included.
+    /// an anonymous one included. A role with a
+    /// [`role_schema`](Self::role_schema) still has only that.
     pub fn public(mut self) -> Self {
         self.public = true;
         self
@@ -193,21 +248,34 @@ impl RemoteSchema {
         self
     }
 
-    /// Whether the schema built for `scope` gets the remote's fields.
-    pub(crate) fn in_scope(&self, scope: Option<&str>) -> bool {
+    /// Whether `role` was given part of the remote.
+    pub(crate) fn has_part(&self, role: &str) -> bool {
+        self.role_schemas.iter().any(|(given, _)| given == role)
+    }
+
+    /// Whether the schema built for `scope` gets every field of the remote.
+    pub(crate) fn whole_in_scope(&self, scope: Option<&str>) -> bool {
         match scope {
             None => true,
-            Some(role) => self.public || self.roles.contains(role),
+            Some(role) => !self.has_part(role) && (self.public || self.roles.contains(role)),
         }
     }
 
-    /// Whether a caller speaking as `role` may use the remote's fields.
+    /// Whether a caller speaking as `role` may use the remote's fields as they
+    /// are in the whole schema, or in the part that is `part_of` a role's.
     ///
     /// Asked for each request as well as for each schema, because the
     /// unrestricted schema answers *everyone* on a server with no permission
     /// document. There the fields can be seen by all, and used only by those
-    /// this lets through.
-    pub(crate) fn allows(&self, role: Option<&str>) -> bool {
+    /// this lets through. A role with a part of its own is not among them: the
+    /// schema it was validated against there is the whole.
+    pub(crate) fn allows(&self, role: Option<&str>, part_of: Option<&str>) -> bool {
+        if part_of.is_some() {
+            return role == part_of;
+        }
+        if role.is_some_and(|role| self.has_part(role)) {
+            return false;
+        }
         self.public
             || role.is_some_and(|role| {
                 role == postrust_auth::hasura::ADMIN_ROLE || self.roles.contains(role)
@@ -250,6 +318,27 @@ impl RemoteSchema {
         }
         if self.roles.iter().any(|role| role.trim().is_empty()) {
             return Err(invalid("a role has an empty name"));
+        }
+        let mut seen = BTreeSet::new();
+        for (role, sdl) in &self.role_schemas {
+            let refused = |reason: String| ConfigError::RoleSchema {
+                remote: remote(),
+                role: role.clone(),
+                reason,
+            };
+            let reason = if role.trim().is_empty() {
+                "the role has an empty name"
+            } else if role == postrust_auth::hasura::ADMIN_ROLE {
+                "an administrator has the whole remote"
+            } else if self.roles.contains(role) {
+                "the role is also given the whole remote, by `roles`"
+            } else if !seen.insert(role) {
+                "the role is given two"
+            } else {
+                subset::parse(&sdl.0).map_err(refused)?;
+                continue;
+            };
+            return Err(refused(reason.to_string()));
         }
 
         let url = self.url.read(&self.name)?;
@@ -345,6 +434,17 @@ pub enum ConfigError {
     Invalid {
         /// The remote.
         remote: String,
+        /// What is wrong.
+        reason: String,
+    },
+
+    /// A role's schema that is not one, whatever the remote has.
+    #[error("the schema for role {role:?} of remote schema {remote:?} is not usable: {reason}")]
+    RoleSchema {
+        /// The remote.
+        remote: String,
+        /// The role.
+        role: String,
         /// What is wrong.
         reason: String,
     },

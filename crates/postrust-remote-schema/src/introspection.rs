@@ -7,6 +7,7 @@
 //! to be there, and nothing may be declared twice.
 
 use crate::config::RemoteSchema;
+use crate::preset::Preset;
 use indexmap::{IndexMap, IndexSet};
 use postrust_server::graphql::async_graphql::dynamic::TypeRef;
 use postrust_server::graphql::async_graphql::parser::parse_query;
@@ -46,7 +47,7 @@ fragment TypeRef on __Type {
 
 /// The scalars every GraphQL server has, which are never renamed and never
 /// registered.
-const BUILT_IN: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+pub(crate) const BUILT_IN: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
 /// How deep a default value may nest. The parser recurses, and running out of
 /// stack ends the process.
@@ -127,16 +128,19 @@ struct RawTypeRef {
 }
 
 /// A remote's schema under the remote's own names, and what each type is
-/// called here.
+/// called here: all of it, or the part one role was given.
 #[derive(Debug)]
 pub(crate) struct Model {
-    /// Every type the roots reach, and no other.
+    /// Every type declared. Those the roots do not reach are kept because a
+    /// role's schema may declare them too, and is checked against these.
     types: IndexMap<String, TypeDef>,
     pub(crate) query: String,
     pub(crate) mutation: Option<String>,
-    pub(crate) has_subscriptions: bool,
-    /// The types to register: all of `types`, less the roots where nothing
-    /// refers to them.
+    pub(crate) subscription: Option<String>,
+    /// The role whose part this is, or `None` for the whole.
+    pub(crate) role: Option<String>,
+    /// The types to register: those the roots reach, less the roots where
+    /// nothing refers to them.
     pub(crate) registered: IndexSet<String>,
     local: HashMap<String, String>,
     remote: HashMap<String, String>,
@@ -174,6 +178,9 @@ pub(crate) enum Kind {
 pub(crate) struct FieldDef {
     pub(crate) description: Option<String>,
     pub(crate) args: IndexMap<String, InputDef>,
+    /// Arguments the client does not have and the remote is always sent. Not
+    /// in `args`. Only a role's part of a schema has any.
+    pub(crate) presets: IndexMap<String, Preset>,
     pub(crate) ty: TypeRef,
     pub(crate) deprecated: Deprecated,
 }
@@ -314,6 +321,7 @@ fn fields(owner: &str, raw: Option<Vec<RawField>>) -> Result<IndexMap<String, Fi
         let def = FieldDef {
             description: field.description,
             args,
+            presets: IndexMap::new(),
             ty: type_ref(field.ty)?,
             deprecated: deprecated(field.is_deprecated, field.deprecation_reason),
         };
@@ -441,16 +449,52 @@ impl Model {
             }
             local.insert(name.clone(), here);
         }
-        types.retain(|name, _| registered.contains(name) || roots.contains(&name));
-
         Ok(Model {
             types,
-            has_subscriptions: subscription.is_some(),
             query: query.clone(),
             mutation: mutation.clone(),
+            subscription: subscription.clone(),
+            role: None,
             registered,
             local,
             remote: original,
+        })
+    }
+
+    /// The part of this schema that is `types`, for `role`. Each of them is
+    /// already known to be in this one, with `query` and `mutation`; what is
+    /// checked is that they refer to nothing outside themselves.
+    ///
+    /// Types are called here what they are in the whole schema.
+    pub(crate) fn part(
+        &self,
+        role: &str,
+        types: IndexMap<String, TypeDef>,
+        has_mutation: bool,
+        is_namespaced: bool,
+    ) -> Result<Self, String> {
+        let query = self.query.clone();
+        let mutation = self.mutation.clone().filter(|_| has_mutation);
+        let roots: Vec<&String> = std::iter::once(&query).chain(&mutation).collect();
+        let referenced = reach(&types, &roots)?;
+        let registered: IndexSet<String> = types
+            .keys()
+            .filter(|name| referenced.contains(*name) || (is_namespaced && roots.contains(name)))
+            .cloned()
+            .collect();
+        let remote = registered
+            .iter()
+            .map(|name| (self.local_name(name).to_string(), name.clone()))
+            .collect();
+        Ok(Model {
+            types,
+            query: query.clone(),
+            mutation: mutation.clone(),
+            subscription: None,
+            role: Some(role.to_string()),
+            registered,
+            local: self.local.clone(),
+            remote,
         })
     }
 

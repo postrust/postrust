@@ -34,14 +34,16 @@ pub(crate) fn root<'a>(
         let error = |code, message: String| error(code, &ctx, message);
 
         let caller = ctx.data_opt::<GraphQLContext>();
-        if !remote
-            .config
-            .allows(caller.and_then(|caller| caller.hasura_role.as_deref()))
-        {
-            return Err(error(
-                "access-denied",
-                format!("remote schema {:?} is not open to this role", remote.name()),
-            ));
+        let role = caller.and_then(|caller| caller.hasura_role.as_deref());
+        if !remote.config.allows(role, model.role.as_deref()) {
+            let mut message = format!("remote schema {:?} is not open to this role", remote.name());
+            if role.is_some_and(|role| remote.config.has_part(role)) {
+                message.push_str(
+                    " here: it may use a part of it, which takes a permission document that \
+                     names the role",
+                );
+            }
+            return Err(error("access-denied", message));
         }
 
         let env = ctx.query_env;
@@ -62,6 +64,7 @@ pub(crate) fn root<'a>(
             fragments: &env.fragments,
             definitions: &env.operation.node.variable_definitions,
             variables: &env.variables,
+            session: caller.map_or(Json::Null, GraphQLContext::hasura_session),
         };
         let outgoing =
             document::outgoing(&model, &given, &ctx.item.node, ty.is_none()).map_err(|e| {
@@ -246,7 +249,11 @@ fn convert<'j, 'v>(
     match model.get(name).map(|ty| &ty.kind) {
         // The built-in scalars are not in the model.
         None | Some(Kind::Scalar) => Ok(Some(FieldValue::value(document::from_json(json)))),
-        Some(Kind::Enum { .. }) => match json {
+        Some(Kind::Enum { values }) => match json {
+            // Which one is not said: it may be one this role does not have.
+            Json::String(value) if !values.contains_key(value) => {
+                Err("is a value its enum does not have".to_string())
+            }
             Json::String(value) => Ok(Some(FieldValue::value(ConstValue::Enum(Name::new(value))))),
             _ => Err("is not an enum value, against its type".to_string()),
         },

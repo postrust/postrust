@@ -124,6 +124,45 @@ async fn the_server_serves_a_remote_to_an_administrator_and_a_listed_role() {
     assert_eq!(renamed, json!({"data": {"rename": {"name": "n"}}}));
 }
 
+/// The session variable of a request, by way of the server's own headers, in a
+/// preset: `ask` sends `x-hasura-user-id: 42`.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn the_server_serves_a_role_its_part_of_a_remote() {
+    let remote = stub::start().await;
+    let config = RemoteSchema::new("stub", &remote.url).role_schema(
+        "reader",
+        r#"schema { query: Upstream }
+           type Upstream {
+               user(id: ID! @preset(value: "x-hasura-user-id")): User
+               echo(text: String @preset(value: "x-hasura-org-id")): Json
+           }
+           type User { name: String }
+           scalar Json"#,
+    );
+    let app = build(config, Host::LAMBDA, |_| {}).await.unwrap();
+    assert_eq!(
+        ask(&app, Some("reader"), "{ user { name } }").await,
+        json!({"data": {"user": {"name": "user 42"}}})
+    );
+    assert_eq!(
+        ask(&app, None, r#"{ user(id: "1") { id } numbers }"#).await["data"]["user"],
+        json!({"id": "1"})
+    );
+    remote.received();
+    for (role, query) in [
+        ("reader", "{ echo }"),
+        ("reader", "{ numbers }"),
+        ("reader", "{ user { id } }"),
+        ("reader", r#"{ user(id: "1") { name } }"#),
+        ("other", "{ numbers }"),
+    ] {
+        let answer = ask(&app, Some(role), query).await;
+        assert!(answer["errors"].is_array(), "{role}: {query}: {answer}");
+    }
+    assert!(remote.received().is_empty());
+}
+
 #[tokio::test]
 #[ignore = "needs DATABASE_URL"]
 async fn an_unreachable_remote_stops_the_start_and_is_named() {

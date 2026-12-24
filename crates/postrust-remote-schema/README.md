@@ -53,15 +53,16 @@ query ($id: ID!) {
 | `max_response_bytes` | 16 MiB | A larger answer is dropped and the field fails |
 | `type_prefix`, `type_suffix` | none | Put around the name of each of the remote's types |
 | `namespace` | none | One field that holds the remote's root fields |
-| `roles` | none | Hasura roles that may use the remote, beside an administrator |
-| `public` | off | Everyone may |
+| `roles` | none | Hasura roles that may use all of the remote, beside an administrator |
+| `role_schema` | none | Part of the remote for one role, see [below](#part-of-a-remote-for-a-role) |
+| `public` | off | Everyone may use all of it, except a role with a `role_schema` |
 | `start_without_it` | off | Start even if the remote cannot be introspected |
 
 A remote is introspected once, at start-up. A change to its schema is seen on a restart.
 
 ### Names
 
-A remote cannot replace anything of yours. If one of its types or root fields has a name your schema already has, the schema is not built, and the error in the log names the remotes and says to use a prefix or a namespace. **Look for that error after adding a remote:** a clash in the administrator's schema leaves the server running with no GraphQL at all, and one in a role's schema leaves that role with nothing. Two remotes that clash with each other are refused at start-up.
+A remote cannot replace anything of yours. If one of its types or root fields has a name your schema already has, the schema is not built, and the error in the log names the remotes and says to use a prefix or a namespace. A clash in the administrator's schema stops the server from starting; if it first appears on a schema reload (a remote that was away at start-up), the previous schema stays in service and the error is in the log. **Look for the error after adding a remote all the same:** a clash in one role's schema leaves that role with nothing. Two remotes that clash with each other are refused at start-up.
 
 The names are Hasura's. The built-in scalars are never renamed. The root types keep their names whatever the prefix, except under a namespace, where `Query` becomes `billingQuery`. `__typename` gives the name a type has here.
 
@@ -71,12 +72,91 @@ By default the server does not start, and the error names the remote. With `star
 
 A remote that goes down later fails the fields that need it, and with them the operation: this server answers an operation that has an error with no data, as Hasura does.
 
+## Part of a remote for a role
+
+`role_schema(role, sdl)` is Hasura's `add_remote_schema_permissions`: a GraphQL schema that is a subset of the remote's, in the remote's own names whatever the prefix or namespace here.
+
+```rust,no_run
+# use postrust_remote_schema::RemoteSchema;
+RemoteSchema::new("billing", "https://billing.example.com/graphql")
+    .type_prefix("Billing_")
+    .role_schema("customer", r#"
+        schema { query: Query }
+        type Query {
+            invoices(customer: ID! @preset(value: "x-hasura-user-id"), status: Status): [Invoice!]!
+        }
+        type Invoice { id: ID! due: String }
+        enum Status { OPEN PAID }
+    "#);
+```
+
+The role's schema is made of these types, fields, arguments, input fields and enum values and has no others. The query sent to the remote is written from the same subset. An administrator still has everything.
+
+**Who has what.** A role with a `role_schema` has exactly that, even on a `public` remote. Naming the role in `roles` too, giving it two schemas, or giving one to `admin` is refused at start-up. On a server with **no permission document** there is one schema for everybody and it is the whole one, so a role with a `role_schema` is refused there. The document has to name the role.
+
+**A subset that does not fit** never becomes the whole. One that does not parse, or has a directive that is not supported, always stops the start. One that does not match the remote stops the start too, and the error names the remote, the role and the place. With `start_without_it` that role gets nothing from the remote, an error is logged, and other roles are served. It is looked at again on a restart.
+
+What has to hold:
+
+- Every type, field, argument, input field, enum value, union member and implemented interface is the remote's, with exactly the same type (`ID` for `ID!` is refused).
+- Every type referred to is declared, custom scalars included. The built-in ones need not be.
+- The query root is there. A mutation root, and a query root not called `Query`, has to be named in a `schema { ... }` block. A `type Mutation` without one, which Hasura passes over, is refused.
+- A non-null argument or input field is not left out, even if the remote has a default for it. A nullable one may be.
+- A default is the remote's own, or not written. (Hasura does not let it be left out.)
+- An object has every field and argument that its interfaces in the subset have, with the same presets. Otherwise one could be used to get around the other.
+
+If the remote answers with something outside the subset, an enum value or an object of another type, the field fails, and the error does not say what it was.
+
+### Presets
+
+`@preset(value: ...)` on an argument takes it from the role and always sends the value.
+
+- A string that starts with `x-hasura-`, in any case, is the caller's session variable, also inside an object or a list. It is turned into the type needed: `Int`, `Float`, `Boolean` (`true` or `false`), an enum value, or text for anything else.
+- **A caller without the variable is refused**, before anything is sent, and so is one whose variable is not of the type. It is never sent as null.
+- `static: true` makes such a string ordinary text.
+- The value is checked at start-up against the types in the role's schema, which has to declare them: an enum value the role does not have cannot be preset, nor come from a session variable. A session variable cannot be a whole list, and a scalar of the remote's own cannot be preset to an object or a list.
+
+`@preset` on a field of an **input object** is refused, though Hasura has it: a client that leaves the object out would leave the preset out too. Preset the whole argument instead. Any directive but `@preset`, `@deprecated` and `@specifiedBy` is refused, since it may be a misspelt `@preset`, and so is `extend`.
+
+The rules were checked against the source of Hasura 2.36 (`RemoteSchema/SchemaCache/Permission.hs`). Stricter than it, on purpose: presets on input objects, the directives and `extend`, the checks between an object and its interfaces, `type Mutation` without a `schema` block, and the errors for an answer outside the subset.
+
+## From Hasura metadata
+
+`RemoteSchema::from_hasura_metadata` reads the `remote_schemas` of an exported metadata document (versions 1 to 3, as `serde_json::Value`), or that list alone, permissions included.
+
+```rust,no_run
+# use postrust_remote_schema::{RemoteSchema, RemoteSchemas};
+# fn run() -> anyhow::Result<()> {
+let metadata = serde_json::from_str(&std::fs::read_to_string("metadata.json")?)?;
+let read = RemoteSchema::from_hasura_metadata(&metadata)?;
+for ignored in &read.ignored {
+    eprintln!("{ignored}");
+}
+let plugin = RemoteSchemas::new(read.remotes)?;
+# let _ = plugin;
+# Ok(())
+# }
+```
+
+What would give a caller more than in Hasura, or a client a wrong answer, is an error that names each remote and the key, and nothing is loaded. What could only give less is listed in `ignored`.
+
+| | |
+|---|---|
+| Read | `name`, `url`, `url_from_env`, `headers`, `timeout_seconds`, `root_fields_namespace`, `type_names.prefix` and `.suffix`, `permissions` |
+| Refused | `forward_client_headers: true`, `type_names.mapping`, `field_names`, a `{{...}}` template, a key that is not known, an `x-hasura-admin-secret` header with no `x-hasura-role` |
+| Ignored and listed | `remote_relationships`, and that session variables are not sent to the remote |
+
+- **`forward_client_headers`** is refused when on, because a remote that decides by the client's token would answer everyone as this server. Turn it off in the metadata if the remote does not look at them.
+- **Session variables.** Hasura sends them to every remote as `x-hasura-*` headers, and this crate does not. A remote that is itself a Hasura, reached with its admin secret, would answer everyone as its administrator, which is why that is refused. Any other remote that decides by them has to be checked by you: `ignored` says so for each.
+- **A remote with no `permissions`** is for administrators only. Hasura gives it to every role unless `HASURA_GRAPHQL_ENABLE_REMOTE_SCHEMA_PERMISSIONS` is on, which the metadata does not say. Call `roles` or `public` on it for that.
+- Relationships from tables to a remote, under `sources`, are not read or reported.
+
 ## Security
 
 - **Where requests go** is your configuration and nothing else. No part of a query reaches the URL. Redirects are not followed. A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
-- **Who may use a remote**: an administrator and the roles you list. Other roles' schemas do not have the fields at all. It is all or nothing: a listed role can use every query and mutation of the remote.
+- **Who may use a remote**: an administrator and the roles you list. Other roles' schemas do not have the fields at all. A listed role can use every query and mutation of the remote, and a role with a `role_schema` what is in that.
 - **On a server with no permission document** there is one schema for everybody, so everybody can *see* a remote's fields in introspection. Using one is still refused, before anything is sent, unless the caller is known as an administrator or as a listed role. `public()` lifts that.
-- **What a remote is told about the caller**: nothing. No client header and no session variable is forwarded, so the remote sees every request as this server's, with the headers you configured. If the remote decides anything by who is asking, it cannot do so here; give the remote only to roles that may see all of it.
+- **What a remote is told about the caller**: nothing. No client header is forwarded, and no session variable but in a preset, so the remote sees every request as this server's, with the headers you configured. If the remote decides anything by who is asking, it cannot do so here; give the remote only to roles that may see all of it, or a `role_schema` with presets.
 - **Limits**: the timeout and the size limit above.
 - **Logs and errors** never hold a URL or a header's value. What a remote says in its own `errors` is passed to the client as it is.
 - **The remote's schema** is checked before it is used: every name has to be a GraphQL name, everything referred to has to exist, and nothing may be declared twice.
@@ -91,10 +171,11 @@ A mutation field selected twice under one name in one operation is refused, beca
 
 - Subscriptions. A remote's subscription root is left out.
 - Remote relationships, in either direction.
-- Part of a remote for a role (Hasura's SDL in `add_remote_schema_permissions`), and presets. An inherited role has to be listed itself.
-- Forwarding client headers or session variables, and passing on `Set-Cookie`.
+- An inherited role having what its roles have. It has to be listed, or given a `role_schema`, itself.
+- `@preset` on a field of an input object.
+- Forwarding client headers, or session variables as headers, and passing on `Set-Cookie`.
 - Renaming single types or fields (`mapping`, `field_names`).
-- Reading remote schemas from Hasura metadata, and reloading one without a restart.
+- Reloading a remote's schema without a restart.
 - Sending several root fields of one remote in one request. Each is a request of its own, except under a namespace, which is one request.
 - File uploads, and directives other than `@include` and `@skip`, which are not sent on.
 

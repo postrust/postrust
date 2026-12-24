@@ -10,6 +10,7 @@
 use crate::introspection::{Kind, Model};
 use async_graphql_value::Value;
 use indexmap::IndexSet;
+use postrust_server::graphql::async_graphql::dynamic::TypeRef;
 use postrust_server::graphql::async_graphql::parser::types::{
     BaseType, Field, FragmentDefinition, OperationType, Selection, SelectionSet, Type,
     VariableDefinition,
@@ -33,6 +34,9 @@ pub(crate) struct Operation<'a> {
     pub(crate) fragments: &'a HashMap<Name, Positioned<FragmentDefinition>>,
     pub(crate) definitions: &'a [Positioned<VariableDefinition>],
     pub(crate) variables: &'a Variables,
+    /// The caller's session variables by the names they arrive as, for
+    /// presets.
+    pub(crate) session: Json,
 }
 
 /// What to send.
@@ -60,6 +64,7 @@ pub(crate) fn outgoing(
     };
     let mut writer = Writer {
         model,
+        operation,
         out: String::new(),
         variables: IndexSet::new(),
         fragments: IndexSet::new(),
@@ -97,18 +102,19 @@ pub(crate) fn outgoing(
             .map(|definition| &definition.node)
             .find(|definition| definition.name.node == *name)
             .ok_or_else(|| format!("variable ${name} is not defined"))?;
-        let mut text = format!(
-            "${name}: {}",
-            variable_type(model, &definition.var_type.node, name)?
-        );
+        let ty = remote_type(model, &definition.var_type.node, name)?;
+        let mut text = format!("${name}: {ty}");
         if let Some(default) = &definition.default_value {
+            let default = default.node.clone().into_value();
+            known(model, operation, &ty, &default)?;
             text.push_str(" = ");
-            value(&default.node.clone().into_value(), &mut text, &mut |_| {})?;
+            value(&default, &mut text, &mut |_| {})?;
         }
         definitions.push(text);
         // One the client left out is left out here too: absent and null are
         // different things to give an argument.
         if let Some(given) = operation.variables.get(name) {
+            known(model, operation, &ty, &given.clone().into_value())?;
             variables.insert(name.to_string(), to_json(given)?);
         }
     }
@@ -123,27 +129,101 @@ pub(crate) fn outgoing(
 }
 
 /// A variable's type as the remote knows it.
-fn variable_type(model: &Model, ty: &Type, variable: &str) -> Result<String, String> {
+fn remote_type(model: &Model, ty: &Type, variable: &str) -> Result<TypeRef, String> {
     let base = match &ty.base {
-        BaseType::Named(name) => model
-            .remote_name(name)
-            .ok_or_else(|| {
-                format!(
-                    "variable ${variable} is declared as {name}, which is not a type of the \
-                     remote schema"
-                )
-            })?
-            .to_string(),
-        BaseType::List(inner) => format!("[{}]", variable_type(model, inner, variable)?),
+        BaseType::Named(name) => TypeRef::named(model.remote_name(name).ok_or_else(|| {
+            format!(
+                "variable ${variable} is declared as {name}, which is not a type of the remote \
+                 schema"
+            )
+        })?),
+        BaseType::List(inner) => TypeRef::List(Box::new(remote_type(model, inner, variable)?)),
     };
     Ok(match ty.nullable {
         true => base,
-        false => format!("{base}!"),
+        false => TypeRef::NonNull(Box::new(base)),
     })
+}
+
+/// Refuse a value that names an input field or an enum value `model` does not
+/// have at `ty`.
+///
+/// Validation refuses these before a resolver runs, so this is not expected to
+/// find one. It is here because the model may be a role's part of the remote,
+/// and that the query stays within it should not rest on two validators in
+/// other crates: async-graphql's own passes over an argument altogether when a
+/// variable inside it was not given, and it is the server's that catches it.
+/// What else can be wrong with a value is left to them.
+fn known(
+    model: &Model,
+    operation: &Operation<'_>,
+    ty: &TypeRef,
+    value: &Value,
+) -> Result<(), String> {
+    let name = match (ty, value) {
+        (_, Value::Null) => return Ok(()),
+        (TypeRef::NonNull(ty), _) => return known(model, operation, ty, value),
+        (TypeRef::List(ty), Value::List(items)) => {
+            return items
+                .iter()
+                .try_for_each(|item| known(model, operation, ty, item));
+        }
+        // One value stands for a list of it.
+        (TypeRef::List(ty), _) => return known(model, operation, ty, value),
+        (TypeRef::Named(name), _) => name.as_ref(),
+    };
+    let here = model.local_name(name);
+    let mismatch = || format!("a value given for {here} is not one");
+    match (model.get(name).map(|ty| &ty.kind), value) {
+        // Its own value is checked against the type it is declared with, so
+        // that has to be this one.
+        (Some(Kind::Enum { .. } | Kind::Input { .. }), Value::Variable(variable)) => {
+            let declared = operation
+                .definitions
+                .iter()
+                .find(|definition| definition.node.name.node == *variable)
+                .ok_or_else(|| format!("variable ${variable} is not defined"))?;
+            match remote_type(model, &declared.node.var_type.node, variable)?.type_name() == name {
+                true => Ok(()),
+                false => Err(format!("variable ${variable} is not declared as {here}")),
+            }
+        }
+        (Some(Kind::Enum { values }), Value::Enum(given)) => match values.contains_key(&**given) {
+            true => Ok(()),
+            false => Err(format!("{here} has no value \"{given}\"")),
+        },
+        (Some(Kind::Enum { values }), Value::String(given)) => match values.contains_key(given) {
+            true => Ok(()),
+            false => Err(format!("{here} has no value {given:?}")),
+        },
+        (Some(Kind::Input { fields }), Value::Object(given)) => {
+            given.iter().try_for_each(|(field, value)| {
+                let def = fields
+                    .get(&**field)
+                    .ok_or_else(|| format!("{here} has no field \"{field}\""))?;
+                known(model, operation, &def.ty, value)
+            })
+        }
+        (Some(Kind::Enum { .. } | Kind::Input { .. }), _) => Err(mismatch()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `value`, a default, names only what `model` has at `ty`.
+pub(crate) fn has_default(model: &Model, ty: &TypeRef, value: &ConstValue) -> bool {
+    let nothing = Operation {
+        ty: OperationType::Query,
+        fragments: &HashMap::new(),
+        definitions: &[],
+        variables: &Variables::default(),
+        session: Json::Null,
+    };
+    known(model, &nothing, ty, &value.clone().into_value()).is_ok()
 }
 
 struct Writer<'a> {
     model: &'a Model,
+    operation: &'a Operation<'a>,
     out: String,
     variables: IndexSet<Name>,
     fragments: IndexSet<Name>,
@@ -171,15 +251,27 @@ impl Writer<'_> {
         // Of the directives, `@include` and `@skip` have been applied and
         // taken away. Any other is this server's, and not the remote's to
         // know.
-        if !field.arguments.is_empty() {
+        if !field.arguments.is_empty() || !def.presets.is_empty() {
             self.out.push('(');
             for (name, argument) in &field.arguments {
+                // A preset argument is not in `args`, so one given by the
+                // client is refused here too.
+                let arg = def.args.get(name.node.as_str()).ok_or_else(|| {
+                    format!("\"{}\" has no argument \"{}\"", field.name.node, name.node)
+                })?;
+                known(model, self.operation, &arg.ty, &argument.node)?;
                 self.out.push_str(&name.node);
                 self.out.push_str(": ");
                 let used = &mut self.variables;
                 value(&argument.node, &mut self.out, &mut |name| {
                     used.insert(name.clone());
                 })?;
+                self.out.push(' ');
+            }
+            for (name, preset) in &def.presets {
+                self.out.push_str(name);
+                self.out.push_str(": ");
+                preset.write(&self.operation.session, &mut self.out)?;
                 self.out.push(' ');
             }
             self.out.push(')');
@@ -259,7 +351,11 @@ impl Writer<'_> {
 }
 
 /// Write `value` as GraphQL, telling `used` of each variable in it.
-fn value(value_: &Value, out: &mut String, used: &mut impl FnMut(&Name)) -> Result<(), String> {
+pub(crate) fn value(
+    value_: &Value,
+    out: &mut String,
+    used: &mut impl FnMut(&Name),
+) -> Result<(), String> {
     match value_ {
         Value::Variable(name) => {
             used(name);

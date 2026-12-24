@@ -16,8 +16,11 @@ mod client;
 mod config;
 mod document;
 mod introspection;
+pub mod metadata;
 mod plugin;
+mod preset;
 mod resolve;
+mod subset;
 mod types;
 
 #[cfg(test)]
@@ -26,6 +29,7 @@ mod tests;
 pub use config::{
     ConfigError, RemoteSchema, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT, MAX_TIMEOUT,
 };
+pub use metadata::{HasuraRemoteSchemas, IgnoredSetting, MetadataError, RefusedRemote};
 pub use plugin::{RemoteSchemaError, RemoteSchemas};
 
 /// The README's example, compiled with the documentation tests.

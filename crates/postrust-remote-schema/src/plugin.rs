@@ -3,11 +3,11 @@
 use crate::client::{self, Endpoint, Failure};
 use crate::config::{ConfigError, RemoteSchema};
 use crate::introspection::{self, Model};
-use crate::types;
+use crate::{subset, types};
 use postrust_server::graphql::{SchemaExtender, SchemaExtension, Scope};
 use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -37,6 +37,20 @@ pub enum RemoteSchemaError {
         reason: String,
     },
 
+    /// The part of it given to a role is not a part of it.
+    #[error(
+        "the schema for role {role:?} does not fit remote schema {remote:?}, so the role cannot \
+         be served: {reason}"
+    )]
+    RoleSchema {
+        /// The remote.
+        remote: String,
+        /// The role.
+        role: String,
+        /// What does not fit.
+        reason: String,
+    },
+
     /// Two remotes have a name in common.
     #[error(
         "remote schemas {first:?} and {second:?} both have {name}; give one of them a type \
@@ -57,7 +71,14 @@ pub(crate) struct Remote {
     pub(crate) config: RemoteSchema,
     pub(crate) endpoint: Endpoint,
     /// Empty until the remote has been introspected.
-    model: OnceLock<Arc<Model>>,
+    served: OnceLock<Served>,
+}
+
+/// What a remote has, and what each role with a part of it has.
+struct Served {
+    whole: Arc<Model>,
+    /// A role whose schema did not fit is not here, and so has nothing.
+    parts: HashMap<String, Arc<Model>>,
 }
 
 impl Remote {
@@ -66,7 +87,7 @@ impl Remote {
     }
 
     /// Ask the remote for its schema and check it, without keeping it.
-    async fn introspect(self: &Arc<Self>) -> Result<Arc<Model>, RemoteSchemaError> {
+    async fn introspect(self: &Arc<Self>) -> Result<Served, RemoteSchemaError> {
         let unusable = |reason| RemoteSchemaError::Schema {
             remote: self.name().to_string(),
             reason,
@@ -88,7 +109,35 @@ impl Remote {
         let model = Model::read(Value::Object(data), &self.config).map_err(unusable)?;
         let model = Arc::new(model);
         types::check(self, &model).map_err(unusable)?;
-        Ok(model)
+
+        let mut parts = HashMap::new();
+        for (role, sdl) in &self.config.role_schemas {
+            let part = subset::part(&model, role, &sdl.0, self.config.namespace.is_some())
+                .map(Arc::new)
+                .and_then(|part| types::check(self, &part).map(|()| part));
+            match part {
+                Ok(part) => {
+                    parts.insert(role.clone(), part);
+                }
+                Err(reason) => {
+                    let e = RemoteSchemaError::RoleSchema {
+                        remote: self.name().to_string(),
+                        role: role.clone(),
+                        reason,
+                    };
+                    // One role's mistake does not take a remote that is
+                    // there from everyone else.
+                    if !self.config.optional {
+                        return Err(e);
+                    }
+                    tracing::error!("{e}. The role has nothing of this remote schema");
+                }
+            }
+        }
+        Ok(Served {
+            whole: model,
+            parts,
+        })
     }
 }
 
@@ -121,8 +170,9 @@ impl Remote {
 ///
 /// # Who may use a remote
 ///
-/// An administrator, and the roles given to [`RemoteSchema::roles`]. Nobody
-/// else, unless [`RemoteSchema::public`] says so.
+/// An administrator, and the roles given to [`RemoteSchema::roles`]. A role
+/// given a [`RemoteSchema::role_schema`] may use that part of it. Nobody else,
+/// unless [`RemoteSchema::public`] says so.
 ///
 /// On a server **with no permission document** everybody is answered from one
 /// schema, so everybody can *see* a remote's fields there. Using one still
@@ -150,7 +200,7 @@ impl RemoteSchemas {
                 Ok(Arc::new(Remote {
                     config,
                     endpoint,
-                    model: OnceLock::new(),
+                    served: OnceLock::new(),
                 }))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -180,7 +230,7 @@ impl RemoteSchemas {
         let answers = futures::future::join_all(asked).await;
         for (remote, answer) in remotes.all.iter().zip(answers) {
             match answer {
-                Ok(model) => remotes.add(remote, model)?,
+                Ok(served) => remotes.add(remote, served)?,
                 Err(e) if remote.config.optional => {
                     tracing::warn!("{e}. Starting without it");
                 }
@@ -206,7 +256,7 @@ impl RemoteSchemas {
             wait = (wait * 2).min(most);
             for remote in missing {
                 let added = match remote.introspect().await {
-                    Ok(model) => remotes.add(&remote, model),
+                    Ok(served) => remotes.add(&remote, served),
                     Err(e) => Err(e),
                 };
                 match added {
@@ -240,23 +290,25 @@ impl Remotes {
     pub(crate) fn missing(&self) -> Vec<Arc<Remote>> {
         self.all
             .iter()
-            .filter(|remote| remote.model.get().is_none())
+            .filter(|remote| remote.served.get().is_none())
             .cloned()
             .collect()
     }
 
     /// Keep what a remote answered, if it shares no name with another.
     ///
+    /// The whole is compared, which has every name a part of it has.
+    ///
     /// Compared here because an administrator's schema has every remote in it,
     /// so two that clash would leave the server with no GraphQL at all.
-    fn add(&self, remote: &Arc<Remote>, model: Arc<Model>) -> Result<(), RemoteSchemaError> {
+    fn add(&self, remote: &Arc<Remote>, served: Served) -> Result<(), RemoteSchemaError> {
         let _adding = self.adding.lock().unwrap_or_else(|e| e.into_inner());
-        let names: HashSet<String> = types::taken(remote, &model).into_iter().collect();
+        let names: HashSet<String> = types::taken(remote, &served.whole).into_iter().collect();
         for other in self.all.iter() {
-            let Some(theirs) = other.model.get() else {
+            let Some(theirs) = other.served.get() else {
                 continue;
             };
-            if let Some(name) = types::taken(other, theirs)
+            if let Some(name) = types::taken(other, &theirs.whole)
                 .into_iter()
                 .find(|name| names.contains(name))
             {
@@ -267,13 +319,13 @@ impl Remotes {
                 });
             }
         }
-        if model.has_subscriptions {
+        if served.whole.subscription.is_some() {
             tracing::info!(
                 "Remote schema {:?} has subscriptions, which are not served",
                 remote.name()
             );
         }
-        let _ = remote.model.set(model);
+        let _ = remote.served.set(served);
         Ok(())
     }
 }
@@ -285,8 +337,13 @@ impl SchemaExtension for Remotes {
 
     fn extend(&self, scope: Scope<'_>, schema: &mut SchemaExtender) -> Result<(), String> {
         for remote in self.all.iter() {
-            if let (true, Some(model)) = (remote.config.in_scope(scope.role), remote.model.get()) {
-                types::extend(remote, model, schema);
+            let Some(served) = remote.served.get() else {
+                continue;
+            };
+            if remote.config.whole_in_scope(scope.role) {
+                types::extend(remote, &served.whole, schema);
+            } else if let Some(part) = scope.role.and_then(|role| served.parts.get(role)) {
+                types::extend(remote, part, schema);
             }
         }
         Ok(())
