@@ -48,9 +48,12 @@
 //! The resolver is called once for each row. One that asks another service
 //! should gather the rows of a request and ask once.
 //!
-//! Subscriptions are not extended: there is no hook for the subscription root.
+//! A subscription root field is added with [`SubscriptionRootField`], where
+//! the server has subscriptions on; where it has not, such a field is left out.
 
-use async_graphql::dynamic::{Field, FieldFuture, ResolverContext, Type, TypeRef};
+use async_graphql::dynamic::{
+    Field, FieldFuture, ResolverContext, SubscriptionField, SubscriptionFieldFuture, Type, TypeRef,
+};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -111,6 +114,40 @@ impl RootField {
     /// Finish the field: its arguments, its description. The name stays what
     /// [`RootField::new`] was given.
     pub fn with(mut self, configure: impl FnOnce(Field) -> Field) -> Self {
+        self.field = configure(self.field);
+        self
+    }
+}
+
+/// A field for the subscription root: [`RootField`], answered by a stream.
+///
+/// The stream is the extension's own. It is ended with the connection, when
+/// the caller's token expires and when the metadata changes, as a table's
+/// is; what it yields in between, and how often it looks, is up to the
+/// resolver.
+pub struct SubscriptionRootField {
+    name: String,
+    field: SubscriptionField,
+}
+
+impl SubscriptionRootField {
+    /// A field called `name`, of type `ty`, whose values `resolver_fn`
+    /// streams. As [`SubscriptionField::new`].
+    pub fn new<N, T, F>(name: N, ty: T, resolver_fn: F) -> Self
+    where
+        N: Into<String>,
+        T: Into<TypeRef>,
+        F: for<'a> Fn(ResolverContext<'a>) -> SubscriptionFieldFuture<'a> + Send + Sync + 'static,
+    {
+        let name = name.into();
+        SubscriptionRootField {
+            field: SubscriptionField::new(name.clone(), ty, resolver_fn),
+            name,
+        }
+    }
+
+    /// Finish the field: its arguments, its description.
+    pub fn with(mut self, configure: impl FnOnce(SubscriptionField) -> SubscriptionField) -> Self {
         self.field = configure(self.field);
         self
     }
@@ -237,6 +274,7 @@ impl TableField {
 pub struct SchemaExtender {
     pub(crate) query: Vec<RootField>,
     pub(crate) mutation: Vec<RootField>,
+    pub(crate) subscription: Vec<SubscriptionRootField>,
     pub(crate) types: Vec<(String, Type)>,
     pub(crate) scalars: Vec<String>,
     pub(crate) tables: Vec<TableField>,
@@ -253,6 +291,13 @@ impl SchemaExtender {
     /// none, as it has not for a role that may write nothing.
     pub fn mutation_field(&mut self, field: RootField) -> &mut Self {
         self.mutation.push(field);
+        self
+    }
+
+    /// A field on the subscription root. Left out where the server has
+    /// subscriptions off, since there is then no such root.
+    pub fn subscription_field(&mut self, field: SubscriptionRootField) -> &mut Self {
+        self.subscription.push(field);
         self
     }
 
@@ -281,10 +326,23 @@ impl SchemaExtender {
     }
 
     /// The fields for each root, and the types, once checked.
-    pub(crate) fn into_parts(self) -> (Vec<Field>, Vec<Field>, Vec<Type>, Vec<TableField>) {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<Field>,
+        Vec<Field>,
+        Vec<(String, SubscriptionField)>,
+        Vec<Type>,
+        Vec<TableField>,
+    ) {
         (
             self.query.into_iter().map(|f| f.field).collect(),
             self.mutation.into_iter().map(|f| f.field).collect(),
+            self.subscription
+                .into_iter()
+                .map(|f| (f.name, f.field))
+                .collect(),
             self.types.into_iter().map(|(_, ty)| ty).collect(),
             self.tables,
         )
@@ -334,6 +392,7 @@ impl fmt::Debug for Extensions {
 pub(crate) struct Taken {
     pub(crate) query: HashSet<String>,
     pub(crate) mutation: HashSet<String>,
+    pub(crate) subscription: HashSet<String>,
     pub(crate) types: HashSet<String>,
 }
 
@@ -361,6 +420,7 @@ pub(crate) fn gather(
             .iter()
             .chain(&added.mutation)
             .map(|field| field.name.as_str())
+            .chain(added.subscription.iter().map(|field| field.name.as_str()))
             .chain(added.types.iter().map(|(name, _)| name.as_str()))
             .chain(added.scalars.iter().map(String::as_str))
             .chain(added.tables.iter().map(|field| field.name.as_str()))
@@ -385,6 +445,15 @@ pub(crate) fn gather(
                 }
             }
         }
+        for field in &added.subscription {
+            if !taken.subscription.insert(field.name.clone()) {
+                return Err(format!(
+                    "extension \"{name}\" adds the subscription field \"{}\", which the \
+                     schema already has",
+                    field.name
+                ));
+            }
+        }
         for (type_name, _) in &added.types {
             if !taken.types.insert(type_name.clone()) {
                 return Err(format!(
@@ -403,6 +472,7 @@ pub(crate) fn gather(
         }
         all.query.extend(added.query);
         all.mutation.extend(added.mutation);
+        all.subscription.extend(added.subscription);
         all.types.extend(added.types);
         all.tables.extend(added.tables.into_iter().map(|mut field| {
             field.owner = name.to_string();

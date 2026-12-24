@@ -12,8 +12,9 @@ use crate::worker;
 use indexmap::IndexSet;
 use postrust_server::graphql::async_graphql::dynamic::{
     Enum, EnumItem, Field, FieldFuture, FieldValue, InputObject, InputValue, Object,
-    ResolverContext, Scalar, Schema, Type, TypeRef,
+    ResolverContext, Scalar, Schema, SubscriptionFieldFuture, Type, TypeRef,
 };
+use postrust_server::graphql::async_graphql::futures_util::stream;
 use postrust_server::graphql::async_graphql::parser::types::{
     FragmentDefinition, Selection, SelectionSet,
 };
@@ -21,7 +22,9 @@ use postrust_server::graphql::async_graphql::{
     Error, ErrorExtensionValues, Name, Positioned, QueryPathSegment,
 };
 use postrust_server::graphql::context::GraphQLContext;
-use postrust_server::graphql::{RootField, SchemaExtender, SchemaExtension, Scope};
+use postrust_server::graphql::{
+    RootField, SchemaExtender, SchemaExtension, Scope, SubscriptionRootField,
+};
 use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
 use reqwest::header::HeaderMap;
 use serde_json::{json, Map, Value as Json};
@@ -320,9 +323,28 @@ impl SchemaExtension for Bindings {
                     );
                     let id = InputValue::new("id", TypeRef::named_nn(RESULT_ID))
                         .description("the unique id of an action");
-                    schema.mutation_field(field).query_field(
-                        result.with(|field| described!(field, &action.config.comment).argument(id)),
-                    )
+                    let bound = Arc::clone(action);
+                    let watched = SubscriptionRootField::new(
+                        action.config.name.clone(),
+                        TypeRef::named(action.config.name.clone()),
+                        move |ctx| watch(Arc::clone(&bound), ctx),
+                    );
+                    let watched_id = InputValue::new("id", TypeRef::named_nn(RESULT_ID))
+                        .description("the unique id of an action");
+                    schema
+                        .mutation_field(field)
+                        .query_field(
+                            result.with(|field| {
+                                described!(field, &action.config.comment).argument(id)
+                            }),
+                        )
+                        .subscription_field(watched.with(|field| {
+                            let field = field.argument(watched_id);
+                            match &action.config.comment {
+                                Some(comment) => field.description(comment),
+                                None => field,
+                            }
+                        }))
                 }
             };
         }
@@ -573,6 +595,90 @@ fn result<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> FieldFuture<'a> {
         // It was checked when it came, and the type may have changed since.
         answer::check(&action.types, &TypeRef::named(name), &found).map_err(unreadable)?;
         Ok(Some(FieldValue::owned_any(found)))
+    })
+}
+
+/// How often a subscription looks for what became of a call. The worker's
+/// own interval: looking more often would find nothing sooner.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Answer the subscription field of an asynchronous action: what became of
+/// one call, now and each time that changes.
+///
+/// Who may read a call is decided as for the query field, at every look. A
+/// call that is not this caller's to read ends the stream without an answer,
+/// as one that never was does. Once a call is settled the last answer stands
+/// and the database is not asked again.
+fn watch<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> SubscriptionFieldFuture<'a> {
+    SubscriptionFieldFuture::new(async move {
+        let name = action.config.name.clone();
+        let caller = action.caller(&ctx)?;
+        let id = ctx.args.try_get("id")?;
+        let id: Option<uuid::Uuid> = id.string().ok().and_then(|id| id.parse().ok());
+        let id = id.ok_or_else(|| {
+            let message = "the argument \"id\" is not a uuid".to_string();
+            error("validation-failed", &ctx, message)
+        })?;
+        let is_admin = caller.hasura_role.as_deref() == Some(postrust_auth::hasura::ADMIN_ROLE);
+        let session = (!is_admin).then(|| payload::session(caller));
+        let pool = caller.pool.clone();
+        // Made while the place in the query is known; why goes to the log.
+        let message = format!("the result of action {name:?} could not be read");
+        let unreadable = error("unexpected", &ctx, message);
+
+        struct Watch {
+            looked: bool,
+            done: bool,
+            last: Option<Json>,
+        }
+        let watch = Watch {
+            looked: false,
+            done: false,
+            last: None,
+        };
+        Ok(stream::unfold(watch, move |mut watch| {
+            let (action, pool, name) = (Arc::clone(&action), pool.clone(), name.clone());
+            let (session, unreadable) = (session.clone(), unreadable.clone());
+            async move {
+                loop {
+                    if watch.done {
+                        // Open for as long as the client keeps it, as a live
+                        // query is, with nothing left to look for.
+                        return std::future::pending().await;
+                    }
+                    if watch.looked {
+                        tokio::time::sleep(WATCH_EVERY).await;
+                    }
+                    watch.looked = true;
+                    let found = log::read(&pool, &name, id, session.as_ref())
+                        .await
+                        .and_then(|found| match &found {
+                            Some(call) => {
+                                answer::check(&action.types, &TypeRef::named(&name), call)
+                                    .map(|()| found)
+                            }
+                            None => Ok(found),
+                        });
+                    let found = match found {
+                        Ok(found) => found,
+                        Err(e) => {
+                            tracing::error!("The result of action {name:?} could not be read: {e}");
+                            watch.done = true;
+                            return Some((Err(unreadable), watch));
+                        }
+                    };
+                    // Not a call this caller may read, or not a call at all:
+                    // the stream ends having said nothing, the same for
+                    // both. A stream cannot say null for an object.
+                    let call = found?;
+                    watch.done = !call["output"].is_null() || !call["errors"].is_null();
+                    if watch.last.as_ref() != Some(&call) {
+                        watch.last = Some(call.clone());
+                        return Some((Ok(FieldValue::owned_any(call)), watch));
+                    }
+                }
+            }
+        }))
     })
 }
 

@@ -9,7 +9,6 @@
 //!
 //! | what is found | what happens |
 //! |---|---|
-//! | an action of the kind `asynchronous` | it is read, and listed because it has no subscription field |
 //! | `request_transform`, `response_transform` | the action is left out and listed: its handler would be sent, or would answer, something else |
 //! | `relationships` on an object type | the relationship's field is left out and listed |
 //! | a type that is not declared | taken to be a column type of the tables, and listed |
@@ -223,14 +222,6 @@ impl Action {
             }
             match action(entry, &mut named) {
                 Ok((action, forwards_less)) => {
-                    if action.kind == ActionKind::Asynchronous {
-                        read.ignored.push(IgnoredSetting {
-                            entry: label.clone(),
-                            key: "definition.kind".to_string(),
-                            effect: "it has no subscription field: a client has to ask its query \
-                                     field for the result",
-                        });
-                    }
                     read.actions.push(action);
                     if forwards_less {
                         read.ignored.push(IgnoredSetting {
@@ -685,14 +676,13 @@ mod tests {
     }
 
     #[test]
-    fn an_asynchronous_action_is_read_and_its_subscription_missed() {
+    fn an_asynchronous_action_is_read() {
         let read = read(json!({"actions": [
             entry("later", json!({"type": "mutation", "kind": "asynchronous"})),
         ]}));
         assert_eq!(read.actions[0].kind, ActionKind::Asynchronous);
         let ignored = ignored(&read);
-        assert_eq!(ignored.len(), 1, "{ignored:#?}");
-        assert!(ignored[0].starts_with("action \"later\": definition.kind: it has no subscription"));
+        assert!(ignored.is_empty(), "{ignored:#?}");
         Actions::new(read.actions, read.types).unwrap();
     }
 

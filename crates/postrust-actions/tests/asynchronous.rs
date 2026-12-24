@@ -505,3 +505,119 @@ async fn a_server_that_could_not_make_the_calls_does_not_start() {
     let _ = try_build(actions, Host::LAMBDA).await.unwrap();
     database.drop().await;
 }
+
+/// One WebSocket speaking `graphql-transport-ws`, by hand: the handshake and
+/// a few frames, rather than a client library nothing else here needs.
+struct Socket(tokio::net::TcpStream);
+
+impl Socket {
+    async fn open(address: std::net::SocketAddr, user: &str) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let handshake = format!(
+            "GET /v1/graphql/ws HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: graphql-transport-ws\r\n\r\n"
+        );
+        stream.write_all(handshake.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let mut socket = Socket(stream);
+        socket
+            .send(json!({"type": "connection_init", "payload": {"headers": {
+                "x-hasura-admin-secret": SECRET, "x-hasura-role": "reader",
+                "x-hasura-user-id": user}}}))
+            .await;
+        let answered = socket.next().await;
+        assert_eq!(answered["type"], "connection_ack", "{answered}");
+        socket
+    }
+
+    /// A client's frames are masked; a zero mask leaves the payload as it is.
+    async fn send(&mut self, message: Value) {
+        use tokio::io::AsyncWriteExt;
+        let payload = message.to_string();
+        let mut frame = vec![0x81];
+        match payload.len() {
+            n if n < 126 => frame.push(0x80 | n as u8),
+            n => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(payload.as_bytes());
+        self.0.write_all(&frame).await.unwrap();
+    }
+
+    /// The next text frame. A server's frames are not masked.
+    async fn next(&mut self) -> Value {
+        use tokio::io::AsyncReadExt;
+        let read = async {
+            loop {
+                let opcode = self.0.read_u8().await.unwrap() & 0x0f;
+                let length = match self.0.read_u8().await.unwrap() & 0x7f {
+                    126 => u64::from(self.0.read_u16().await.unwrap()),
+                    127 => self.0.read_u64().await.unwrap(),
+                    n => u64::from(n),
+                };
+                let mut body = vec![0; length as usize];
+                self.0.read_exact(&mut body).await.unwrap();
+                if opcode == 0x1 {
+                    return serde_json::from_slice(&body).unwrap();
+                }
+                assert_ne!(opcode, 0x8, "closed: {}", String::from_utf8_lossy(&body));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("a frame in time")
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_subscription_follows_a_call_to_its_result_for_who_made_it() {
+    let database = Database::make().await;
+    let handler = stub::always(200, json!({"id": "7"})).await;
+    let app = build(plugin(later(&handler.url))).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, served).await });
+
+    let id = start(&app, "(n: 1)").await;
+    let query = format!("subscription {{ later(id: \"{id}\") {{ id errors output {{ id }} }} }}");
+    let subscribe = json!({"id": "1", "type": "subscribe", "payload": {"query": query}});
+
+    // Whoever made the call is told what became of it, whether or not it was
+    // settled when they began to watch.
+    let mut theirs = Socket::open(address, "1").await;
+    theirs.send(subscribe.clone()).await;
+    let mut told = 0;
+    loop {
+        let answered = theirs.next().await;
+        assert_eq!(answered["type"], "next", "{answered}");
+        let found = &answered["payload"]["data"]["later"];
+        assert_eq!(found["id"], json!(id), "{answered}");
+        told += 1;
+        if !found["output"].is_null() {
+            assert_eq!(found["output"], json!({"id": "7"}));
+            break;
+        }
+        assert!(found["errors"].is_null(), "{answered}");
+    }
+    assert!(told <= 2, "told the same thing {told} times");
+
+    // To anybody else it was never there: the stream ends, saying nothing.
+    let mut another = Socket::open(address, "2").await;
+    another.send(subscribe).await;
+    let answered = another.next().await;
+    assert_eq!(answered, json!({"id": "1", "type": "complete"}));
+
+    database.drop().await;
+}

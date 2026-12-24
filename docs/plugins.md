@@ -252,7 +252,21 @@ What an extension cannot do:
   schema in service.
 - Reach a role the permission document does not name. That schema is built
   without extensions.
-- Add to the subscription root. There is no hook for it.
+
+#### A subscription field
+
+`SchemaExtender::subscription_field` takes a `SubscriptionRootField`: a name,
+a type, and a resolver that returns a stream of values. It may not take the
+name of a field the subscription root has. Where the server has subscriptions
+off there is no such root, and the field is left out rather than refused.
+
+The stream is the plugin's own: what wakes it and how often it looks are its
+decisions, and its cost is paid for every client that subscribes. The server
+ends it as it ends a table's -- with the connection, when the caller's token
+expires, and when the metadata changes -- and does not check again who may
+read what it yields; a stream that outlives a decision about access has to
+make it again at each look. A stream cannot yield null for an object type;
+end it instead.
 
 #### A field on a table's rows
 
@@ -568,8 +582,8 @@ code of your own: written or reviewed by you.
 ## Not There Yet
 
 - A plugin can add GraphQL root fields ([`graphql`](#graphql)), and that is
-  what `crates/postrust-remote-schema` is built on (see its README), and a
-  field on a table's rows, but not a subscription.
+  what `crates/postrust-remote-schema` is built on (see its README), a
+  field on a table's rows, and a subscription field.
 - A plugin cannot ask for the GraphQL schema to be rebuilt. A resolver it adds
   can read the request's headers from `GraphQLContext::client_headers`, and
   those include the caller's credentials: pass on only what was asked for.

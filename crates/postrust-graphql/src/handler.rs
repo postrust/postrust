@@ -609,15 +609,16 @@ fn leaf_scalar_name(graphql_type: &crate::types::GraphQLType) -> String {
 fn taken_names(schema: &Schema, federation: bool) -> Result<crate::extension::Taken, GraphQLError> {
     use async_graphql::parser::types::{TypeKind, TypeSystemDefinition};
 
-    let (query_root, mutation_root) = match federation {
-        true => ("Query", "Mutation"),
-        false => ("query_root", "mutation_root"),
+    let (query_root, mutation_root, subscription_root) = match federation {
+        true => ("Query", "Mutation", "Subscription"),
+        false => ("query_root", "mutation_root", "subscription_root"),
     };
     let document = async_graphql::parser::parse_schema(schema.sdl())
         .map_err(|e| GraphQLError::SchemaError(format!("the schema's own SDL: {e}")))?;
     let mut taken = crate::extension::Taken {
         query: HashSet::new(),
         mutation: HashSet::new(),
+        subscription: HashSet::new(),
         types: HashSet::new(),
     };
     for definition in document.definitions {
@@ -632,6 +633,8 @@ fn taken_names(schema: &Schema, federation: bool) -> Result<crate::extension::Ta
                 taken.query.extend(fields);
             } else if name == mutation_root {
                 taken.mutation.extend(fields);
+            } else if name == subscription_root {
+                taken.subscription.extend(fields);
             }
         }
         taken.types.insert(name);
@@ -686,7 +689,8 @@ fn build_dynamic_schema(
         crate::extension::gather(extensions, crate::extension::Scope { role }, taken)
             .map_err(GraphQLError::SchemaGeneration)?
     };
-    let (extra_query, extra_mutation, extra_types, mut extra_tables) = extra.into_parts();
+    let (extra_query, extra_mutation, extra_subscription, extra_types, mut extra_tables) =
+        extra.into_parts();
     // A field for a table this schema has no type for. Where the schema is a
     // role's, that is a role that cannot read the table, and it does not get
     // the field. Where it is the unrestricted one, nobody could ever be
@@ -936,6 +940,7 @@ fn build_dynamic_schema(
             Arc::clone(&relationships),
             Arc::clone(&names),
             subscription_refresh,
+            extra_subscription,
         )
     });
 
@@ -2729,8 +2734,10 @@ fn create_subscription_type(
     relationships: Arc<HashMap<String, Vec<RelationshipField>>>,
     names: Arc<crate::names::NameOverrides>,
     refresh: std::time::Duration,
+    // From extensions, already checked against the names below.
+    extra: Vec<(String, SubscriptionField)>,
 ) -> Subscription {
-    let mut roots: Vec<(String, SubscriptionField)> = Vec::new();
+    let mut roots: Vec<(String, SubscriptionField)> = extra;
 
     for field in &generated.query_fields {
         let spec_type_name = field.local_type_name.clone();
@@ -12477,6 +12484,7 @@ mod tests {
             Arc::new(Default::default()),
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
+            Vec::new(),
         );
     }
 
@@ -12792,6 +12800,84 @@ mod tests {
             .unwrap_or_else(|| panic!("no type {name} in {sdl}"));
         let end = sdl[start..].find("\n}").expect("the type ends");
         sdl[start..start + end].to_string()
+    }
+
+    /// Adds one subscription field, which counts to two.
+    struct Streams(&'static str);
+
+    impl crate::extension::SchemaExtension for Streams {
+        fn name(&self) -> &str {
+            "streams"
+        }
+
+        fn extend(
+            &self,
+            _: crate::extension::Scope<'_>,
+            schema: &mut crate::extension::SchemaExtender,
+        ) -> Result<(), String> {
+            schema.subscription_field(crate::extension::SubscriptionRootField::new(
+                self.0,
+                TypeRef::named_nn(TypeRef::INT),
+                |_| {
+                    SubscriptionFieldFuture::new(async {
+                        Ok(futures::stream::iter([1, 2].map(|n| {
+                            Ok::<_, async_graphql::Error>(async_graphql::Value::from(n))
+                        })))
+                    })
+                },
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_adds_a_subscription_field() {
+        use futures::StreamExt;
+        let build = |name, subscriptions: bool| {
+            let mut config = SchemaConfig::default();
+            config.extensions.push(Arc::new(Streams(name)));
+            let cache = create_test_schema_cache();
+            let generated = build_schema(&cache, &config);
+            let fields = generate_subscription_fields(&cache, &generated);
+            build_dynamic_schema(
+                &generated,
+                &cache,
+                subscriptions.then_some(fields.as_slice()),
+                None,
+                Arc::new(config.names.clone()),
+                std::time::Duration::from_secs(30),
+                None,
+                &config.extensions.0,
+            )
+        };
+
+        let schema = build("ticks", true).expect("the schema builds");
+        assert!(type_in(&schema, "subscription_root").contains("ticks: Int!"));
+        let answers: Vec<_> = schema
+            .execute_stream("subscription { ticks }")
+            .map(|response| response.data.into_json().unwrap())
+            .collect()
+            .await;
+        assert_eq!(
+            answers,
+            [
+                serde_json::json!({"ticks": 1}),
+                serde_json::json!({"ticks": 2})
+            ]
+        );
+
+        // Not in place of a table's.
+        let refused = match build("users", true) {
+            Err(refused) => refused.to_string(),
+            Ok(_) => panic!("a clash was not refused"),
+        };
+        assert!(
+            refused.contains("subscription field \"users\""),
+            "{refused}"
+        );
+        // And with no subscription root, left out rather than refused.
+        let without = build("ticks", false).expect("the schema builds");
+        assert!(!without.sdl().contains("ticks"));
     }
 
     const READS_ALL: &str = r#"{"tables": {"public.users": {"permissions": {"reader": {"select":

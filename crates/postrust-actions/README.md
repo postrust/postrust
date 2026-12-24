@@ -87,7 +87,7 @@ mutation { send_report(month: "2026-01") }   # "4b2f6a55-0b1f-4d8a-9a3e-0d3b7c1f
 query { send_report(id: "4b2f6a55-0b1f-4d8a-9a3e-0d3b7c1f8e11") { id created_at output { url } errors } }
 ```
 
-`output` and `errors` are both null until the call is settled. **There is no subscription field**, because a plugin cannot add one to this server: a client has to ask again.
+`output` and `errors` are both null until the call is settled. A subscription field of the same name answers the same thing, now and each time it changes, where the server has subscriptions on. It looks once a second until the call is settled, and not after. For an id that is not the caller's to read, or not a call at all, the stream completes without an answer (Hasura answers an error for an unknown id).
 
 ### Setting it up
 
@@ -204,7 +204,7 @@ Nothing is run in another way than it was in Hasura. **Look at `ignored`**, whic
 | Read | `name`, `comment`, `type`, `kind`, `handler`, `arguments`, `output_type`, `headers`, `forward_client_headers`, `ignored_client_headers`, `timeout`, `permissions`; `scalars`, `enums`, `input_objects`, `objects` |
 | The action is left out and listed | `request_transform`, `response_transform` |
 | The field is left out and listed | `relationships` on an object type |
-| Read and listed | `kind: asynchronous`, which has no subscription field here. A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent |
+| Read and listed | A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent |
 | Refused | A key that is not known, or a value that cannot be read. Nothing is loaded, and the error names every entry and the key |
 
 A configured `Content-Type` is passed over, since Hasura sends its own in its place.
@@ -215,7 +215,6 @@ Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Sche
 
 Not supported:
 
-- The subscription field of an asynchronous action.
 - Request and response transforms.
 - Relationships from an action's answer to a table.
 - Passing on a handler's `Set-Cookie`.
