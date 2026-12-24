@@ -307,10 +307,10 @@ The server does not start with a hook and no admin secret.
 Over HTTP the hook is asked at every request, once per operation in a batch;
 nothing is cached. Over a WebSocket it is asked once, at `connection_init`,
 and a `Cache-Control: max-age` above zero on its answer ends the connection's identity
-after that long.
+after that long. An `Expires` header does the same where there is no
+`max-age`, at the time it names.
 
-Differences from Hasura: the `POST` body has no `request` member; the
-`Expires` header is not read, only `max-age`; a reserved name in the answer
+Differences from Hasura: the `POST` body has no `request` member; a reserved name in the answer
 (`X-Hasura-Admin-Secret` and the like) is dropped.
 
 ### The allowlist

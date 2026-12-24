@@ -85,6 +85,10 @@ releases are described by their tags and the pull requests behind them.
   denied", with a hint to name the readable columns in `select` where the
   role is granted by column (only where a table or view was refused, not a
   row a policy turned away). What the database named is still only logged.
+- **The auth hook's `Expires` header is read.** A hook that said how long
+  its answer holds with `Expires` and no `Cache-Control: max-age` was not
+  heard, so a WebSocket it had authenticated kept that identity for as
+  long as it stayed open. It now ends at the time named.
 - **A table with no columns no longer takes GraphQL down.** `CREATE TABLE t
   ()` in an exposed schema left the server with no GraphQL schema at all
   ("Type "t" not found"); the table is now left out and the rest served.

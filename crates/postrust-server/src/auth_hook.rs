@@ -16,9 +16,9 @@
 //! - In `POST` mode the body carries `headers` and not `request`: who is
 //!   asking is settled before the operation is read, and over a WebSocket
 //!   once for every operation the connection will run.
-//! - Of the two ways a hook can say how long its answer holds, only
-//!   `Cache-Control: max-age` is read; `Expires` is not. Over HTTP the hook is
-//!   asked at every request either way.
+//! - Over HTTP the hook is asked at every request, however long it says its
+//!   answer holds (`Cache-Control: max-age`, or `Expires` where there is no
+//!   `max-age`). That ends a WebSocket connection's identity and nothing else.
 //! - A reserved name in the answer (`X-Hasura-Admin-Secret` and the like) is
 //!   dropped rather than becoming a session variable.
 
@@ -180,11 +180,14 @@ impl AuthHook {
         if status != reqwest::StatusCode::OK {
             return Err(format!("it answered {}", status.as_u16()));
         }
-        let cache_control = answer
-            .headers()
-            .get(reqwest::header::CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
+        let header = |name| {
+            let value = answer.headers().get(name);
+            value
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        let cache_control = header(reqwest::header::CACHE_CONTROL);
+        let expires = header(reqwest::header::EXPIRES);
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = answer.chunk().await.map_err(|e| plain(&e).to_string())? {
             if body.len() + chunk.len() > MAX_ANSWER {
@@ -192,7 +195,12 @@ impl AuthHook {
             }
             body.extend_from_slice(&chunk);
         }
-        read(&body, cache_control.as_deref(), unix_now())
+        read(
+            &body,
+            cache_control.as_deref(),
+            expires.as_deref(),
+            unix_now(),
+        )
     }
 }
 
@@ -221,7 +229,12 @@ fn unix_now() -> i64 {
 /// Strict where Hasura is: every value a string, and a role named. An answer
 /// that is half readable is not served as the readable half, because the half
 /// that was dropped may be the tenant a row filter reads.
-fn read(body: &[u8], cache_control: Option<&str>, now: i64) -> Result<Answer, String> {
+fn read(
+    body: &[u8],
+    cache_control: Option<&str>,
+    expires: Option<&str>,
+    now: i64,
+) -> Result<Answer, String> {
     let said: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "its answer is not JSON".to_string())?;
     let fields = said
@@ -243,8 +256,23 @@ fn read(body: &[u8], cache_control: Option<&str>, now: i64) -> Result<Answer, St
     Ok(Answer::Identity {
         role,
         session: postrust_auth::hasura::session_from_headers(&pairs),
-        expires_at: max_age(cache_control).map(|seconds| now.saturating_add(seconds)),
+        // `max-age` first, as Hasura reads them and as HTTP ranks them.
+        expires_at: max_age(cache_control)
+            .map(|seconds| now.saturating_add(seconds))
+            .or_else(|| expiry(expires, now)),
     })
+}
+
+/// The moment an `Expires` header names, where it is still to come.
+///
+/// One already past is read as `max-age=0` is: an answer not to be kept,
+/// which over HTTP is already so, and not a connection ended as it opens. A
+/// date that cannot be read says nothing, as in HTTP.
+fn expiry(expires: Option<&str>, now: i64) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc2822(expires?.trim())
+        .ok()
+        .map(|at| at.timestamp())
+        .filter(|at| *at > now)
 }
 
 /// The `max-age` of a `Cache-Control` header, in seconds.
@@ -281,7 +309,7 @@ mod tests {
             role,
             session,
             expires_at,
-        }) = read(body, None, 100)
+        }) = read(body, None, None, 100)
         else {
             panic!("not read");
         };
@@ -300,14 +328,14 @@ mod tests {
             br#"["X-Hasura-Role"]"#,
             b"user",
         ] {
-            assert!(read(body, None, 0).is_err(), "{body:?}");
+            assert!(read(body, None, None, 0).is_err(), "{body:?}");
         }
     }
 
     #[test]
     fn a_reserved_name_in_an_answer_is_not_a_session_variable() {
         let body = br#"{"x-hasura-role":"user","x-hasura-admin-secret":"s","Other":"x"}"#;
-        let Ok(Answer::Identity { session, .. }) = read(body, None, 0) else {
+        let Ok(Answer::Identity { session, .. }) = read(body, None, None, 0) else {
             panic!("not read");
         };
         assert!(!session.contains_key("admin_secret"), "{session:?}");
@@ -317,7 +345,7 @@ mod tests {
     #[test]
     fn an_answer_holds_for_as_long_as_it_says() {
         let body = br#"{"X-Hasura-Role":"user"}"#;
-        let expires = |header| match read(body, header, 1000) {
+        let expires = |header| match read(body, header, None, 1000) {
             Ok(Answer::Identity { expires_at, .. }) => expires_at,
             other => panic!("{other:?}"),
         };
@@ -327,6 +355,26 @@ mod tests {
         assert_eq!(expires(Some("max-age=0")), None);
         assert_eq!(expires(Some("max-age=-1")), None);
         assert_eq!(expires(Some("max-age=soon")), None);
+
+        // 1000 seconds in is 00:16:40 on the first of January 1970.
+        let by_date = |cache_control, date| match read(body, cache_control, Some(date), 1000) {
+            Ok(Answer::Identity { expires_at, .. }) => expires_at,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(by_date(None, "Thu, 01 Jan 1970 00:17:40 GMT"), Some(1060));
+        assert_eq!(
+            by_date(None, " Thu, 01 Jan 1970 00:17:40 +0000 "),
+            Some(1060)
+        );
+        // `max-age` wins where both are given, and a zero does not hand over.
+        assert_eq!(
+            by_date(Some("max-age=5"), "Thu, 01 Jan 1970 00:17:40 GMT"),
+            Some(1005)
+        );
+        assert_eq!(by_date(None, "Thu, 01 Jan 1970 00:16:40 GMT"), None);
+        assert_eq!(by_date(None, "Thu, 01 Jan 1970 00:00:00 GMT"), None);
+        assert_eq!(by_date(None, "0"), None);
+        assert_eq!(by_date(None, "tomorrow"), None);
     }
 
     #[test]

@@ -72,6 +72,13 @@ async fn answer(who: &str) -> Response {
             ([(header::CACHE_CONTROL, holds)], user).into_response()
         }
         "zero" => ([(header::CACHE_CONTROL, "max-age=0")], user).into_response(),
+        // The other way a hook says it: a date. Whole seconds, so one more
+        // than `brief` has, or it could be over before it began.
+        "dated" => {
+            let until = chrono::Utc::now() + BRIEF + Duration::from_secs(1);
+            let until = until.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+            ([(header::EXPIRES, until)], user).into_response()
+        }
         "lasting" => user.into_response(),
         // A whole identity, an administrator's at that, in an answer that is
         // never finished.
@@ -253,6 +260,8 @@ async fn a_connection_ends_when_the_hooks_answer_stops_holding() {
 
     let started = Instant::now();
     let mut brief = Socket::ready(address, json!({"x-who": "brief"})).await;
+    let mut dated = Socket::ready(address, json!({"x-who": "dated"})).await;
+    assert_eq!(dated.run("before", query.clone()).await, own);
     assert_eq!(brief.run("before", query.clone()).await, own);
     let live = json!({"query": format!("subscription {{ {table} {{ id }} }}")});
     brief.subscribe("live", live).await;
@@ -301,6 +310,17 @@ async fn a_connection_ends_when_the_hooks_answer_stops_holding() {
     .unwrap();
     assert_eq!(rows, 2, "a write was made after the identity ended");
 
+    // An answer that held until a date, with no `max-age`, ends the same way
+    // a second later: a connection with nothing open is closed all the same.
+    let code = loop {
+        match dated.next().await {
+            Frame::Message(message) => panic!("nothing was asked: {message}"),
+            Frame::Closed(code) => break code,
+        }
+    };
+    assert_eq!(code, Some(4401));
+    assert!(started.elapsed() >= BRIEF, "ended early");
+
     // The others go on.
     assert_eq!(lasting.run("after", query.clone()).await, own);
     assert_eq!(zero.run("after", query.clone()).await, own);
@@ -310,7 +330,7 @@ async fn a_connection_ends_when_the_hooks_answer_stops_holding() {
     assert_eq!(again.run("again", query).await, own);
     assert_eq!(
         *asked.lock().unwrap(),
-        ["lasting", "zero", "brief", "brief"]
+        ["lasting", "zero", "brief", "dated", "brief"]
     );
     drop_table(&pool, table).await;
 }
