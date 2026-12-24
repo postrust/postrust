@@ -268,6 +268,13 @@ read what it yields; a stream that outlives a decision about access has to
 make it again at each look. A stream cannot yield null for an object type;
 end it instead.
 
+#### Response headers
+
+A resolver that calls `ctx.ctx.append_http_header(name, value)` has the header
+put on the HTTP response, when the operation had no error. In a batch the
+headers of every operation are put together. A WebSocket has no response to
+carry them.
+
 #### A field answered with a table's rows
 
 `SchemaExtender::rows_field` makes a field for one of the plugin's own object

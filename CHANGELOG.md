@@ -71,6 +71,8 @@ releases are described by their tags and the pull requests behind them.
   well. The fields joined on are asked of the remote whether or not the
   client selects them, and are not in the client's answer. One query per
   object; no `_aggregate` field.
+- **Actions pass on a handler's `Set-Cookie`**, and a plugin's resolver can
+  set response headers (`append_http_header`) on an operation that succeeds.
 - **Plugins: `SchemaExtender::subscription_field`** adds a field to the
   subscription root, answered by a stream of the plugin's own. Asynchronous
   actions use it for their subscription field.

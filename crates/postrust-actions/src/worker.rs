@@ -191,6 +191,8 @@ async fn call(action: &Bound, claimed: Claimed) -> Result<Json, Json> {
     action
         .ask(&payload, outgoing)
         .await
+        // Whoever made the call is gone, and its cookies with them.
+        .map(|(value, _cookies)| value)
         .map_err(|refusal| stored_error(&refusal.message, refusal.extensions.as_ref()))
 }
 

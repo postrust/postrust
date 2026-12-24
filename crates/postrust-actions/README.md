@@ -180,6 +180,10 @@ A `POST` with this body:
 
 **Codes.** The older form, `{"message": ..., "code": ...}`, is read too. As in Hasura, a `code` beside `extensions` is passed over. The handler's `extensions` reach the client whole, with a `path` added and a `code` of `unexpected` where it gave none.
 
+### Cookies
+
+The `Set-Cookie` headers of a handler that succeeded are passed on to the client, at most 32 of them, when the whole operation succeeded: an operation with an error sets none. No other header of the handler's is. Over a WebSocket, and for an asynchronous action, there is no response to carry them and they are dropped.
+
 ### Headers
 
 A handler is sent `Content-Type`, `User-Agent` and the headers you configure. With `forward_client_headers` it is sent the client's too, `Authorization` and `Cookie` among them, except:
@@ -234,8 +238,6 @@ Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Sche
 Not supported:
 
 - Request and response transforms.
-- Relationships from an action's answer to a table.
-- Passing on a handler's `Set-Cookie`.
 - An inherited role having the actions of its roles. It has to be listed itself.
 
 Different:

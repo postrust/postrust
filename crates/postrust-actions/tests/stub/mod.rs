@@ -59,7 +59,7 @@ async fn answer(State(handler): State<Handler>, request: Request) -> Response {
     handler.received.lock().unwrap().push(received);
     let mut response = (StatusCode::from_u16(status).unwrap(), body).into_response();
     for (name, value) in headers {
-        response.headers_mut().insert(name, value.parse().unwrap());
+        response.headers_mut().append(name, value.parse().unwrap());
     }
     response
 }

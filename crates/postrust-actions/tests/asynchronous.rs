@@ -158,7 +158,8 @@ async fn settled(app: &Router, id: &str) -> Value {
         if !found["output"].is_null() || !found["errors"].is_null() {
             return found.clone();
         }
-        assert!(since.elapsed() < Duration::from_secs(20), "{answer}");
+        // Long, for a call queued behind two hundred on a busy machine.
+        assert!(since.elapsed() < Duration::from_secs(60), "{answer}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

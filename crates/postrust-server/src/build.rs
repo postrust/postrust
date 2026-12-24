@@ -744,7 +744,7 @@ async fn assemble(
                 axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
                 headers: HeaderMap,
                 req: GqlRequest,
-            ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+            ) -> (axum::http::StatusCode, HeaderMap, Json<serde_json::Value>) {
                 // The status a refused write is answered with belongs to the
                 // endpoint rather than to the refusal: `/v1alpha1/graphql`
                 // reports it in the transport and `/v1/graphql` does not.
@@ -754,25 +754,30 @@ async fn assemble(
                 };
                 match req.0 {
                     async_graphql::BatchRequest::Single(request) => {
-                        let body = one_graphql(app_state, headers, request).await;
+                        let (body, set) = one_graphql(app_state, headers, request).await;
                         let status = axum::http::StatusCode::from_u16(
                             postrust_graphql::hasura::status_for(&body, endpoint),
                         )
                         .unwrap_or(axum::http::StatusCode::OK);
-                        (status, Json(body))
+                        (status, set, Json(body))
                     }
                     async_graphql::BatchRequest::Batch(requests) => {
                         let mut answers = Vec::with_capacity(requests.len());
+                        let mut set = HeaderMap::new();
                         for request in requests {
-                            answers.push(
-                                one_graphql(app_state.clone(), headers.clone(), request).await,
-                            );
+                            let (body, headers) =
+                                one_graphql(app_state.clone(), headers.clone(), request).await;
+                            answers.push(body);
+                            for (name, value) in &headers {
+                                set.append(name, value.clone());
+                            }
                         }
                         // A batch is answered 200 whatever its parts say: the
                         // transport carried every one of them, and which of
                         // them failed is in the array.
                         (
                             axum::http::StatusCode::OK,
+                            set,
                             Json(serde_json::Value::Array(answers)),
                         )
                     }
@@ -1293,16 +1298,20 @@ async fn assemble(
                 }
             }
 
+            /// One operation's answer, and the response headers its resolvers
+            /// asked for (`Context::append_http_header`): a cookie an
+            /// action's handler set, say. Only of an operation with no error,
+            /// whose write was kept -- one that failed set nothing.
             async fn one_graphql(
                 app_state: GraphQLAppState,
                 headers: HeaderMap,
                 req: async_graphql::Request,
-            ) -> serde_json::Value {
+            ) -> (serde_json::Value, HeaderMap) {
                 ensure_keys(&app_state, &headers).await;
                 let hooked = ask_hook(&app_state, &headers).await;
                 let identity = match graphql_identity(&app_state, headers, hooked) {
                     Ok(identity) => identity,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return (refusal, HeaderMap::new()),
                 };
                 let PreparedOperation {
                     schema,
@@ -1310,7 +1319,7 @@ async fn assemble(
                     write,
                 } = match prepare_operation(&app_state, &identity, req) {
                     Ok(operation) => operation,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return (refusal, HeaderMap::new()),
                 };
                 // One span for the operation, beneath the request's, named by
                 // the operation as the GraphQL conventions have it. A span
@@ -1323,7 +1332,11 @@ async fn assemble(
                 );
                 let mut response = schema.execute(request).instrument(span).await;
                 settle_write(&write, &mut response).await;
-                postrust_graphql::hasura::envelope(response)
+                let set = match response.errors.is_empty() {
+                    true => std::mem::take(&mut response.http_headers),
+                    false => HeaderMap::new(),
+                };
+                (postrust_graphql::hasura::envelope(response), set)
             }
 
             /// A Hasura-shaped body as the response a WebSocket carries, so a

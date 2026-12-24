@@ -10,7 +10,7 @@
 //! operator can configure one.
 
 use crate::config::ConfigError;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
 use reqwest::{StatusCode, Url};
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -68,10 +68,21 @@ pub(crate) struct Endpoint {
     pub(crate) max_bytes: usize,
 }
 
+/// How many `Set-Cookie` headers of a handler are passed on.
+const MAX_COOKIES: usize = 32;
+
 impl Endpoint {
     /// Send `payload` and return what the handler answers. `headers` are all
     /// there are to send, the configured ones included.
-    pub(crate) async fn call(&self, payload: &Value, headers: HeaderMap) -> Result<Value, Failure> {
+    ///
+    /// With the answer come the cookies a handler that succeeded set, for a
+    /// client that is there to be given them: a handler that signs somebody in
+    /// does it with one.
+    pub(crate) async fn call(
+        &self,
+        payload: &Value,
+        headers: HeaderMap,
+    ) -> Result<(Value, Vec<HeaderValue>), Failure> {
         // The timeout covers the body too: it runs until the last byte.
         let mut response = self
             .client
@@ -105,7 +116,16 @@ impl Endpoint {
             }
             bytes.extend_from_slice(&chunk);
         }
-        read(status, &bytes)
+        // No more of them than a response would reasonably have: they go
+        // into one this server answers with.
+        let cookies = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .take(MAX_COOKIES)
+            .cloned()
+            .collect();
+        read(status, &bytes).map(|value| (value, cookies))
     }
 
     fn failure(&self, e: reqwest::Error) -> Failure {

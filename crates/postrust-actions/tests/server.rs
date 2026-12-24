@@ -367,3 +367,66 @@ async fn an_answer_is_joined_to_the_rows_of_a_table() {
     assert!(format!("{refused:#}").contains("nope"), "{refused:#}");
     notes.drop().await;
 }
+
+/// A handler's cookies are the client's, when the operation succeeded.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_handlers_cookies_reach_the_client() {
+    let notes = Notes::make().await;
+    let handler = stub::start(
+        |received| match received.body["input"]["ok"] == json!(true) {
+            true => (
+                200,
+                vec![
+                    ("set-cookie", "a=1; HttpOnly".to_string()),
+                    ("set-cookie", "b=2".to_string()),
+                    ("x-other", "not passed on".to_string()),
+                ],
+                json!({"id": "7"}).to_string(),
+            ),
+            false => (
+                400,
+                vec![("set-cookie", "c=3".to_string())],
+                json!({"message": "no"}).to_string(),
+            ),
+        },
+    )
+    .await;
+    let made: CustomType = ObjectType::new("Made").field("id", "ID!").into();
+    let action = Action::mutation("sign_in", &handler.url)
+        .argument("ok", "Boolean")
+        .returns("Made");
+    let app = build(Actions::new([action], [made]).unwrap(), |_| {})
+        .await
+        .unwrap();
+    let cookies = |query: &'static str| {
+        let app = app.clone();
+        async move {
+            let request = Request::post("/v1/graphql")
+                .header("content-type", "application/json")
+                .header("x-hasura-admin-secret", SECRET)
+                .body(Body::from(json!({ "query": query }).to_string()))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert!(response.headers().get("x-other").is_none());
+            let set: Vec<String> = response
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect();
+            set
+        }
+    };
+    assert_eq!(
+        cookies("mutation { sign_in(ok: true) { id } }").await,
+        ["a=1; HttpOnly", "b=2"]
+    );
+    // Refused by the handler, and failed beside one that succeeded.
+    assert!(cookies("mutation { sign_in(ok: false) { id } }")
+        .await
+        .is_empty());
+    let both = "mutation { a: sign_in(ok: true) { id } b: sign_in(ok: false) { id } }";
+    assert!(cookies(both).await.is_empty());
+    notes.drop().await;
+}

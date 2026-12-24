@@ -27,7 +27,7 @@ use postrust_server::graphql::{
     RootField, Rows, RowsKey, SchemaExtender, SchemaExtension, Scope, SubscriptionRootField,
 };
 use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
 use serde_json::{json, Map, Value as Json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -367,13 +367,17 @@ impl Bound {
 
     /// Ask the handler, and check its answer. What cannot be told to the
     /// client goes to the log here.
-    pub(crate) async fn ask(&self, payload: &Json, headers: HeaderMap) -> Result<Json, Refusal> {
+    pub(crate) async fn ask(
+        &self,
+        payload: &Json,
+        headers: HeaderMap,
+    ) -> Result<(Json, Vec<HeaderValue>), Refusal> {
         let name = self.config.name.as_str();
         let message = match self.endpoint.call(payload, headers).await {
-            Ok(value) => {
+            Ok((value, cookies)) => {
                 let output = &self.resolved.output;
                 let Err(e) = answer::check(&self.types, output, &value) else {
-                    return Ok(value);
+                    return Ok((value, cookies));
                 };
                 tracing::warn!("Action {name:?} was answered against its type {output}: {e}");
                 format!("action {name:?} was answered against its output type: {e}")
@@ -614,7 +618,12 @@ fn resolve<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> FieldFuture<'a> 
         };
 
         let answered = action.ask(&payload, outgoing).await;
-        let value = answered.map_err(|refusal| failed(refusal, &ctx))?;
+        let (value, cookies) = answered.map_err(|refusal| failed(refusal, &ctx))?;
+        // The handler's cookies are the client's, as in Hasura. Over a
+        // WebSocket there is no response to carry them, and they are dropped.
+        for cookie in cookies {
+            ctx.ctx.append_http_header(SET_COOKIE, cookie);
+        }
         let output = &action.resolved.output;
         // Copied once here, to be owned by the value it becomes. Everything
         // below borrows from it.
