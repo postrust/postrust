@@ -538,6 +538,14 @@ pub(crate) enum Columns {
 }
 
 impl Columns {
+    /// Whether it is a list with something in it, or `"*"`.
+    fn is_given(columns: &Option<Columns>) -> bool {
+        match columns {
+            Some(Columns::Named(columns)) => !columns.is_empty(),
+            all => Columns::is_all(all),
+        }
+    }
+
     fn is_all(columns: &Option<Columns>) -> bool {
         match columns {
             None => true,
@@ -604,16 +612,20 @@ impl TryFrom<Document> for EventTrigger {
                 let mut update_columns = Vec::new();
                 let whole_row = "a payload of selected columns is not supported, only \"*\"";
 
-                // For an insert or a delete, `columns` is what the payload
-                // holds. For an update it is what has to change, and the
-                // payload has a key of its own.
+                // `columns` is what has to change, which says something about
+                // an update alone. Hasura 2.50.1 takes a list of them for an
+                // insert or a delete too, and sends the whole row all the
+                // same: what the payload holds has a key of its own.
                 for (operation, changes) in [
                     (Operation::Insert, definition.insert),
                     (Operation::Delete, definition.delete),
                 ] {
                     let Some(changes) = changes else { continue };
-                    if !Columns::is_all(&changes.columns) || !Columns::is_all(&changes.payload) {
+                    if !Columns::is_all(&changes.payload) {
                         return Err(unsupported(whole_row));
+                    }
+                    if !Columns::is_given(&changes.columns) {
+                        return Err(unsupported("columns must be a list or \"*\""));
                     }
                     operations.push(operation);
                 }
@@ -755,7 +767,7 @@ mod tests {
                 "body of a transform",
             ),
             (
-                json!({"definition": {"insert": {"columns": ["id"]}}}),
+                json!({"definition": {"insert": {"columns": "*", "payload": ["id"]}}}),
                 "payload of selected columns",
             ),
             (

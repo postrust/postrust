@@ -11,7 +11,8 @@
 //! |---|---|
 //! | `request_transform`, `response_transform`, of version 1 or 2 | read, as [`RequestTransform`](crate::RequestTransform) and [`ResponseTransform`](crate::ResponseTransform) |
 //! | `content_type` in a `request_transform`, other than `application/json` | listed: it has no effect in Hasura either, which sends `application/json` unless `request_headers` says otherwise |
-//! | `relationships` on an object type, to a table of another source | refused |
+//! | a transform that names a session variable with `_`, `x-hasura-org_id` | listed: the server keeps it as `x-hasura-org-id`, so the transform does not find it |
+//! | `relationships` on an object type, to a table of another source than the PostgreSQL one named `default`, or the only PostgreSQL one there is | refused |
 //! | a type that is not declared | taken to be a column type of the tables, and listed |
 //! | a key that is not known | refused: what it would have changed is not known either |
 
@@ -111,6 +112,27 @@ const NO_CONTENT_TYPE: (&str, &str) = (
      request_headers",
 );
 
+/// What a session variable is looked for under, and is not found.
+const UNDERSCORE: &str = "it names a session variable with \"_\" in it, which is kept with \"-\" \
+                          here and is not found, so the action may fail: write it with \"-\"";
+
+/// Whether any text in `value` has the name of a session variable with a `_`
+/// in it. Hasura keeps a name as it was sent, and the server here keeps
+/// `x-hasura-org_id` as `x-hasura-org-id`.
+fn names_with_underscore(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.split("x-hasura-").skip(1).any(|after| {
+            after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .any(|c| c == '_')
+        }),
+        Value::Array(items) => items.iter().any(names_with_underscore),
+        Value::Object(fields) => fields.values().any(names_with_underscore),
+        _ => false,
+    }
+}
+
 /// What an entry has that is not as it was in Hasura: the key, and what comes
 /// of it.
 type Notes = Vec<(&'static str, &'static str)>;
@@ -165,6 +187,7 @@ impl Action {
         // The types named by what is loaded, to find those nobody declared.
         let mut named = BTreeSet::new();
 
+        let served = served_source(document)?;
         let nothing = Object::new();
         let types = object(document, "", "custom_types")
             .map_err(|_| shape("custom_types is not an object"))?
@@ -185,7 +208,7 @@ impl Action {
                     shape(&format!("an entry of custom_types.{key} is no object"))
                 })?;
                 let label = label("custom type", entry);
-                match custom_type(entry, is, &mut named) {
+                match custom_type(entry, is, served, &mut named) {
                     // Hasura has these whether or not they are declared.
                     Ok(ty) if is == Is::Scalar && is_built_in(ty.name()) => {}
                     Ok(ty) => read.types.push(ty),
@@ -261,6 +284,29 @@ impl Action {
         }
         Ok(read)
     }
+}
+
+/// The name of the source that is the database this server is connected to:
+/// the PostgreSQL one called `default`, or the only PostgreSQL one there is,
+/// as `postrust-events` has it. A document without sources has one database,
+/// which Hasura calls `default`.
+fn served_source(document: &Object) -> Result<Option<&str>, MetadataError> {
+    let sources = list(document, "", "sources").map_err(|_| shape("sources is not a list"))?;
+    if sources.is_empty() {
+        return Ok(Some("default"));
+    }
+    let postgres: Vec<&str> = sources
+        .iter()
+        // Hasura leaves the kind out of a document older than the other kinds.
+        .filter(|source| source.get("kind").is_none_or(|kind| kind == "postgres"))
+        .filter_map(|source| source.get("name")?.as_str())
+        .collect();
+    Ok(match postgres.as_slice() {
+        all if all.contains(&"default") => Some("default"),
+        [only] => Some(only),
+        // Several, and nothing says which.
+        _ => None,
+    })
 }
 
 /// Each inherited role of the document, and the roles it is made of.
@@ -401,6 +447,14 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, Notes
         action = action.ignore_client_headers(ignored);
     }
 
+    for (key, within) in [
+        ("request_transform", "definition.request_transform"),
+        ("response_transform", "definition.response_transform"),
+    ] {
+        if given(definition, key).is_some_and(names_with_underscore) {
+            notes.push((within, UNDERSCORE));
+        }
+    }
     if let Some(transform) = object(definition, WITHIN, "request_transform")? {
         if has_idle_content_type(transform) {
             notes.push(NO_CONTENT_TYPE);
@@ -465,6 +519,7 @@ enum Is {
 fn custom_type(
     entry: &Object,
     is: Is,
+    served: Option<&str>,
     named: &mut BTreeSet<String>,
 ) -> Result<CustomType, Refusal> {
     let known: &[&str] = match is {
@@ -491,7 +546,7 @@ fn custom_type(
             name,
             description,
             fields: written(entry, "", "fields", named)?,
-            relationships: relationships(entry)?,
+            relationships: relationships(entry, served)?,
         }),
         Is::Enum => {
             let mut values = Vec::new();
@@ -523,7 +578,7 @@ fn custom_type(
 /// `remote_table` is a name in the `public` schema or `{schema, name}`. A
 /// relationship that cannot be read whole is refused: a join on fewer columns
 /// than Hasura's would answer rows Hasura's does not.
-fn relationships(entry: &Object) -> Result<Vec<TableRelationship>, Refusal> {
+fn relationships(entry: &Object, served: Option<&str>) -> Result<Vec<TableRelationship>, Refusal> {
     const WITHIN: &str = "relationships.";
     let mut read = Vec::new();
     for relationship in list(entry, "", "relationships")? {
@@ -535,9 +590,10 @@ fn relationships(entry: &Object) -> Result<Vec<TableRelationship>, Refusal> {
             WITHIN,
             &["name", "type", "remote_table", "field_mapping", "source"],
         )?;
-        // One database is served here, and Hasura's name for its first is
-        // "default". Another source's table is not this one's.
-        if text(relationship, WITHIN, "source")?.is_some_and(|source| source != "default") {
+        // One database is served here. Another source's table is not this
+        // one's.
+        let source = text(relationship, WITHIN, "source")?;
+        if source.is_some() && source != served {
             return Err(("relationships.source".to_string(), Flaw::Unsupported));
         }
         let name = needed(relationship, WITHIN, "name")?;
@@ -728,6 +784,41 @@ mod tests {
         Actions::new(read.actions, read.types).unwrap();
     }
 
+    /// An export names the source of every relationship, and a lone database
+    /// is often called something else than `default`.
+    #[test]
+    fn a_relationship_is_to_the_one_database_whatever_its_name() {
+        let with = |sources: Value, source: Value| {
+            Action::from_hasura_metadata(&json!({"version": 3, "sources": sources,
+                "custom_types": {"objects": [{"name": "User",
+                    "fields": [{"name": "id", "type": "Int!"}],
+                    "relationships": [{"name": "orders", "type": "array", "source": source,
+                        "remote_table": "orders", "field_mapping": {"id": "user_id"}}]}]}}))
+        };
+        let source = |name: &str, kind: &str| json!({"name": name, "kind": kind, "tables": []});
+        let (main, default) = (source("main", "postgres"), source("default", "postgres"));
+        let mssql = source("default", "mssql");
+        for (sources, of, is_read) in [
+            (json!([]), "default", true),
+            (json!([]), "main", false),
+            (json!([main]), "main", true),
+            (json!([main]), "default", false),
+            (json!([mssql, main]), "main", true),
+            (json!([mssql, main]), "default", false),
+            (json!([main, default]), "default", true),
+            (json!([main, default]), "main", false),
+            (json!([main, source("b", "postgres")]), "main", false),
+        ] {
+            let read = with(sources.clone(), json!(of));
+            assert_eq!(read.is_ok(), is_read, "{of} of {sources}");
+        }
+        let refused = with(json!([main, default]), json!("main")).unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("custom type \"User\": relationships.source is not supported"));
+        assert!(with(json!([main]), json!(null)).is_ok());
+    }
+
     #[test]
     fn transforms_are_read_in_both_versions() {
         let read = read(json!({"actions": [
@@ -760,6 +851,26 @@ mod tests {
         assert!(ignored[0].starts_with(start), "{}", ignored[0]);
         assert_eq!(read.actions.len(), 4);
         Actions::new(read.actions, read.types).unwrap();
+    }
+
+    #[test]
+    fn a_session_variable_a_transform_would_not_find_is_listed() {
+        let listed = |template: &str| {
+            let transform = json!({"version": 2, "query_params": {"a": template}});
+            let answer = json!({"version": 2, "body":
+                {"action": "transform", "template": template}});
+            let entry = entry(
+                "a",
+                json!({"request_transform": transform, "response_transform": answer}),
+            );
+            ignored(&read(json!({"actions": [entry]})))
+        };
+        let found = listed("{{$session_variables['x-hasura-org_id']}}");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("action \"a\": definition.request_transform: it names"));
+        assert!(found[1].starts_with("action \"a\": definition.response_transform: it names"));
+        let dashes = "{{$session_variables['x-hasura-org-id']}} a_b";
+        assert_eq!(listed(dashes), [""; 0]);
     }
 
     #[test]

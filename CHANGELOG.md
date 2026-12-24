@@ -394,6 +394,23 @@ token fixes, and `postrust-proxy` 2.1.0.
 
 ### Fixed
 
+- **A number sent after a number of another kind is the number stored.** The
+  same statement sent on one connection with a whole number and then a
+  fraction -- `total: 5` and then `total: 5.5` in the same GraphQL mutation,
+  or the same REST filter -- reused the statement prepared for the first,
+  and PostgreSQL read the second value's bytes as the first one's type: 5.5
+  was stored as 4617878467915022336, and a filter compared with a number
+  nobody sent. Some such requests failed instead ("insufficient data left in
+  message"). It affected the server (not the Worker), wherever one statement
+  text carried values of different JSON types, in the releases built on
+  sqlx 0.9. A statement is now prepared once for each set of types it is
+  sent.
+- **Hasura metadata from a running Hasura loads in the plugins.** A remote
+  schema URL or header with a `{{VARIABLE}}` inside other text, an action
+  relationship naming a source other than `default`, and an event trigger
+  with `columns` on an insert or a delete each stopped a plugin loading an
+  export; the last now sends the whole row, as Hasura does.
+
 - **A GraphQL caller with a Hasura role is answered when there is no permission
   document**, as its database role. It was refused with `permission-error`.
 - **`order_by` through a relationship takes the `_nulls_first` and `_nulls_last`

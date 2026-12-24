@@ -204,9 +204,10 @@ fn main() -> anyhow::Result<()> {
 | In the metadata | What happens |
 |---|---|
 | Not metadata, or two event triggers or two cron triggers of one name | The load fails |
-| A payload of selected columns, `trigger_on_replication: true`, a schedule or a template that cannot be read, a transform with another `template_engine` than Kriti, a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
+| A payload of selected columns, `trigger_on_replication: true`, a schedule or a template that cannot be read, a transform with another `template_engine` than Kriti, or one that names a session variable with `_` in it ([see below](#differences-from-hasura)), a key this crate does not know | The trigger is left out and listed in `skipped`, with the reason |
 | A trigger on another source than the PostgreSQL one named `default` (or the only PostgreSQL one there is) | The same |
 | `cleanup_config` | The trigger is loaded, and the key is listed in `ignored`. Use retention instead |
+| A list of `columns` for an insert or a delete | The same. It has no effect in Hasura either, which sends the whole row: `payload` is what selects columns |
 | A `content_type` in a `request_transform`, other than `application/json` | The same. It has no effect in Hasura either: a `Content-Type` in `request_headers` has |
 
 **Look at `skipped`**: nothing is delivered for a trigger in it. `read.complete_all()?` gives the triggers only if there are none. A `{{NAME}}` template is kept as it is, and a variable that is not set is found by `EventTriggers::new` and `cron_triggers`, which fail. The capture triggers still have to be created, with `sql::create_trigger_sql` for each event trigger loaded. Turn a trigger off in Hasura before it is created here, or both deliver.
@@ -354,10 +355,13 @@ So point a trigger only at a webhook that may know all of it, and keep out of th
 
 ## Differences from Hasura
 
-Checked against the source of graphql-engine v2.48.1.
+Checked against the source of graphql-engine v2.48.1, and what a webhook receives against a running v2.50.1.
 
 | | Hasura | Here |
 |---|---|---|
+| `event.trace_context` | The trace of the request, or null | Not there |
+| `created_at` of an event | UTC, without saying so: `2026-01-02T03:04:05.678901` | With a `Z` |
+| A session variable with `_` in its name, `x-hasura-org_id` | Under that name | `x-hasura-org-id`, in the payload and for a transform |
 | `Retry-After` | No limit on the time, nor on how often it gets another attempt | At most 24 hours, and 100 attempts beyond `num_retries` |
 | `{{ NAME }}` with spaces | The spaces are part of the name | They are not |
 | A `{{` that is never closed | Sent as it is written | Refused |

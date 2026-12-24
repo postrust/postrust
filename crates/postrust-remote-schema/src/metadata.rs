@@ -10,9 +10,14 @@
 //! | what is found | what happens |
 //! |---|---|
 //! | `type_names.mapping`, `field_names` | refused: names would not be those clients use |
-//! | a `{{...}}` template in the URL or a header | refused: it would be sent as it is |
 //! | a key that is not known | refused: what it would have changed is not known either |
 //! | a relationship that cannot be served | ignored: the field is not there |
+//! | an inherited role whose roles have part of a remote | ignored: it has nothing of the remote unless it is given its own |
+//!
+//! `{{NAME}}` in the URL or in a header's value is kept as it is written, and
+//! filled in from the environment by
+//! [`RemoteSchemas::new`](crate::RemoteSchemas::new), which fails where the
+//! variable is not set.
 //!
 //! Hasura sends the caller's session variables to every remote, so each one
 //! read here has [`RemoteSchema::send_session_variables`] on, and
@@ -135,7 +140,6 @@ fn list_of(refused: &[RefusedRemote]) -> String {
 
 const UNKNOWN: &str = "is not supported";
 const MALFORMED: &str = "is missing or malformed";
-const TEMPLATE: &str = "has a {{...}} template, which is not supported; use the `from_env` key";
 
 /// A key and what is wrong with it.
 type Refusal = (String, &'static str);
@@ -217,6 +221,7 @@ impl RemoteSchema {
             return Err(MetadataError::Refused(refused));
         }
         relationships(metadata, &mut read)?;
+        inherited_roles(metadata, &mut read)?;
         Ok(read)
     }
 }
@@ -282,7 +287,7 @@ fn remote(entry: &Object) -> Result<RemoteSchema, Refusal> {
         text(definition, WITHIN, "url")?,
         text(definition, WITHIN, "url_from_env")?,
     ) {
-        (Some(url), None) => RemoteSchema::new(name, literal(url, "definition.url")?),
+        (Some(url), None) => RemoteSchema::templated(name, url),
         (None, Some(variable)) => RemoteSchema::from_env(name, variable),
         _ => return Err(malformed("definition.url")),
     }
@@ -341,7 +346,7 @@ fn headers(mut remote: RemoteSchema, definition: &Object) -> Result<RemoteSchema
             text(header, WITHIN, "value")?,
             text(header, WITHIN, "value_from_env")?,
         ) {
-            (Some(value), None) => remote.header(name, literal(value, "definition.headers")?),
+            (Some(value), None) => remote.templated_header(name, value),
             (None, Some(variable)) => remote.header_from_env(name, variable),
             _ => return Err(malformed("definition.headers.value")),
         };
@@ -594,6 +599,45 @@ fn relationships(metadata: &Value, read: &mut HasuraRemoteSchemas) -> Result<(),
     Ok(())
 }
 
+/// List each inherited role that has part of a remote in Hasura, by way of the
+/// roles it is made of, and nothing of it here. Hasura derives a schema for it
+/// from theirs. That is not done here, and the role would otherwise lose its
+/// fields without a word.
+fn inherited_roles(metadata: &Value, read: &mut HasuraRemoteSchemas) -> Result<(), MetadataError> {
+    let Some(document) = metadata.get("metadata").unwrap_or(metadata).as_object() else {
+        return Ok(());
+    };
+    let wrong = || shape("inherited_roles is not a list of a role_name and a role_set each");
+    let mut inherited = Vec::new();
+    for entry in list(document, "", "inherited_roles").map_err(|_| wrong())? {
+        let name = entry.get("role_name").and_then(Value::as_str);
+        let of = entry.get("role_set").and_then(Value::as_array);
+        let of: Option<Vec<&str>> = of.and_then(|of| of.iter().map(Value::as_str).collect());
+        inherited.push(name.zip(of).ok_or_else(wrong)?);
+    }
+    for remote in &read.remotes {
+        let mut have: BTreeSet<&str> = remote
+            .role_schemas
+            .iter()
+            .map(|(role, _)| role.as_str())
+            .collect();
+        // Until nothing changes, for one made of another that is inherited.
+        while let Some((name, _)) = inherited
+            .iter()
+            .find(|(name, of)| !have.contains(name) && of.iter().any(|role| have.contains(role)))
+        {
+            have.insert(*name);
+            read.ignored.push(IgnoredSetting {
+                remote: Some(remote.name.clone()),
+                key: format!("the inherited role {name:?}"),
+                effect: "it has nothing of this remote, though a role it is made of has part of \
+                         it: give it a schema with `role_schema`",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Add one relationship, or say why it is left out.
 fn add_relationship(
     table: &Object,
@@ -725,15 +769,6 @@ fn only(of: &Object, within: &str, known: &[&str]) -> Result<(), Refusal> {
     {
         Some((key, _)) => Err((format!("{within}{key}"), UNKNOWN)),
         None => Ok(()),
-    }
-}
-
-/// Hasura fills a template in. Sent as it is, it would be another URL or a
-/// wrong credential.
-fn literal<'a>(value: &'a str, key: &str) -> Result<&'a str, Refusal> {
-    match value.contains("{{") {
-        true => Err((key.to_string(), TEMPLATE)),
-        false => Ok(value),
     }
 }
 
@@ -917,15 +952,10 @@ mod tests {
                 "definition.customization.type_names.new",
             ),
             (json!({"new_in_v9": 1}), "definition.new_in_v9"),
-            (json!({"url": "https://{{SECRET}}/"}), "definition.url"),
             (json!({"url": null}), "definition.url"),
             (json!({"url_from_env": "SECRET"}), "definition.url"),
             (json!({"url": ["SECRET"]}), "definition.url"),
             (json!({"timeout_seconds": -1}), "definition.timeout_seconds"),
-            (
-                json!({"headers": [{"name": "a", "value": "x {{SECRET}}"}]}),
-                "definition.headers",
-            ),
             (
                 json!({"headers": [{"name": "a", "value": "SECRET", "value_from_env": "B"}]}),
                 "definition.headers.value",
@@ -947,6 +977,71 @@ mod tests {
             let refused = refused.to_string();
             assert!(refused.contains("\"bad\"") && refused.contains(key));
             assert!(!refused.contains("SECRET"), "{refused}");
+        }
+    }
+
+    /// Hasura's console suggests a URL of this form, and an export has it as it
+    /// was written.
+    #[test]
+    fn a_template_is_filled_in_from_the_environment() {
+        std::env::set_var("REMOTE_METADATA_TEST_HOST", "remote.example.com");
+        std::env::set_var("REMOTE_METADATA_TEST_TOKEN", "{{sesame}}");
+        let resolve = |url: &str, header: &str| {
+            let extra = json!({"url": url, "headers": [{"name": "a", "value": header}]});
+            load(json!([entry("a", extra)])).remotes[0].resolve()
+        };
+        let (url, headers) = resolve(
+            "https://{{REMOTE_METADATA_TEST_HOST}}/graphql",
+            "Bearer {{ REMOTE_METADATA_TEST_TOKEN }}",
+        )
+        .unwrap();
+        assert_eq!(url.as_str(), "https://remote.example.com/graphql");
+        // What a variable holds is not a template itself.
+        assert_eq!(headers["a"], "Bearer {{sesame}}");
+
+        for (url, header, says) in [
+            ("https://{{REMOTE_METADATA_TEST_NONE}}/", "b", "TEST_NONE"),
+            (
+                "https://a/",
+                "SECRET {{REMOTE_METADATA_TEST_NONE}}",
+                "TEST_NONE",
+            ),
+            ("https://SECRET/{{A", "b", "never closed"),
+            ("https://a/", "SECRET {{A", "never closed"),
+        ] {
+            let refused = resolve(url, header).unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+            assert!(!refused.contains("SECRET"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_inherited_role_that_has_less_than_in_hasura_is_listed() {
+        let mut a = entry("a", json!({}));
+        a["permissions"] = json!([
+            {"role": "user", "definition": {"schema": "type Query { a: Int }"}},
+            {"role": "own", "definition": {"schema": "type Query { a: Int }"}}]);
+        let read = load(json!({
+            "version": 3, "sources": [], "remote_schemas": [a, entry("b", json!({}))],
+            "inherited_roles": [
+                {"role_name": "outer", "role_set": ["guest", "inner"]},
+                {"role_name": "inner", "role_set": ["user", "guest"]},
+                {"role_name": "own", "role_set": ["user"]},
+                {"role_name": "nothing", "role_set": ["guest"]}]
+        }));
+        let listed: Vec<String> = read.ignored.iter().map(ToString::to_string).collect();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        for (listed, role) in listed.iter().zip(["inner", "outer"]) {
+            let start = format!("remote schema \"a\": the inherited role {role:?}: ");
+            assert!(listed.starts_with(&start), "{listed}");
+        }
+        for bad in [
+            json!({}),
+            json!([1]),
+            json!([{"role_name": "a", "role_set": [1]}]),
+        ] {
+            let metadata = json!({"version": 3, "sources": [], "inherited_roles": bad});
+            assert!(RemoteSchema::from_hasura_metadata(&metadata).is_err());
         }
     }
 

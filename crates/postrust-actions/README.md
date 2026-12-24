@@ -275,8 +275,8 @@ Nothing is run in another way than it was in Hasura. **Look at `ignored`**, whic
 | | |
 |---|---|
 | Read | `name`, `comment`, `type`, `kind`, `handler`, `arguments`, `output_type`, `headers`, `forward_client_headers`, `ignored_client_headers`, `timeout`, `request_transform`, `response_transform`, `permissions`; `scalars`, `enums`, `input_objects`, `objects` |
-| Refused | A relationship on an object type to a table of a source other than `default` |
-| Read and listed | A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent. A `content_type` in a `request_transform` other than `application/json`: Hasura 2.48.1 does not read it either, and sends what `request_headers` says |
+| Refused | A relationship on an object type to a table of another source than the PostgreSQL one named `default` (or the only PostgreSQL one there is) |
+| Read and listed | A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent. A `content_type` in a `request_transform` other than `application/json`: Hasura 2.48.1 does not read it either, and sends what `request_headers` says. A transform that names a session variable with `_` in it, which it [does not find here](#differences-from-hasura) |
 | Refused | A key that is not known, or a value that cannot be read. Nothing is loaded, and the error names every entry and the key |
 
 Transforms are read in version 2 and in version 1, which has a body's template in place of an object.
@@ -289,8 +289,13 @@ An inherited role (`inherited_roles` in the metadata) has the actions of any rol
 
 Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Schema/Action.hs`, `RQL/Types/Action.hs`, `RQL/DDL/Webhook/Transform`, `Authentication/Session.hs`).
 
+What a handler receives and a client gets back was also compared with a running 2.50.1.
+
 Different:
 
+- **A session variable with `_` in its name** has `-` here: `x-hasura-org_id` is `x-hasura-org-id` in `session_variables` and for a transform. Hasura keeps it as it was sent.
+- **An error's `extensions`** have a `path` and a `code` added where the handler's have none. Hasura adds nothing to those of a handler, and gives `$` as the path of its own.
+- **`X-Request-Id`** goes on with `forward_client_headers` only if the client sent one. Hasura makes one up.
 - **`request_query` is written again** from the query as it was parsed: the same fields, arguments and fragments, but not the client's spacing or comments. What `@skip` and `@include` left out is not in it, nor are other operations of the same document.
 - **A configured header wins** over the client's of the same name. In Hasura the client's wins unless `HASURA_GRAPHQL_CONFIGURED_HEADER_PRECEDENCE` says otherwise, which lets a client replace an action's secret.
 - **Redirects are not followed**, and an answer is read up to a limit.

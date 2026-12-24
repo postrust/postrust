@@ -324,16 +324,20 @@ What would give a caller more than in Hasura, or a client a wrong answer, is an 
 | | |
 |---|---|
 | Read | `name`, `url`, `url_from_env`, `headers`, `timeout_seconds`, `root_fields_namespace`, `type_names.prefix` and `.suffix`, `forward_client_headers`, `permissions` |
-| Refused | `type_names.mapping`, `field_names`, a `{{...}}` template, a key that is not known |
+| Refused | `type_names.mapping`, `field_names`, a key that is not known |
 | Read, of a table | `remote_relationships` with `to_remote_schema` (`remote_schema`, `lhs_fields`, `remote_field`), and the older `remote_schema`, `hasura_fields`, `remote_field` |
 | Read, of a remote | `remote_relationships` with `to_source` (`relationship_type`, `source`, `table`, `field_mapping`), or as of a table |
-| Ignored and listed | `remote_relationships` of a remote to a source that is not PostgreSQL or not in the document, to a remote that is not in the document, or that cannot be read; of a table, those with `to_source`, on a computed field, on a source that is not PostgreSQL, to a remote that is not in the document, or that cannot be read |
+| Ignored and listed | `remote_relationships` of a remote to a source that is not PostgreSQL or not in the document, to a remote that is not in the document, or that cannot be read; of a table, those with `to_source`, on a computed field, on a source that is not PostgreSQL, to a remote that is not in the document, or that cannot be read. An inherited role made of one that has part of a remote |
 
+- **`{{NAME}}`** in the URL or in a header's value stands for an environment variable, as in Hasura. `RemoteSchemas::new` reads it, and fails if it is not set. Hasura takes spaces around the name for part of it, and sends a `{{` that is never closed as it is; here the first do not count and the second is an error. In code, use `from_env` and `header_from_env`: a URL or a value given there is not a template.
+- **An inherited role** has in Hasura what the roles it is made of have. Here it has nothing of a remote until it is given a `role_schema`, and `ignored` lists it.
 - **Session variables** are sent to every remote read from metadata, as Hasura does: `send_session_variables` is on for each. A remote that is itself a Hasura, reached with its admin secret, is told the caller's role with it and answers as that role.
 - **A remote with no `permissions`** is for administrators only. Hasura gives it to every role unless `HASURA_GRAPHQL_ENABLE_REMOTE_SCHEMA_PERMISSIONS` is on, which the metadata does not say. Call `roles` or `public` on it for that.
 - **Tables**: those of every PostgreSQL source are taken to be in this server's database. A relationship on or to one that is not stops the start. **With more than one such source, look at what `to_source` leads to**: a table of another database whose name this one has too is read from this one. A document with no `sources` has the source `default` and no other.
 - **An array relationship to a table** has its `<name>_aggregate` beside it, as in Hasura, for a role that may aggregate the table. In code it is a relationship of its own, `RemoteTypeRelationship::aggregate`, there only where it is added.
 - **An object given in part** by a relationship (`{"where": {"order": {"_eq": "$id"}}}`) is one a client may add to in Hasura. Here the argument is not the client's at all. The relationship is loaded, and this is listed.
+
+`X-Request-Id` goes on with `forward_client_headers` only if the client sent one, where Hasura makes one up.
 
 Stricter than Hasura, on purpose, in what is sent (checked against the source of 2.48.1, `GraphQL/RemoteServer.hs` and `Authentication/Session.hs`): session variables are off for a remote configured in code; one that cannot be a header refuses the request; a client's `x_hasura_...` header is dropped as its `x-hasura-...` is; and the hop-by-hop headers, `Sec-WebSocket-*`, `Content-Encoding` and `Expect` are not forwarded.
 

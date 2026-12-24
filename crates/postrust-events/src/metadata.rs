@@ -11,9 +11,11 @@
 //! | a setting that changes what is captured or what the webhook receives (a payload of selected columns, a transform of another template engine) | that trigger is left out, and listed in [`HasuraTriggers::skipped`] |
 //! | a key that is not known | the same: what it would have changed is not known either |
 //! | a template that cannot be parsed | the same |
+//! | a transform that names a session variable with `_`, `x-hasura-org_id` | the same: the server keeps it as `x-hasura-org-id`, so the transform would fail and the event be lost |
 //! | a trigger on another source | the same |
 //! | `cleanup_config` | the trigger is loaded, and the key is listed in [`HasuraTriggers::ignored`] |
 //! | a `content_type` in a `request_transform`, other than `application/json` | the same: it has no effect in Hasura either, which sends `application/json` unless `request_headers` says otherwise |
+//! | a list of `columns` for an insert or a delete | the same: Hasura sends the whole row, and says what of it is sent with `payload` |
 //!
 //! `cleanup_config` differs because without it every event is still delivered
 //! as it would have been. What changes is that the log is kept longer, which
@@ -179,6 +181,13 @@ pub enum SkipReason {
     /// A key does not hold what Hasura puts there.
     #[error("{0} is missing or malformed")]
     Malformed(String),
+    /// A transform looks for a session variable under a name it does not have
+    /// here.
+    #[error(
+        "{0} names a session variable with \"_\" in it, which is kept with \"-\" here and would \
+         not be found: write it with \"-\""
+    )]
+    SessionVariable(String),
     /// It was read, and is not a trigger this crate can run.
     #[error(transparent)]
     Invalid(#[from] ConfigError),
@@ -388,6 +397,7 @@ impl HasuraTriggers {
                             });
                         }
                         self.note_content_type(&trigger.name, entry);
+                        self.note_columns(&trigger.name, entry);
                         self.triggers.push(trigger);
                     }
                     Err(reason) => self.skipped.push(SkippedTrigger {
@@ -403,6 +413,21 @@ impl HasuraTriggers {
         Ok(())
     }
 
+    /// A list of columns that reads as if the webhook received those alone.
+    fn note_columns(&mut self, trigger: &str, entry: &Map<String, Value>) {
+        for operation in ["insert", "delete"] {
+            let columns = entry
+                .get("definition")
+                .and_then(|definition| definition.get(operation)?.get("columns"));
+            if columns.is_some_and(Value::is_array) {
+                self.ignored.push(IgnoredSetting {
+                    trigger: trigger.to_string(),
+                    key: format!("definition.{operation}.columns"),
+                });
+            }
+        }
+    }
+
     fn note_content_type(&mut self, trigger: &str, entry: &Map<String, Value>) {
         let transform = entry.get(REQUEST).and_then(Value::as_object);
         if transform.is_some_and(transforms::has_idle_content_type) {
@@ -414,12 +439,32 @@ impl HasuraTriggers {
     }
 }
 
+/// Whether any text in `value` has the name of a session variable with a `_`
+/// in it. Hasura keeps a name as it was sent, and the server here keeps
+/// `x-hasura-org_id` as `x-hasura-org-id`.
+fn names_with_underscore(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.split("x-hasura-").skip(1).any(|after| {
+            after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .any(|c| c == '_')
+        }),
+        Value::Array(items) => items.iter().any(names_with_underscore),
+        Value::Object(fields) => fields.values().any(names_with_underscore),
+        _ => false,
+    }
+}
+
 /// The transform under `key`, read by `read`.
 fn transform<T>(
     entry: &Map<String, Value>,
     key: &str,
     read: impl Fn(&transforms::Object, &str) -> Result<T, transforms::Refusal>,
 ) -> Result<Option<T>, SkipReason> {
+    if entry.get(key).is_some_and(names_with_underscore) {
+        return Err(SkipReason::SessionVariable(key.to_string()));
+    }
     transforms::object(entry, "", key)
         .and_then(|of| of.map(|of| read(of, &format!("{key}."))).transpose())
         .map_err(|(key, flaw)| match flaw {
@@ -772,8 +817,21 @@ mod tests {
                 "timeout_sec is 0",
             ),
             (
-                json!({"definition": {"insert": {"columns": ["id"]}}}),
+                json!({"definition": {"insert": {"columns": "*", "payload": ["id"]}}}),
                 "selected columns",
+            ),
+            (
+                json!({"definition": {"delete": {"columns": ["id"], "payload": ["id"]}}}),
+                "selected columns",
+            ),
+            (
+                json!({"definition": {"insert": {"columns": []}}}),
+                "columns must be",
+            ),
+            (
+                json!({"request_transform": {"version": 2, "query_params":
+                    {"a": "{{$session_variables['x-hasura-org_id']}}"}}}),
+                "request_transform names a session variable with \"_\"",
             ),
             (
                 json!({"definition": {"insert": {"columns": "*", "x": 1}}}),
@@ -849,6 +907,50 @@ mod tests {
         assert_eq!(read.skipped, []);
         assert!(read.triggers[0].enable_manual);
         assert_eq!(read.triggers[0].operations, []);
+    }
+
+    /// As 2.50.1 does it: the row is sent whole, whatever the list.
+    #[test]
+    fn columns_of_an_insert_or_a_delete_are_read_past_and_reported() {
+        let read = load(v3(vec![source(
+            "default",
+            "postgres",
+            vec![with(
+                "a",
+                json!({"definition": {
+                    "insert": {"columns": ["id"]},
+                    "delete": {"columns": ["id"], "payload": "*"},
+                    "update": {"columns": ["id"]}
+                }}),
+            )],
+        )]));
+        assert_eq!(read.skipped, []);
+        assert_eq!(
+            read.triggers[0].operations,
+            [Operation::Insert, Operation::Delete, Operation::Update]
+        );
+        assert_eq!(read.triggers[0].update_columns, ["id"]);
+        let ignored: Vec<&str> = read.ignored.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(
+            ignored,
+            ["definition.insert.columns", "definition.delete.columns"]
+        );
+    }
+
+    #[test]
+    fn a_session_variable_is_looked_for_under_the_name_it_has_here() {
+        for (text, is_found) in [
+            ("{{$session_variables['x-hasura-org_id']}}", true),
+            ("a_b x-hasura-org-id c_d", false),
+            ("x-hasura-a x-hasura-b_c", true),
+            ("no_name", false),
+        ] {
+            assert_eq!(
+                names_with_underscore(&json!({"a": [text]})),
+                is_found,
+                "{text}"
+            );
+        }
     }
 
     #[test]

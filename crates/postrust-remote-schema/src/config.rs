@@ -29,20 +29,41 @@ pub const DEFAULT_BATCH_SIZE: usize = 100;
 #[derive(Clone)]
 enum Source {
     Literal(String),
+    /// With `{{NAME}}` in it for what is in the environment, as Hasura exports
+    /// a URL or a header that was written that way.
+    Template(String),
     Env(String),
 }
 
 impl Source {
     fn read(&self, remote: &str) -> Result<String, ConfigError> {
-        match self {
-            Source::Literal(value) => Ok(value.clone()),
-            Source::Env(variable) => {
-                std::env::var(variable).map_err(|_| ConfigError::MissingVariable {
-                    remote: remote.to_string(),
-                    variable: variable.clone(),
-                })
-            }
+        let variable = |name: &str| {
+            std::env::var(name).map_err(|_| ConfigError::MissingVariable {
+                remote: remote.to_string(),
+                variable: name.to_string(),
+            })
+        };
+        let written = match self {
+            Source::Literal(value) => return Ok(value.clone()),
+            Source::Env(name) => return variable(name),
+            Source::Template(written) => written,
+        };
+        // Read as the actions and the event triggers read one: spaces around
+        // the name do not count, and what a variable holds is not looked at
+        // for more templates.
+        let mut filled = String::with_capacity(written.len());
+        let mut rest = written.as_str();
+        while let Some((before, after)) = rest.split_once("{{") {
+            let (name, after) = after.split_once("}}").ok_or_else(|| ConfigError::Invalid {
+                remote: remote.to_string(),
+                reason: "a \"{{\" in the URL or in a header is never closed".to_string(),
+            })?;
+            filled.push_str(before);
+            filled.push_str(&variable(name.trim())?);
+            rest = after;
         }
+        filled.push_str(rest);
+        Ok(filled)
     }
 }
 
@@ -51,7 +72,7 @@ impl Source {
 impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Source::Literal(_) => f.write_str("<given>"),
+            Source::Literal(_) | Source::Template(_) => f.write_str("<given>"),
             Source::Env(variable) => write!(f, "<from {variable}>"),
         }
     }
@@ -119,6 +140,13 @@ impl RemoteSchema {
         Self::at(name.into(), Source::Env(variable.into()))
     }
 
+    /// As [`new`](Self::new), with `{{NAME}}` in `url` for the environment
+    /// variable of that name. Only for a URL out of Hasura's metadata: one
+    /// given in code goes out as it is written.
+    pub(crate) fn templated(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::at(name.into(), Source::Template(url.into()))
+    }
+
     fn at(name: String, url: Source) -> Self {
         RemoteSchema {
             name,
@@ -146,6 +174,18 @@ impl RemoteSchema {
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers
             .push((name.into(), Source::Literal(value.into())));
+        self
+    }
+
+    /// As [`header`](Self::header), with templates as in
+    /// [`templated`](Self::templated).
+    pub(crate) fn templated_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.headers
+            .push((name.into(), Source::Template(value.into())));
         self
     }
 
