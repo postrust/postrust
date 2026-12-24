@@ -238,6 +238,7 @@ pub struct SchemaExtender {
     pub(crate) query: Vec<RootField>,
     pub(crate) mutation: Vec<RootField>,
     pub(crate) types: Vec<(String, Type)>,
+    pub(crate) scalars: Vec<String>,
     pub(crate) tables: Vec<TableField>,
 }
 
@@ -265,6 +266,17 @@ impl SchemaExtender {
     pub fn register(&mut self, ty: impl Into<Type>) -> &mut Self {
         let ty = ty.into();
         self.types.push((type_name(&ty), ty));
+        self
+    }
+
+    /// A scalar the added fields name, which the schema may have already:
+    /// `uuid`, `timestamptz` and the like, which are there for a role only
+    /// when a column it may read is of that type. Registered if the schema
+    /// has no type of the name, and otherwise the schema's own is used --
+    /// where [`register`](Self::register) would refuse the clash, and with it
+    /// the role's whole schema.
+    pub fn scalar(&mut self, name: impl Into<String>) -> &mut Self {
+        self.scalars.push(name.into());
         self
     }
 
@@ -350,6 +362,7 @@ pub(crate) fn gather(
             .chain(&added.mutation)
             .map(|field| field.name.as_str())
             .chain(added.types.iter().map(|(name, _)| name.as_str()))
+            .chain(added.scalars.iter().map(String::as_str))
             .chain(added.tables.iter().map(|field| field.name.as_str()))
             .find(|name| reserved(name))
         {
@@ -378,6 +391,14 @@ pub(crate) fn gather(
                     "extension \"{name}\" registers the type \"{type_name}\", which the schema \
                      already has"
                 ));
+            }
+        }
+        // After the types, so that an extension registering a type and also
+        // naming it this way is not refused for clashing with itself.
+        for scalar in added.scalars {
+            if taken.types.insert(scalar.clone()) {
+                let ty = Type::Scalar(async_graphql::dynamic::Scalar::new(&scalar));
+                all.types.push((scalar, ty));
             }
         }
         all.query.extend(added.query);

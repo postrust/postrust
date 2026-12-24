@@ -158,6 +158,33 @@ fn path_for(error: &ServerError) -> String {
     rendered
 }
 
+/// An extension a resolver sets to `true` on an error whose extensions are
+/// another party's words and are passed on as they are: an action's handler
+/// refusing a request with a code of its own. Without it a code this server
+/// does not know is answered as `unexpected` and every other extension is
+/// dropped, which is right for an error of this server's making.
+pub const EXTENSIONS_VERBATIM: &str = "postrust:verbatim";
+
+/// The extensions of an error marked [`EXTENSIONS_VERBATIM`], with the path
+/// and the code Hasura always gives filled in where they are missing.
+fn verbatim(error: &ServerError) -> Option<Value> {
+    let extensions = error.extensions.as_ref()?;
+    if extensions.get(EXTENSIONS_VERBATIM).map(value_of) != Some(Value::Bool(true)) {
+        return None;
+    }
+    let Value::Object(mut passed) = serde_json::to_value(extensions).ok()? else {
+        return None;
+    };
+    passed.remove(EXTENSIONS_VERBATIM);
+    if !passed.get("code").is_some_and(Value::is_string) {
+        passed.insert("code".to_string(), json!("unexpected"));
+    }
+    if !passed.get("path").is_some_and(Value::is_string) {
+        passed.insert("path".to_string(), json!(path_for(error)));
+    }
+    Some(Value::Object(passed))
+}
+
 /// Convert an async-graphql response into Hasura's envelope.
 pub fn envelope(response: Response) -> Value {
     if !response.errors.is_empty() {
@@ -165,6 +192,9 @@ pub fn envelope(response: Response) -> Value {
             .errors
             .iter()
             .map(|error| {
+                if let Some(extensions) = verbatim(error) {
+                    return json!({"message": error.message, "extensions": extensions});
+                }
                 json!({
                     "message": error.message,
                     "extensions": {
@@ -2600,6 +2630,33 @@ mod variable_position_tests {
 
 #[cfg(test)]
 mod coercion_tests {
+    #[test]
+    fn extensions_marked_verbatim_are_passed_on_whole() {
+        let error = |verbatim: bool| {
+            let mut error = super::ServerError::new("no", None);
+            let mut extensions = async_graphql::ErrorExtensionValues::default();
+            extensions.set("code", "out-of-stock");
+            extensions.set("left", 0);
+            if verbatim {
+                extensions.set(super::EXTENSIONS_VERBATIM, true);
+            }
+            error.extensions = Some(extensions);
+            let mut response = super::Response::new(async_graphql::Value::Null);
+            response.errors = vec![error];
+            super::envelope(response)
+        };
+        assert_eq!(
+            error(true),
+            serde_json::json!({"errors": [{"message": "no", "extensions": {
+                "code": "out-of-stock", "left": 0, "path": "$"}}]})
+        );
+        assert_eq!(
+            error(false),
+            serde_json::json!({"errors": [{"message": "no", "extensions": {
+                "code": "unexpected", "path": "$"}}]})
+        );
+    }
+
     use super::*;
     use async_graphql::dynamic::*;
 

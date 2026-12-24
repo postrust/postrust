@@ -1,0 +1,233 @@
+//! Requests to a handler.
+//!
+//! Where a request goes is the operator's configuration and nothing else: no
+//! part of a client's query reaches the URL. A redirect is an error rather
+//! than followed, since following one would send the arguments, the session
+//! and the credentials to an address nobody configured.
+//!
+//! Nothing refuses a URL that names or resolves to a private address: an
+//! internal service is the normal thing to configure here, and only the
+//! operator can configure one.
+
+use crate::config::ConfigError;
+use reqwest::header::HeaderMap;
+use reqwest::{StatusCode, Url};
+use serde_json::{Map, Value};
+use std::time::Duration;
+
+/// How much of an answer nobody can use goes in the log.
+const MAX_LOGGED: usize = 1024;
+
+/// The client every handler is asked through. Timeouts are per action, so they
+/// are set on each request.
+pub(crate) fn http_client() -> Result<reqwest::Client, ConfigError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("postrust-actions/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| ConfigError::HttpClient(describe(e)))
+}
+
+/// Why a handler gave no answer.
+///
+/// The messages go to the client, and so say nothing of what the handler
+/// answered or where it is. [`Failure::detail`] has that, for the log.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Failure {
+    #[error("its handler did not answer in time")]
+    TimedOut(Duration),
+    #[error("its handler could not be called")]
+    Unreachable(String),
+    #[error("its handler's answer cannot be used")]
+    Unusable(String),
+    /// The handler's own refusal, which was written for the client.
+    #[error("{message}")]
+    Refused {
+        message: String,
+        extensions: Map<String, Value>,
+    },
+}
+
+impl Failure {
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            Failure::TimedOut(timeout) => format!("no answer within {timeout:?}"),
+            Failure::Unreachable(detail) | Failure::Unusable(detail) => detail.clone(),
+            Failure::Refused { message, .. } => message.clone(),
+        }
+    }
+}
+
+/// Where one action's handler is.
+pub(crate) struct Endpoint {
+    pub(crate) client: reqwest::Client,
+    pub(crate) url: Url,
+    /// The configured headers, which every request has.
+    pub(crate) headers: HeaderMap,
+    pub(crate) timeout: Duration,
+    pub(crate) max_bytes: usize,
+}
+
+impl Endpoint {
+    /// Send `payload` and return what the handler answers. `headers` are all
+    /// there are to send, the configured ones included.
+    pub(crate) async fn call(&self, payload: &Value, headers: HeaderMap) -> Result<Value, Failure> {
+        // The timeout covers the body too: it runs until the last byte.
+        let mut response = self
+            .client
+            .post(self.url.clone())
+            .headers(headers)
+            .timeout(self.timeout)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| self.failure(e))?;
+
+        let status = response.status();
+        let too_large = || {
+            Failure::Unusable(format!(
+                "HTTP status {} and more than {} bytes",
+                status.as_u16(),
+                self.max_bytes
+            ))
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > self.max_bytes as u64)
+        {
+            return Err(too_large());
+        }
+        // Counted as it arrives: the header is only what the handler says.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| self.failure(e))? {
+            if bytes.len() + chunk.len() > self.max_bytes {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        read(status, &bytes)
+    }
+
+    fn failure(&self, e: reqwest::Error) -> Failure {
+        if e.is_timeout() {
+            Failure::TimedOut(self.timeout)
+        } else {
+            Failure::Unreachable(describe(e))
+        }
+    }
+}
+
+/// Read an answer as Hasura does (`callWebhook`): a 2xx is the output, a 4xx
+/// that says why is an error for the client, and there is nothing else.
+fn read(status: StatusCode, bytes: &[u8]) -> Result<Value, Failure> {
+    let unusable = |what: &str| {
+        let start = bytes.get(..MAX_LOGGED).unwrap_or(bytes);
+        Failure::Unusable(format!(
+            "HTTP status {} and {what}: {:?}",
+            status.as_u16(),
+            String::from_utf8_lossy(start)
+        ))
+    };
+    if status.is_success() {
+        return serde_json::from_slice(bytes).map_err(|_| unusable("a body that is not JSON"));
+    }
+    if !status.is_client_error() {
+        return Err(unusable("neither a 2xx nor a 4xx"));
+    }
+    let Ok(Value::Object(mut body)) = serde_json::from_slice(bytes) else {
+        return Err(unusable("a body that is not a JSON object"));
+    };
+    let Some(Value::String(message)) = body.remove("message") else {
+        return Err(unusable("no \"message\" in the body"));
+    };
+    let extensions = match (body.remove("extensions"), body.remove("code")) {
+        // Hasura passes over a `code` beside `extensions`, whether or not
+        // there is one within.
+        (Some(Value::Object(extensions)), _) => extensions,
+        // The older form.
+        (_, Some(code @ Value::String(_))) => Map::from_iter([("code".to_string(), code)]),
+        _ => Map::new(),
+    };
+    Err(Failure::Refused {
+        message,
+        extensions,
+    })
+}
+
+/// What went wrong, with the causes reqwest keeps behind its own summary, and
+/// without the URL, which may hold a credential.
+fn describe(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut message = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    fn answered(status: u16, body: &str) -> Result<Value, Failure> {
+        read(StatusCode::from_u16(status).unwrap(), body.as_bytes())
+    }
+
+    #[test]
+    fn a_success_is_its_json() {
+        assert_eq!(answered(200, "{\"a\": 1}").unwrap(), json!({"a": 1}));
+        assert_eq!(answered(201, "null").unwrap(), json!(null));
+        assert!(matches!(answered(204, ""), Err(Failure::Unusable(_))));
+    }
+
+    #[test]
+    fn a_4xx_with_a_message_is_the_handlers_refusal() {
+        for (body, expected) in [
+            (json!({"message": "no"}), json!({})),
+            (json!({"message": "no", "code": "c"}), json!({"code": "c"})),
+            (
+                json!({"message": "no", "code": "old", "extensions": {"code": "c", "n": 1}}),
+                json!({"code": "c", "n": 1}),
+            ),
+            (
+                json!({"message": "no", "code": "old", "extensions": {"n": 1}}),
+                json!({"n": 1}),
+            ),
+        ] {
+            match answered(422, &body.to_string()) {
+                Err(Failure::Refused {
+                    message,
+                    extensions,
+                }) => {
+                    assert_eq!(message, "no");
+                    assert_eq!(Value::Object(extensions), expected);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn anything_else_is_logged_and_not_told() {
+        for (status, body) in [
+            (500, r#"{"message": "secret"}"#),
+            (302, r#"{"message": "secret"}"#),
+            (200, "secret"),
+            (400, "secret"),
+            (400, r#""secret""#),
+            (400, r#"{"message": 1, "x": "secret"}"#),
+        ] {
+            let failure = answered(status, body).unwrap_err();
+            assert!(!failure.to_string().contains("secret"), "{failure}");
+            assert!(!failure.to_string().contains(&status.to_string()));
+            assert!(failure.detail().contains("secret"), "{}", failure.detail());
+        }
+        let long = "é".repeat(MAX_LOGGED * 2);
+        assert!(answered(500, &long).unwrap_err().detail().len() < MAX_LOGGED * 2);
+    }
+}

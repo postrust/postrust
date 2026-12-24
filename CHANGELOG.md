@@ -40,6 +40,20 @@ releases are described by their tags and the pull requests behind them.
   secret, which still settles a request on its own. With a hook, tokens are
   not read on `/v1/graphql`; REST is unchanged. See
   [`docs/configuration.md`](docs/configuration.md).
+- **Actions** (`crates/postrust-actions`, an unpublished plugin crate):
+  Hasura actions. A query or mutation field answered by an HTTP handler in
+  Hasura's contract, with custom input, object, enum and scalar types, given
+  in code or read from Hasura metadata (`actions`, `custom_types`). Open to
+  the roles an action names and to an administrator. The handler's answer is
+  checked against the declared type; its refusal reaches the client with its
+  own message and `extensions`. Asynchronous actions, actions with a request
+  or response transform and relationships on custom types are left out and
+  listed, never run in a changed way. See the crate's README for the
+  differences from Hasura.
+- **Plugins: `SchemaExtender::scalar`** names a scalar the schema may have
+  already (`uuid`, `timestamptz`), adding it only where it is missing. An
+  error marked `postrust_graphql::hasura::EXTENSIONS_VERBATIM` keeps all of
+  its `extensions` in the answer, for a refusal that is another server's.
 - **Plugins.** `postrust_server::Plugin`, added with `Builder::plugin`: routes,
   a layer around the whole application, a start-up check, background work and
   a schema reload hook and GraphQL root fields of its own (never in place of

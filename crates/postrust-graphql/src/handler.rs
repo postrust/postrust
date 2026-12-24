@@ -473,7 +473,7 @@ pub async fn graphql_handler(
 /// the operations it runs. `postrust-server` serves its WebSocket routes with
 /// its own handler, which settles the identity from `connection_init` exactly
 /// as an HTTP request's is settled; an embedder needing the same must insert a
-/// [`GraphQLContext`](crate::context::GraphQLContext) per operation itself.
+/// [`GraphQLContext`] per operation itself.
 pub async fn graphql_ws_handler(
     State(state): State<Arc<GraphQLState>>,
     protocol: async_graphql_axum::GraphQLProtocol,

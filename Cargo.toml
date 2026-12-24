@@ -14,6 +14,7 @@ members = [
     "crates/postrust-hasura-metadata",
     "crates/postrust-events",
     "crates/postrust-remote-schema",
+    "crates/postrust-actions",
 ]
 # A crate of its own, depending on postrust-server as a project of yours would.
 # Not a member because every Dockerfile here copies `Cargo.toml` and `crates/`

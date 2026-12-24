@@ -2793,6 +2793,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "postrust-actions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-graphql-value",
+ "axum",
+ "indexmap",
+ "postrust-auth",
+ "postrust-core",
+ "postrust-server",
+ "pretty_assertions",
+ "reqwest",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+]
+
+[[package]]
 name = "postrust-auth"
 version = "4.0.0"
 dependencies = [
