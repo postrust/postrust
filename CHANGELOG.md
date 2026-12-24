@@ -7,6 +7,12 @@ releases are described by their tags and the pull requests behind them.
 
 ### Security
 
+- **A PEM block as the JWT secret is refused at start-up.** A PEM public key
+  or certificate in `PGRST_JWT_SECRET` -- the form Hasura's `key` takes --
+  was used as an HS256 secret, so anyone holding the public key could sign a
+  token the server believed. It affected only servers configured that way,
+  in every release up to 4.0.0. Such a server now does not start, and says
+  to give the key as a JWK or a JWKS URL.
 - **A reserved session variable spelled with an underscore is dropped.** An
   `x-hasura-admin_secret` header or claim was kept as a session variable
   (holding whatever the caller sent, not the server's secret) and shown to
@@ -74,6 +80,17 @@ releases are described by their tags and the pull requests behind them.
   durations, backlogs, deletions and abandoned calls, exported with the
   server's own over OTLP and at `/metrics`. Call
   `postrust_server::otel::init_metrics` before building the application.
+- **Storage plugin** (`postrust-storage`, unpublished): files in an
+  S3-compatible store, with their rows in `storage.files`. A caller uploads,
+  downloads and deletes by presigned URL if their role may insert, select
+  and delete the row: the plugin asks the server's own GraphQL endpoint as
+  the caller, so the permission document decides. Bytes do not pass through
+  the server. Serving the `storage` schema also serves the table over REST,
+  where a permission document's filters do not apply: the README has the
+  row-level security to add. Tested against RustFS only.
+- **Identity providers guide** (`docs/auth-providers.md`) and a runnable
+  example (`examples/auth-bridge`): Nhost Auth, Supabase Auth and Keycloak in
+  front of Postrust, each checked end to end by the example's `verify.sh`.
 - **Plugins: `postrust_server::observe::admit`** lets a plugin's layer refuse
   an operation by its verified caller before it runs -- a limit for each
   role or user -- over REST, for each part of a GraphQL batch, and for each

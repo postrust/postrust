@@ -3162,6 +3162,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "postrust-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "hex",
+ "hmac",
+ "http",
+ "jsonwebtoken 9.3.1",
+ "percent-encoding",
+ "postrust-core",
+ "postrust-server",
+ "postrust-sql",
+ "pretty_assertions",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "postrust-webhook-transform"
 version = "0.1.0"
 dependencies = [

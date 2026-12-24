@@ -529,6 +529,18 @@ Reloads are counted, not queued: two in quick succession may be seen as one.
 That is right for "read the cache again" and wrong for anything that needs each
 one. With `db_channel_enabled` off, neither ever fires.
 
+## Acting as the Caller
+
+What a role may do with a row is decided where GraphQL operations are
+answered, and nowhere else: SQL a route runs as the caller's database role
+does not go by the permission document. A plugin whose routes must respect
+it can ask the server itself. [`layer`](#layer) is handed the whole
+application; a plugin may keep a clone of that `Router`, put it on the
+requests under its own prefix, and have its routes send it
+`POST /v1/graphql` with the caller's headers -- in process, with no socket.
+Whatever identifies a caller and limits them then applies unchanged.
+`crates/postrust-storage` is built this way; see `src/caller.rs` there.
+
 ## Metrics From a Plugin
 
 A plugin records metrics through OpenTelemetry's global meter:

@@ -18,6 +18,7 @@ members = [
     "crates/postrust-kriti",
     "crates/postrust-webhook-transform",
     "crates/postrust-audit",
+    "crates/postrust-storage",
 ]
 # A crate of its own, depending on postrust-server as a project of yours would.
 # Not a member because every Dockerfile here copies `Cargo.toml` and `crates/`
