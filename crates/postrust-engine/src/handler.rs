@@ -626,7 +626,17 @@ pub fn authorization(headers: &http::HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
 }
 
-/// Who a request is, from its `Authorization` header.
+/// A request's headers as `postrust_auth` takes them. Bytes, so that one
+/// cookie that is not ASCII does not take the rest of its header with it.
+pub fn header_pairs(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect()
+}
+
+/// Who a request is, from the token it carries: in `Authorization`, or where
+/// a Hasura JWT secret says.
 ///
 /// The one place a request is authenticated: REST calls this, and so does a
 /// host's own route that wants its caller to be who REST would say it is --
@@ -649,21 +659,36 @@ pub async fn authenticate<S: State>(
     state: &S,
     headers: &http::HeaderMap,
 ) -> Result<postrust_auth::AuthResult, postrust_core::Error> {
-    let header = authorization(headers);
-    postrust_auth::ensure_keys(header, state.jwt_config()).await;
+    let pairs = header_pairs(headers);
+    postrust_auth::ensure_keys_for(&pairs, state.jwt_config()).await;
     let auth_span = debug_span!("auth", role = Empty, "jwt.cache" = Empty);
     let auth_result = auth_span
         .in_scope(|| match state.jwt_cache() {
             Some(cache) => {
-                let (result, outcome) = cache.authenticate_with_outcome(header, state.jwt_config());
+                let (result, outcome) =
+                    cache.authenticate_request_with_outcome(&pairs, state.jwt_config());
                 auth_span.record("jwt.cache", outcome.as_str());
                 result
             }
-            None => postrust_auth::authenticate(header, state.jwt_config()),
+            None => postrust_auth::authenticate_request(&pairs, state.jwt_config()),
         })
-        .map_err(jwt_error)?;
+        .map_err(auth_failure)?;
     auth_span.record("role", auth_result.role.as_str());
     Ok(auth_result)
+}
+
+/// [`jwt_error`], for the refusals it has no variant for. A token that
+/// verified and claims the wrong thing is PGRST303, as any such token is, and
+/// one that is not a token this server takes is PGRST301.
+fn auth_failure(failure: postrust_auth::AuthFailure) -> postrust_core::Error {
+    use postrust_auth::AuthFailure;
+
+    match failure {
+        AuthFailure::Jwt(error) => jwt_error(error),
+        AuthFailure::HasuraClaims(error) => postrust_core::Error::JwtClaim(error.message),
+        AuthFailure::TokenType => postrust_core::Error::JwtClaim(failure.to_string()),
+        other => postrust_core::Error::InvalidJwt(other.to_string()),
+    }
 }
 
 /// Classify a JWT failure the way PostgREST reports it.

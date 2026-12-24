@@ -270,7 +270,7 @@ pub fn unreadable_boolean_header<'a>(headers: &[(&'a str, &'a str)]) -> Option<S
 pub const ROLE_NOT_ALLOWED: &str = "Your requested role is not in allowed roles";
 
 /// Where Hasura puts its claims in a token unless it is told otherwise.
-const NAMESPACE: &str = "https://hasura.io/jwt/claims";
+pub const NAMESPACE: &str = "https://hasura.io/jwt/claims";
 
 /// One claim, from under the namespace if it is there and from the top level
 /// otherwise. Hasura mints the namespaced spelling and accepts both, so both
@@ -328,6 +328,16 @@ pub fn allowed_roles(claims: &HashMap<String, serde_json::Value>) -> Vec<String>
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// What is wrong with a token's `x-hasura-allowed-roles`, in Hasura's words,
+/// where it has the claim and it is not a list of role names -- a string that
+/// holds one as JSON, which Hasura does not read either, included.
+///
+/// Such a claim allows nothing ([`allowed_roles`]). This is for telling a
+/// caller refused over it what to fix.
+pub fn malformed_allowed_roles(claims: &HashMap<String, serde_json::Value>) -> Option<String> {
+    crate::hasura_jwt::allowed_roles(claim(claims, "x-hasura-allowed-roles")?).err()
 }
 
 /// Who a verified token's bearer speaks as.

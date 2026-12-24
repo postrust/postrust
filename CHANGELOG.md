@@ -83,6 +83,23 @@ releases are described by their tags and the pull requests behind them.
 - **A token for a role the database has none of is told so.** The 401 it
   got carried `PGRST500` and "Database error"; it now carries `PGRST505`
   and says that the token's role is not one the server has.
+- **Hasura's JWT configuration.** `HASURA_GRAPHQL_JWT_SECRET` and
+  `HASURA_GRAPHQL_JWT_SECRETS` are read: PEM public keys and certificates,
+  `jwk_url`, `claims_namespace`, `claims_namespace_path`, `claims_format`
+  (`stringified_json`), `claims_map`, `audience`, `issuer`, `allowed_skew`
+  and `header` (a cookie or a custom header). A key verifies only the
+  algorithm its `type` names. A `PGRST_JWT_*` setting that disagrees stops
+  the server from starting. With a Hasura secret, a token without Hasura
+  claims is refused over REST as well.
+- **The role claim can be a path.** `PGRST_JWT_ROLE_CLAIM_KEY` takes
+  PostgREST's path syntax, including quoted names, so the database role can
+  come from inside the Hasura namespace (as Nhost Auth's tokens need):
+  `."https://hasura.io/jwt/claims"."x-hasura-default-role"`. A key that
+  starts with `.`, `$.` or `$[` is now read as a path, and one that does not
+  parse stops the start; `.role` now finds the `role` claim.
+- **`PGRST_JWT_ALLOWED_SKEW`, `PGRST_JWT_TYP`** (an allow-list for the
+  token's `typ` header, off by default) **and a JSON array in
+  `PGRST_JWT_AUD`**, which must be a valid array if it starts with `[`.
 - **Storage plugin** (`postrust-storage`, unpublished): files in an
   S3-compatible store, with their rows in `storage.files`. A caller uploads,
   downloads and deletes by presigned URL if their role may insert, select

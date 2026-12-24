@@ -229,6 +229,216 @@ looked at. (Not a PostgREST setting.)
 PGRST_JWT_ISS="https://auth.example.com/"
 ```
 
+### Audience
+
+`PGRST_JWT_AUD` is the audience a token's `aud` must include, or a JSON array
+of several, any of which will do. A token without an `aud` is accepted.
+
+```bash
+PGRST_JWT_AUD="my-api"
+PGRST_JWT_AUD='["my-api", "my-mobile-app"]'
+```
+
+A value that starts with `[` and is not an array of one or more non-empty
+strings stops the server from starting.
+
+### Clock skew
+
+By default `exp` is checked to the second, and `nbf` and `iat` may be up to 30
+seconds ahead. `PGRST_JWT_ALLOWED_SKEW`, in seconds, replaces both: it is the
+slack for all three. `0` makes all three exact; `60` accepts a token for a
+minute after it expires, which is also a minute longer that a stolen one works.
+(Not a PostgREST setting.)
+
+### Token type
+
+An identity provider may sign several kinds of token with one key and tell them
+apart by the `typ` in the token's header. `PGRST_JWT_TYP` lists the ones to
+accept, separated by commas:
+
+```bash
+PGRST_JWT_TYP="nhost-session+jwt"
+```
+
+A token with another `typ`, or none, is then refused (`PGRST303`, "JWT type is
+not accepted"). Case does not matter, and `application/at+jwt` is `at+jwt`.
+Unset, `typ` is not looked at, as in PostgREST and Hasura. Look at a real token
+before setting it: many providers write `JWT` in every one, which tells nothing
+apart. (Not a PostgREST setting.)
+
+### The role claim
+
+`PGRST_JWT_ROLE_CLAIM_KEY` says which claim names the database role. How it
+starts decides how it is read:
+
+| Starts with | Is | Example |
+|---|---|---|
+| `.` | A path, as PostgREST's `jwt-role-claim-key` up to version 14 | `.app.roles[0]` |
+| `$.` or `$[` | A path, as in later versions | `$.app['roles'][0]` |
+| Anything else | The name of a top-level claim, dots included; or, if the token has none of that name, names separated by dots | `role`, `app.role`, `https://app.example.com/role` |
+
+In a path, a claim whose name has dots, slashes or colons goes in quotes. This
+is how to reach one inside Hasura's namespace:
+
+```bash
+PGRST_JWT_ROLE_CLAIM_KEY='."https://hasura.io/jwt/claims"."x-hasura-default-role"'
+# The same:
+PGRST_JWT_ROLE_CLAIM_KEY='$["https://hasura.io/jwt/claims"]["x-hasura-default-role"]'
+```
+
+A path may end in a filter, which takes the first string of a list that
+matches:
+
+| `.` paths | `$` paths | Takes the first that |
+|---|---|---|
+| `.roles[?(@ == "author")]` | `$.roles[?(@ == 'author')]` | is `author` |
+| `.roles[?(@ != "author")]` | `$.roles[?(@ != 'author')]` | is not |
+| `.roles[?(@ ^== "app_")]` | | starts with `app_` |
+| `.roles[?(@ ==^ "_rw")]` | | ends with `_rw` |
+| `.roles[?(@ *== "app")]` | | contains `app` |
+
+PostgREST's `search()` function, wildcards, slices and `..` are not supported.
+**A path that does not parse stops the server from starting.** Read as anything
+else it would find nothing in any token, and every caller would quietly be the
+anonymous role. A path that parses and finds nothing in a token is a token
+naming no role, as below.
+
+### Hasura's JWT secret
+
+A deployment that has a `HASURA_GRAPHQL_JWT_SECRET` can keep it. It is one JSON
+object:
+
+```bash
+HASURA_GRAPHQL_JWT_SECRET='{
+  "type": "RS256",
+  "key": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBg...\n-----END PUBLIC KEY-----\n",
+  "issuer": "https://auth.example.com",
+  "audience": ["my-api"]
+}'
+```
+
+| Field | |
+|---|---|
+| `type` | `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, or `Ed25519` (also `EdDSA`). Needed with `key` |
+| `key` | For `HS*` the secret itself, at least 32, 48 or 64 bytes. Otherwise a public key or an X.509 certificate, in PEM |
+| `jwk_url` | A JWKS URL, instead of `key`. Everything under [Keys from a JWKS URL](#keys-from-a-jwks-url) applies; `type` is ignored |
+| `audience` | A string, or a list of which any will do |
+| `issuer` | What `iss` must be |
+| `allowed_skew` | Seconds of slack for `exp`, `nbf` and `iat`; see [Clock skew](#clock-skew) |
+| `header` | Where the token is: `{"type": "Authorization"}`, `{"type": "Cookie", "name": "..."}` or `{"type": "CustomHeader", "name": "..."}`. See [below](#a-token-in-a-cookie-or-another-header) |
+| `claims_namespace` | The claim that holds the `x-hasura-*` claims. Default `https://hasura.io/jwt/claims` |
+| `claims_namespace_path` | A JSON path to it instead, such as `$.hasura.claims`; `$` is the whole token |
+| `claims_format` | `json`, or `stringified_json` when that claim is a string holding the object as JSON (Amazon Cognito) |
+| `claims_map` | Each `x-hasura-*` claim from a place of its own, instead of a namespace |
+
+```json
+{
+  "type": "HS256", "key": "...",
+  "claims_map": {
+    "x-hasura-allowed-roles": {"path": "$.realm_access.roles"},
+    "x-hasura-default-role": {"path": "$.app.role", "default": "user"},
+    "x-hasura-user-id": {"path": "$.sub"},
+    "x-hasura-tenant": "acme"
+  }
+}
+```
+
+An entry is a value, or a `path` with an optional `default` for a token where
+the path finds nothing. Both role claims have to be in the map.
+
+**What it changes for a token.** Its Hasura claims are read once, when it is
+verified, from where the secret says, and everything afterwards reads the
+result: the GraphQL role and session variables, REST's database role, and
+`request.jwt.claims` in SQL, where they are always an object under
+`https://hasura.io/jwt/claims`, by their lowercase names. `x-hasura-*` claims
+anywhere else -- at the token's top level, or in the default namespace when
+another is configured -- are removed, and so is an `x-hasura-role` claim, which
+Hasura does not read either.
+
+**What is refused**, on REST with `401 PGRST303` and on GraphQL in Hasura's
+words and with its code:
+
+- the namespace is missing, is not an object, or, with `stringified_json`, is
+  not a string holding one (`jwt-invalid-claims`);
+- a path in `claims_map` finds nothing and has no `default`
+  (`jwt-invalid-claims`);
+- `x-hasura-allowed-roles` or `x-hasura-default-role` is missing
+  (`jwt-missing-role-claims`);
+- `x-hasura-allowed-roles` is not a list of role names. A string holding a list
+  as JSON is not one, in Hasura or here (`jwt-invalid-claims`);
+- another `x-hasura-*` claim is not a string (`jwt-invalid-claims`);
+- the default role is not among the allowed roles (`access-denied`).
+
+So **every token needs its Hasura claims, on REST too**. If a backend sends
+tokens with a `role` and nothing else, use the `PGRST_JWT_*` settings, which do
+not ask for them.
+
+**The database role** still comes from `PGRST_JWT_ROLE_CLAIM_KEY`. To take it
+from the same place, use the path [above](#the-role-claim).
+
+**Several.** `HASURA_GRAPHQL_JWT_SECRETS` is a list of such objects, for tokens
+from more than one issuer, and is used over `HASURA_GRAPHQL_JWT_SECRET`. A token
+is checked by the one entry whose `header` it was found at and whose `issuer`
+is its `iss`; an entry without an `issuer`, or a token without an `iss`, agrees
+with any. If none agrees, or more than one does, the token is refused. Two
+entries with the same `header` and `issuer` stop the server from starting.
+
+**With `PGRST_JWT_*`.** Use one or the other. A Hasura JWT secret is used when
+the settings it has counterparts for are absent: `PGRST_JWT_SECRET`,
+`PGRST_JWT_SECRET_IS_BASE64`, `PGRST_JWT_JWKS_URL`, `PGRST_JWT_AUD`,
+`PGRST_JWT_ISS` and `PGRST_JWT_ALLOWED_SKEW`. One of those that is set as well
+has to say the same thing, or the server does not start; neither wins silently.
+The rest have no counterpart and apply to both: `PGRST_JWT_ROLE_CLAIM_KEY`,
+`PGRST_JWT_TYP`, `PGRST_JWT_JWKS_REFRESH` and the token cache.
+
+**Where it is stricter than Hasura:**
+
+- A key verifies the one algorithm `type` names. Hasura's `RS256` key verifies
+  RS512 tokens too.
+- A `key` that does not fit its `type` stops the server from starting. Hasura
+  takes a PEM block with `"type": "HS256"` as the secret's text, and then
+  anybody with the public key can sign tokens.
+- RSA keys are at least 2048 bits, and `jwk_url` must be `https`, or `http` to
+  a loopback host.
+- With `issuer` set, a token without an `iss` is refused.
+- A token whose default role is not allowed is refused even when the request
+  asks for a role that is.
+
+`ES512` is not supported. Only the key is read from a certificate: neither its
+dates nor its signature are checked, in Hasura or here. The Cloudflare Worker
+does not read `HASURA_GRAPHQL_JWT_SECRET`; set `PGRST_JWT_*` there.
+
+### A token in a cookie or another header
+
+A token is read from `Authorization: Bearer` unless a Hasura JWT secret's
+`header` says otherwise, and then only from there: `Authorization` is no longer
+looked at, on REST, GraphQL and the `User` extractor alike. The cookie or
+header holds the token alone, without `Bearer`. Two cookies of the configured
+name, or two such headers, are refused, since another subdomain can add one of
+its own; and so is an empty one.
+
+**A cookie makes cross-site request forgery possible.** A browser sends the
+cookie with every request to this server, whichever site's page made it. A form
+on another site can `POST` to a table or a function here, as the signed-in
+user. Neither Hasura nor Postrust defends against that: Hasura documents
+nothing for it. It is the deployment's to handle:
+
+- Set the cookie `SameSite=Lax` or `Strict`, with `Secure` and `HttpOnly`.
+  `SameSite` does not separate subdomains of one site, so it is no protection
+  from those.
+- Or have a proxy in front refuse a request that changes something unless its
+  `Origin` is yours or it has a header a form cannot send.
+
+Two things are handled here. A page of another origin cannot *read* an answer
+made with the cookie, because this server never sends
+`Access-Control-Allow-Credentials`; so an application that uses the cookie from
+a browser has to be on the same origin as this server, through a proxy if need
+be. And a WebSocket, to which none of that applies, is refused with `403` when
+it carries the cookie and its `Origin` is neither this server's own (its `Host`
+header) nor listed in `PGRST_SERVER_CORS_ORIGINS`. Hasura applies its CORS list
+there too, but with no list lets any site open one. If a proxy rewrites `Host`,
+list your origin.
+
 ### Anonymous Role
 
 Set a role for unauthenticated requests:
@@ -267,7 +477,7 @@ does not expire; one carrying no `aud` is for anybody. Only a claim that is
 a list of them.
 
 **`exp` is checked to the second.** `nbf` and `iat` are given thirty seconds
-of slack. The asymmetry is deliberate: `nbf` and `iat` describe a token that
+of slack. ([`PGRST_JWT_ALLOWED_SKEW`](#clock-skew) changes both.) The asymmetry is deliberate: `nbf` and `iat` describe a token that
 is not valid *yet*, and a client whose clock runs slightly fast mints one
 through nobody's fault, so refusing it makes a working deployment fail
 intermittently. Forgiving an `exp` is a different thing — it keeps a session
@@ -605,7 +815,7 @@ identity: its role, its session variables and its claims, in every transaction
 a live query re-reads in.
 
 The identity is the one the connection was opened with, for as long as its token
-is valid. When the token's `exp` passes, an open subscription is sent one last
+is valid. When the token's `exp` passes (and any configured skew after it), an open subscription is sent one last
 answer with the error `JWT expired` and completes, a new operation is refused,
 and the connection is closed with code `4401`. A client reconnects with a fresh
 token. An identity the admin secret settled has no expiry.
@@ -658,7 +868,8 @@ The signature verified and the claims were not acceptable. The message names
 which claim: `JWT expired`, `JWT not yet valid`, `JWT issued at future`,
 `JWT not in audience`, `JWT issuer is not the expected one`, `The JWT 'exp'
 claim must be a number`, or `The JWT 'aud' claim must be a string or an array
-of strings`.
+of strings`; `JWT type is not accepted`, with `PGRST_JWT_TYP` set; or, with a
+[Hasura JWT secret](#hasuras-jwt-secret), what is wrong with the Hasura claims.
 
 ```json
 {

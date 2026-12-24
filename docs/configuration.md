@@ -97,9 +97,13 @@ curl http://localhost:3000/users \
 | `PGRST_JWT_SECRET_IS_BASE64` | Is secret base64 encoded? | `false` |
 | `PGRST_JWT_JWKS_URL` | Fetch the verification keys from this JWKS URL (an identity provider's `jwks_uri`) and keep them current. `https`, or `http` to a loopback host. With `PGRST_JWT_SECRET` too, a token either verifies is accepted | (none) |
 | `PGRST_JWT_JWKS_REFRESH` | Seconds between fetches of `PGRST_JWT_JWKS_URL` when its response has no `Cache-Control: max-age` (a `max-age` is honoured between 60 s and a day) | `300` |
-| `PGRST_JWT_AUD` | The audience a token's `aud` must include. As in PostgREST, a token whose `aud` is absent, `null` or `[]` is accepted too: this refuses tokens meant for someone else, not tokens meant for nobody in particular | (none) |
+| `PGRST_JWT_AUD` | The audience a token's `aud` must include, or a JSON array of several (`["a", "b"]`), any of which will do. As in PostgREST, a token whose `aud` is absent, `null` or `[]` is accepted too: this refuses tokens meant for someone else, not tokens meant for nobody in particular | (none) |
 | `PGRST_JWT_ISS` | Required issuer: a token's `iss` must equal it, and must be present | (none) |
-| `PGRST_JWT_ROLE_CLAIM_KEY` | Claim key containing role | `role` |
+| `PGRST_JWT_ALLOWED_SKEW` | Seconds `exp`, `nbf` and `iat` may each be off by. Unset: `exp` is exact, the other two may be 30 s ahead | (none) |
+| `PGRST_JWT_TYP` | The `typ` headers to accept, separated by commas. Unset, `typ` is not checked | (none) |
+| `PGRST_JWT_ROLE_CLAIM_KEY` | Which claim names the database role: its name, or a path such as `.app.roles[0]`. See [Authentication](./authentication.md#the-role-claim) | `role` |
+| `HASURA_GRAPHQL_JWT_SECRET` | Hasura's JWT configuration, as JSON, in place of the `PGRST_JWT_*` settings it has counterparts for. One set beside it must agree, or the server does not start. See [Authentication](./authentication.md#hasuras-jwt-secret) | (none) |
+| `HASURA_GRAPHQL_JWT_SECRETS` | A JSON list of those, one for each issuer. Used over `HASURA_GRAPHQL_JWT_SECRET` | (none) |
 | `PGRST_JWT_CACHE_ENABLED` | Cache validated tokens, so a repeated token is not verified again | `true` |
 | `PGRST_JWT_CACHE_MAX_LIFETIME` | How long a cached validation may be reused, in seconds. A token's own `exp` bounds this — the cache never answers with a token past its expiry. `0` turns the cache off | `3600` |
 
@@ -147,6 +151,11 @@ PGRST_JWT_ROLE_CLAIM_KEY="user.role"
 
 # JWT payload: {"user": {"role": "admin"}}
 ```
+
+A key that starts with `.` or `$.` is a path as PostgREST writes one, which can
+quote a name that has dots in it and point into a list. One that does not parse
+stops the server from starting. See
+[Authentication](authentication.md#the-role-claim).
 
 ## Hasura Authentication
 

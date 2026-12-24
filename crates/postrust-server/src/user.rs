@@ -142,7 +142,7 @@ impl User {
             .to_string();
         Ok(Self {
             auth,
-            anonymous: postrust_engine::authorization(&parts.headers).is_none(),
+            anonymous: !token_offered(parts, state),
             method: parts.method.to_string(),
             path,
             headers: request_headers(&parts.headers),
@@ -173,11 +173,19 @@ impl OptionalFromRequestParts<Arc<AppState>> for User {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Option<Self>, Self::Rejection> {
-        match postrust_engine::authorization(&parts.headers) {
-            None => Ok(None),
-            Some(_) => Self::from_parts(parts, state).await.map(Some),
+        match token_offered(parts, state) {
+            false => Ok(None),
+            true => Self::from_parts(parts, state).await.map(Some),
         }
     }
+}
+
+/// Whether the request carries a token, where this server looks for one.
+fn token_offered(parts: &Parts, state: &AppState) -> bool {
+    postrust_auth::token_offered(
+        &postrust_engine::header_pairs(&parts.headers),
+        &state.jwt_config,
+    )
 }
 
 /// Every header, as REST's `request.headers` has them: by name, lowercase as

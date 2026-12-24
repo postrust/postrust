@@ -358,10 +358,13 @@ fn overlaps(a: &str, b: &str) -> bool {
 }
 
 /// The keys and claims tokens are verified with: `PGRST_JWT_SECRET`, and the
-/// key set at `PGRST_JWT_JWKS_URL` when there is one (not yet fetched).
+/// key set at `PGRST_JWT_JWKS_URL` when there is one (not yet fetched); or
+/// what `HASURA_GRAPHQL_JWT_SECRET` says.
 fn jwt_config(config: &postrust_core::AppConfig) -> Result<postrust_auth::JwtConfig> {
-    let jwt = postrust_engine::jwt_config(config)
-        .map_err(|e| anyhow::anyhow!("PGRST_JWT_SECRET: {e}"))?;
+    let jwt = postrust_engine::jwt_config(config).map_err(|e| match e.names_its_setting() {
+        true => anyhow::anyhow!("{e}"),
+        false => anyhow::anyhow!("PGRST_JWT_SECRET: {e}"),
+    })?;
     // Its errors name `PGRST_JWT_JWKS_URL` themselves.
     crate::jwks::attach(jwt, config).map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -860,8 +863,11 @@ async fn assemble(
             /// JWKS URL fetched, if the token needs them, before the
             /// synchronous [`graphql_identity`] verifies it.
             async fn ensure_keys(app_state: &GraphQLAppState, headers: &HeaderMap) {
-                let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
-                postrust_auth::ensure_keys(auth_header, &app_state.rest.jwt_config).await;
+                postrust_auth::ensure_keys_for(
+                    &postrust_engine::header_pairs(headers),
+                    &app_state.rest.jwt_config,
+                )
+                .await;
             }
 
             /// What the auth hook says about the caller, where there is a
@@ -888,52 +894,61 @@ async fn assemble(
                 }
             }
 
+            /// A refusal in Hasura's shape, with this code.
+            fn refusal(message: &str, code: &str) -> serde_json::Value {
+                let mut refusal = postrust_graphql::hasura::denied(message);
+                if let Some(said) = refusal.pointer_mut("/errors/0/extensions/code") {
+                    *said = code.into();
+                }
+                refusal
+            }
+
             /// The caller's identity, or the Hasura-shaped body refusing it.
             fn graphql_identity(
                 app_state: &GraphQLAppState,
                 headers: HeaderMap,
                 hooked: Option<crate::auth_hook::Answer>,
             ) -> Result<GraphQLIdentity, serde_json::Value> {
-                // Extract auth header and authenticate
-                let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
-
+                let sent = postrust_engine::header_pairs(&headers);
                 // Through the token cache where one is configured, as REST
                 // authenticates.
                 let jwt_config = &app_state.rest.jwt_config;
+                let offered = postrust_auth::token_offered(&sent, jwt_config);
                 let hook_in_force = app_state.auth_hook.is_some();
                 let token = match &app_state.rest.jwt_cache {
-                    // With a hook, `Authorization` is the hook's to read. A
+                    // With a hook, the credentials are the hook's to read. A
                     // token this server could verify is not read beside it:
                     // two authorities, and the caller picks which to satisfy.
                     // Treated as a server with no secret treats one.
-                    _ if hook_in_force => Err(postrust_auth::JwtError::SecretMissing),
-                    Some(cache) => cache.authenticate(auth_header, jwt_config),
-                    None => postrust_auth::authenticate(auth_header, jwt_config),
+                    _ if hook_in_force => Err(postrust_auth::JwtError::SecretMissing.into()),
+                    Some(cache) => cache.authenticate_request_with_outcome(&sent, jwt_config).0,
+                    None => postrust_auth::authenticate_request(&sent, jwt_config),
                 };
                 // A token that was offered and verified. Not the same as
                 // `token.is_ok()`, which is also true of the anonymous
                 // fallback -- and an anonymous request is precisely the one
                 // that has not been authenticated.
-                let token_verified = auth_header.is_some() && token.is_ok();
+                let token_verified = offered && token.is_ok();
                 // A token that was offered and is refused: REST answers each of
                 // these 401. Without a secret there is nothing to verify
-                // against, and the header is ignored as Hasura ignores it when
+                // against, and the token is ignored as Hasura ignores it when
                 // JWT mode is off -- a router forwarding `Authorization` to
-                // every subgraph relies on that. With no header at all, and no
+                // every subgraph relies on that. With no token at all, and no
                 // anonymous role, the request goes on as it always has.
-                let token_refusal = match (&token, auth_header) {
-                    (Ok(_) | Err(postrust_auth::JwtError::SecretMissing), _) | (Err(_), None) => {
-                        None
-                    }
+                use postrust_auth::{AuthFailure, JwtError};
+                let token_refusal = match &token {
+                    Ok(_) | Err(AuthFailure::Jwt(JwtError::SecretMissing)) => None,
+                    Err(_) if !offered => None,
                     // Verified, and naming no role, with no anonymous role to
                     // fall back to. Served as anyone, it would be served as a
                     // role nobody chose.
-                    (Err(postrust_auth::JwtError::NoIdentity), Some(_)) => Some(
+                    Err(AuthFailure::Jwt(JwtError::NoIdentity)) => Some(
                         postrust_graphql::hasura::missing_role_claim(&jwt_config.role_claim_key),
                     ),
-                    (Err(e), Some(_)) => {
-                        Some(postrust_graphql::hasura::invalid_jwt(&e.to_string()))
-                    }
+                    // Verified, and its claims not what the Hasura JWT secret
+                    // says they are: Hasura's words, and its code for each.
+                    Err(AuthFailure::HasuraClaims(e)) => Some(refusal(&e.message, e.code)),
+                    Err(e) => Some(postrust_graphql::hasura::invalid_jwt(&e.to_string())),
                 };
 
                 // The database role the transaction runs as. With no token
@@ -963,7 +978,12 @@ async fn assemble(
                 let token_expires_at = token_verified
                     .then(|| claims.get("exp").and_then(serde_json::Value::as_f64))
                     .flatten()
-                    .map(|seconds| seconds as i64);
+                    .map(|seconds| seconds as i64)
+                    // As long as the token would be accepted anew.
+                    .map(|exp| {
+                        let slack = postrust_auth::expiry_slack(&sent, jwt_config);
+                        exp.saturating_add(i64::try_from(slack).unwrap_or(i64::MAX))
+                    });
 
                 // Where the identity below came from, which decides whether it
                 // expires with the token and how a missing database role is
@@ -1064,10 +1084,17 @@ async fn assemble(
                                 false,
                                 Settled::Token,
                             ),
+                            // Not allowed, and if that is because the list is
+                            // not a list, that is what to say.
                             postrust_auth::hasura::TokenRole::NotAllowed => {
-                                return Err(postrust_graphql::hasura::denied(
-                                    postrust_auth::hasura::ROLE_NOT_ALLOWED,
-                                ));
+                                return Err(
+                                    match postrust_auth::hasura::malformed_allowed_roles(claims) {
+                                        Some(fault) => refusal(&fault, "jwt-invalid-claims"),
+                                        None => postrust_graphql::hasura::denied(
+                                            postrust_auth::hasura::ROLE_NOT_ALLOWED,
+                                        ),
+                                    },
+                                );
                             }
                         }
                     }
@@ -1216,8 +1243,11 @@ async fn assemble(
                 // decides anything about a row: a role the document does not
                 // name has no schema at all, and is refused here rather than
                 // being answered from someone else's.
-                let Some(schema) = gql.schema_for(
+                // So does the role its requests run as in the database, whose
+                // own grants say which columns it may touch.
+                let Some(schema) = gql.schema_for_caller(
                     hasura_role.as_deref(),
+                    &auth_result.role,
                     postrust_auth::hasura::backend_only_requested(&pairs[..], elevated),
                 ) else {
                     return Err(postrust_graphql::hasura::denied(&format!(
@@ -1276,7 +1306,7 @@ async fn assemble(
                     .filter(|_| !elevated)
                     .filter(|role| gql.config.names.introspection_disabled(role));
                 let prepared = postrust_graphql::hasura::prepare(
-                    Some(schema),
+                    Some(&schema),
                     req,
                     introspection_disabled_for,
                 );
@@ -1295,7 +1325,7 @@ async fn assemble(
                     .data(gql.pool.clone())
                     .data(Arc::clone(&gql.broker));
                 Ok(PreparedOperation {
-                    schema: schema.clone(),
+                    schema,
                     request,
                     write,
                 })
@@ -1440,6 +1470,45 @@ async fn assemble(
                     }
                 }
                 headers
+            }
+
+            /// Whether a page of another origin is opening this WebSocket with
+            /// the token in the browser's cookie.
+            ///
+            /// A browser applies CORS to neither the opening of a WebSocket
+            /// nor to what is read from it, and sends the cookie along, so
+            /// any site a signed-in user visits could read as them. Hasura
+            /// refuses an origin outside its CORS list, and with no list
+            /// allows any. This one refuses without a list too: a browser
+            /// would not give such a page the answer to an HTTP request made
+            /// with the cookie either.
+            fn cookie_from_elsewhere(headers: &HeaderMap, state: &AppState) -> bool {
+                use axum::http::header::{COOKIE, HOST, ORIGIN};
+                // Not a browser, or not one that would say.
+                let Some(origin) = headers.get(ORIGIN) else {
+                    return false;
+                };
+                let cookies: Vec<(&str, &[u8])> = headers
+                    .get_all(COOKIE)
+                    .iter()
+                    .map(|value| ("cookie", value.as_bytes()))
+                    .collect();
+                if !state.jwt_config.reads_cookies()
+                    || !postrust_auth::token_offered(&cookies, &state.jwt_config)
+                {
+                    return false;
+                }
+                let origin = origin.to_str().unwrap_or_default();
+                let own = origin
+                    .split_once("://")
+                    .zip(headers.get(HOST).and_then(|host| host.to_str().ok()))
+                    .is_some_and(|((_, authority), host)| authority.eq_ignore_ascii_case(host));
+                let listed = state
+                    .config
+                    .server_cors_origins
+                    .iter()
+                    .any(|allowed| allowed == origin);
+                !own && !listed
             }
 
             /// Runs every WebSocket operation -- query, mutation or
@@ -1607,6 +1676,14 @@ async fn assemble(
                 headers: HeaderMap,
                 ws: axum::extract::ws::WebSocketUpgrade,
             ) -> axum::response::Response {
+                if cookie_from_elsewhere(&headers, &app_state.rest) {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        "the token is in a cookie and the origin is not one of \
+                         PGRST_SERVER_CORS_ORIGINS",
+                    )
+                        .into_response();
+                }
                 ws.protocols(async_graphql::http::ALL_WEBSOCKET_PROTOCOLS)
                     .on_upgrade(move |socket| async move {
                         use async_graphql::futures_util::{SinkExt, StreamExt};

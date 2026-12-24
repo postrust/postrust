@@ -28,7 +28,10 @@ taking one for another.
 | **Hasura role**: which entry of the permission document applies | `x-hasura-role`, else `x-hasura-default-role`. An `X-Hasura-Role` request header picks another one from `x-hasura-allowed-roles` | Not read | Yes |
 | **User id and other session variables** | Every other `x-hasura-*` claim | Only as part of the claims document, below | As `X-Hasura-User-Id` in permissions, and `current_setting('hasura.user_id', true)` in SQL |
 
-The Hasura claims go in an object under `https://hasura.io/jwt/claims`:
+With a `HASURA_GRAPHQL_JWT_SECRET`, the Hasura claims are read from where it
+says, `x-hasura-role` is not one of them, and every token must have them, on
+REST too: see [Authentication](./authentication.md#hasuras-jwt-secret). Without
+one, the Hasura claims go in an object under `https://hasura.io/jwt/claims`:
 
 ```json
 {
@@ -77,16 +80,23 @@ PGRST_JWT_JWKS_URL="https://auth.example.com/.well-known/jwks.json"
 # Exactly the token's `iss`. A token without one is refused.
 PGRST_JWT_ISS="https://auth.example.com"
 # What the token's `aud` must include. A token without an `aud` is accepted.
-PGRST_JWT_AUD="my-api"
+PGRST_JWT_AUD="my-api"    # or several: '["my-api", "my-mobile-app"]'
 
 # The database role of a request that names none.
 PGRST_DB_ANON_ROLE="anon"
+
+# The database role of a token, if the claim is not `role`. A claim in Hasura's
+# namespace is reached by quoting its name.
+# PGRST_JWT_ROLE_CLAIM_KEY='."https://hasura.io/jwt/claims"."x-hasura-default-role"'
 
 # GraphQL permissions, and who a request without a token is.
 PGRST_GRAPHQL_METADATA="/etc/postrust/metadata.json"
 PGRST_HASURA_ADMIN_SECRET="..."
 PGRST_HASURA_UNAUTHORIZED_ROLE="anonymous"
 ```
+
+Coming from Hasura, its `HASURA_GRAPHQL_JWT_SECRET` can take the place of the
+first three.
 
 `PGRST_HASURA_UNAUTHORIZED_ROLE` does nothing without the admin secret. The
 database login must be able to become every role a token may name
@@ -102,14 +112,18 @@ with column grants.
 ## Nhost Auth (hasura-auth)
 
 The image is `nhost/auth`; it was `nhost/hasura-auth` until October 2025.
-Checked with 0.55.0.
+Checked with 0.55.0, with the settings in
+`examples/auth-bridge`. Taking the database role from the token, `PGRST_JWT_TYP`
+and `HASURA_GRAPHQL_JWT_SECRET` have been tested with tokens of the shape it
+issues, and not against the service itself.
 
 **What it issues.** RS256, RS384 or RS512, or HS256, HS384 or HS512, as
-`HASURA_GRAPHQL_JWT_SECRET` says (the provider's setting; Postrust does not
-read it). The user's id is in `sub`, and the Hasura claims are under
+`HASURA_GRAPHQL_JWT_SECRET` says. The user's id is in `sub`, and the Hasura
+claims are under
 `https://hasura.io/jwt/claims` without any configuration:
 `x-hasura-default-role`, `x-hasura-allowed-roles`, `x-hasura-user-id` and
-`x-hasura-user-is-anonymous`. **There is no claim that names a database role.**
+`x-hasura-user-is-anonymous`. **No claim of its own names a database role**,
+but the default role can serve as one.
 
 **Postrust's settings.**
 
@@ -119,6 +133,9 @@ PGRST_JWT_ISS="https://auth.example.com"    # AUTH_SERVER_URL, or `issuer` in th
 PGRST_JWT_AUD="postrust"                    # AUTH_JWT_AUDIENCE
 PGRST_DB_ANON_ROLE="nhost_request"
 ```
+
+Or the provider's `HASURA_GRAPHQL_JWT_SECRET`, in place of the first three. Leave
+`signing_key` out of Postrust's copy: verifying does not need the private key.
 
 With `AUTH_API_PREFIX` set, the prefix goes before `/.well-known`.
 
@@ -131,9 +148,31 @@ verifies HS256 only; for HS384 or HS512 write the key as a JWK,
 
 - GraphQL: the Hasura role and `X-Hasura-User-Id` come from the token, and the
   permission document applies as it does in Hasura.
-- Database role, on both APIs: always `PGRST_DB_ANON_ROLE`, signed in or not.
-  So that role needs the grants signed-in users need, and its policies have to
-  tell the two apart by whether there is a user:
+- Database role, on both APIs: there are two ways.
+
+  *From the token.* Take the Hasura default role as the database role:
+
+  ```bash
+  PGRST_JWT_ROLE_CLAIM_KEY='."https://hasura.io/jwt/claims"."x-hasura-default-role"'
+  ```
+
+  Signed-in users are then a role apart from `PGRST_DB_ANON_ROLE`, with grants
+  and policies of its own. Every default role the provider may issue has to
+  exist in the database, and be one Postrust's login can become; the provider's
+  default is `user`, which SQL needs quoted:
+
+  ```sql
+  CREATE ROLE "user" NOLOGIN;
+  GRANT "user" TO authenticator;
+  ```
+
+  Grant the login only roles you would let the provider choose. An
+  `X-Hasura-Role` header changes the Hasura role and not this one.
+
+  *One role for everyone.* Without that setting it is always
+  `PGRST_DB_ANON_ROLE`, signed in or not. So that role needs the grants
+  signed-in users need, and its policies have to tell the two apart by whether
+  there is a user:
 
   ```sql
   CREATE POLICY request_read ON notes FOR SELECT TO nhost_request USING (
@@ -184,9 +223,11 @@ seconds (default 900), refresh tokens `AUTH_REFRESH_TOKEN_EXPIRES_IN` (default
 
 **Set `AUTH_JWT_AUDIENCE`.** The service signs more than session tokens with
 the same key, such as the state it carries through a social login, and tells
-them apart by the token's `typ` header. Postrust does not read `typ`. With an
-audience configured on both sides, the social login state has another audience
-and is refused.
+them apart by the token's `typ` header. Postrust reads `typ` only if told to.
+With an audience configured on both sides, the social login state has another
+audience and is refused. `PGRST_JWT_TYP="nhost-session+jwt"` accepts session
+tokens only; that is the name in the source of 0.55.0, so look at a token of
+the version you run before setting it.
 
 ## Supabase Auth (GoTrue)
 
@@ -262,9 +303,12 @@ Checked with 26.4.
 
 **What it issues.** RS256 by default. The user's id is in `sub` and is a UUID
 (it comes from the built-in `basic` client scope). Roles are in
-`realm_access.roles` and `resource_access.<client>.roles`, which are lists;
-Postrust reads neither. The claims it does read have to be added with protocol
-mappers.
+`realm_access.roles` and `resource_access.<client>.roles`, which are lists. A
+path can take a database role from one,
+`PGRST_JWT_ROLE_CLAIM_KEY='.realm_access.roles[?(@ ^== "app_")]'`, and a
+[`claims_map`](./authentication.md#hasuras-jwt-secret) the Hasura roles. Neither
+has been run against Keycloak. What follows has: the claims are added with
+protocol mappers.
 
 **Postrust's settings.**
 
@@ -325,9 +369,14 @@ the client.
    cannot be called `role`, name it in `PGRST_JWT_ROLE_CLAIM_KEY`. That is
    either the exact name of a top-level claim, such as
    `https://app.example.com/role`, or a dotted path into objects, such as
-   `app.role`. It cannot point into a list.
+   `app.role`; or a path that starts with a dot, which can point into a list,
+   such as `.app.roles[0]`. See
+   [Authentication](./authentication.md#the-role-claim).
 6. For GraphQL permissions, have it add the object under
-   `https://hasura.io/jwt/claims`.
+   `https://hasura.io/jwt/claims`. If it has the values under other names, or
+   can only make the object a string (Amazon Cognito), a
+   `HASURA_GRAPHQL_JWT_SECRET` with `claims_map`, `claims_namespace` or
+   `claims_format` says where they are.
 7. If user ids are not UUIDs, store them as `text` and leave the `::uuid` cast
    out of the policies.
 
@@ -361,7 +410,9 @@ The keys are at `https://<tenant>/.well-known/jwks.json`, and the issuer is
 `https://<tenant>/`, with the slash. The client must ask for your API's
 `audience`, or the access token is opaque. User ids look like `auth0|...`, so
 they are text. Some of Hasura's newer examples use the namespace
-`claims.jwt.hasura.io`, which Postrust does not read.
+`claims.jwt.hasura.io`: for that, set
+`HASURA_GRAPHQL_JWT_SECRET='{"jwk_url": "https://<tenant>/.well-known/jwks.json", "issuer": "https://<tenant>/", "claims_namespace": "claims.jwt.hasura.io"}'`
+in place of `PGRST_JWT_JWKS_URL` and `PGRST_JWT_ISS`.
 
 ### Clerk
 
@@ -422,11 +473,12 @@ not refused; it is served as the anonymous role. If a signed-in user sees too
 little, check that first.
 
 **Audience.** A token without an `aud` is accepted even when `PGRST_JWT_AUD` is
-set. Make the provider send one. Only one audience can be configured.
+set. Make the provider send one.
 
 **Clocks.** `exp` is checked to the second. `iat` and `nbf` may be up to 30
-seconds in the future. Neither is configurable. Keep both machines
-synchronised, and have clients refresh a little before expiry.
+seconds in the future. `PGRST_JWT_ALLOWED_SKEW` changes both, and keeps expired
+tokens working for that long. Better to keep both machines synchronised, and
+have clients refresh a little before expiry.
 
 **A token cannot be recalled.** Signing out, or losing a role, takes effect
 when the access token expires. Keep lifetimes short (5 to 15 minutes) and use
@@ -449,10 +501,16 @@ token can also make one, for any user and any role, and changing it logs
 everyone out. Prefer the JWKS URL. If you use a secret, make it 32 random bytes
 or more, and keep it as you would a database password.
 
-**A PEM key does not go in `PGRST_JWT_SECRET`.** Hasura's `key` takes one;
-this setting does not, and the server refuses to start on one. (Up to 4.0.0 it
+**A PEM key does not go in `PGRST_JWT_SECRET`.** It goes in the `key` of a
+`HASURA_GRAPHQL_JWT_SECRET`, with its algorithm as the `type`. The server
+refuses to start on one in `PGRST_JWT_SECRET`. (Up to 4.0.0 it
 was taken as an HS256 secret, so that anybody who had the public key could sign
-tokens.) Use the JWKS URL, or write the key as a JWK.
+tokens.) The JWKS URL is better than either, since it follows rotation.
+
+**A token in a cookie** can be used by other sites' pages, as Hasura's `Cookie`
+mode also allows. Read
+[what that takes](./authentication.md#a-token-in-a-cookie-or-another-header)
+before turning it on.
 
 **Provider and Postrust on one Docker network.** `http://keycloak:8080/...` as
 the JWKS URL stops the server from starting, since plain HTTP is accepted for
@@ -465,26 +523,17 @@ the provider's network namespace, as the example does
 Compared with Hasura's JWT configuration, and with what these providers can
 do:
 
-- **`HASURA_GRAPHQL_JWT_SECRET` is not read.** Translate it: `jwk_url` is
-  `PGRST_JWT_JWKS_URL`, an HS256 `key` is `PGRST_JWT_SECRET`, `audience` is
-  `PGRST_JWT_AUD`, `issuer` is `PGRST_JWT_ISS`. A PEM `key` has to be
-  converted to a JWK.
-- **`claims_format: stringified_json`.** A namespace holding a JSON string and
-  not an object is ignored, as if it were absent.
-- **`claims_namespace` and `claims_namespace_path`.** The namespace is always
-  `https://hasura.io/jwt/claims`, or the token's top level.
-- **`claims_map`.** A session variable cannot be taken from another claim, so
-  the provider has to emit the `x-hasura-*` names.
-- **`x-hasura-allowed-roles` as anything but a JSON list of strings** counts as
-  an empty list.
-- **`header`.** The token is read from `Authorization: Bearer` only, not from a
-  cookie or another header. (A GraphQL subscription may send it in
-  `connection_init`.)
-- **`allowed_skew`, and a list of audiences.** See the pitfalls above.
-- **The database role from a Hasura claim.** `PGRST_JWT_ROLE_CLAIM_KEY` cannot
-  reach into `https://hasura.io/jwt/claims`: the dot in `hasura.io` ends the
-  first part of the path. Nhost Auth's tokens carry their role nowhere else.
-- **The token's `typ` header** is not checked.
+- **`ES512`, `ES256K` and compressed EC points** are not verified.
+- **`x-hasura-allowed-roles` as a string holding a JSON list.** Hasura refuses
+  it, and so does Postrust. A `HASURA_GRAPHQL_JWT_SECRET` with `claims_format`
+  is for a whole namespace that is a string.
+- **Tokens without Hasura claims beside a `HASURA_GRAPHQL_JWT_SECRET`.** They
+  are refused, on REST too. Use the `PGRST_JWT_*` settings if a backend sends
+  such tokens.
+- **A token in a cookie, across origins.** A browser page on another origin
+  cannot read answers made with it.
+- **`HASURA_GRAPHQL_JWT_SECRET` on the Cloudflare Worker.** It reads the
+  `PGRST_*` settings only.
 - **Nhost Auth against Postrust alone.** It needs a `/v1/metadata` endpoint to
   start. Its custom claims (`AUTH_JWT_CUSTOM_CLAIMS`) are read with a GraphQL
   query for a field named `user` on its own tables, using the admin secret;

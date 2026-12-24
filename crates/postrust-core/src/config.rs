@@ -137,8 +137,21 @@ pub struct AppConfig {
     #[serde(default)]
     pub jwt_secret_is_base64: bool,
 
-    /// JWT audience claim to validate
+    /// JWT audience claim to validate: one audience, or a JSON array of them,
+    /// any of which will do. Read it with
+    /// [`jwt_audiences`](AppConfig::jwt_audiences).
     pub jwt_aud: Option<String>,
+
+    /// How many seconds a token's `exp`, `nbf` and `iat` may each be off by
+    /// (`PGRST_JWT_ALLOWED_SKEW`). Unset, `exp` is exact and the other two may
+    /// be 30 seconds ahead.
+    pub jwt_allowed_skew: Option<u64>,
+
+    /// The values a token's `typ` header may have (`PGRST_JWT_TYP`, separated
+    /// by commas). Empty, the default, does not look at it; otherwise a token
+    /// without one is refused too.
+    #[serde(default)]
+    pub jwt_token_types: Vec<String>,
 
     /// The issuer a token's `iss` claim must name (`PGRST_JWT_ISS`). Unset,
     /// `iss` is not checked.
@@ -175,6 +188,20 @@ pub struct AppConfig {
     // ========================================================================
     // Hasura Authentication
     // ========================================================================
+    /// Hasura's JWT configuration, the JSON of `HASURA_GRAPHQL_JWT_SECRET`,
+    /// for a deployment that has one. Used where the `PGRST_JWT_*` settings
+    /// are absent; one that is present must say the same, or the server does
+    /// not start. Parsed when the server is built, by
+    /// `postrust_auth::hasura_jwt`. See docs/authentication.md.
+    #[serde(default)]
+    pub hasura_jwt_secret: Option<String>,
+
+    /// A JSON list of the same (`HASURA_GRAPHQL_JWT_SECRETS`), of which a
+    /// token is verified by the one it belongs to. Used over
+    /// `hasura_jwt_secret`, as in Hasura.
+    #[serde(default)]
+    pub hasura_jwt_secrets: Option<String>,
+
     /// The shared secret that authenticates an administrator, and the switch
     /// that makes `x-hasura-*` headers mean anything at all.
     ///
@@ -340,6 +367,10 @@ impl Default for AppConfig {
             jwt_secret: None,
             jwt_secret_is_base64: false,
             jwt_aud: None,
+            jwt_allowed_skew: None,
+            jwt_token_types: Vec::new(),
+            hasura_jwt_secret: None,
+            hasura_jwt_secrets: None,
             jwt_iss: None,
             jwt_role_claim_key: default_jwt_role_claim(),
             jwt_cache_enabled: true,
@@ -381,6 +412,19 @@ fn parse_bool(value: &str) -> Option<bool> {
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// `aud` as the JSON array it looks like, or `None` for one audience's name.
+/// Empty for an array that is not one of audiences.
+fn audience_list(aud: &str) -> Option<Vec<String>> {
+    if !aud.trim_start().starts_with('[') {
+        return None;
+    }
+    let list: Vec<String> = serde_json::from_str(aud).unwrap_or_default();
+    Some(match list.iter().any(String::is_empty) {
+        true => Vec::new(),
+        false => list,
+    })
 }
 
 /// Report a variable set to a value that cannot be used, and return the
@@ -525,6 +569,20 @@ fn upper_env_name(mut name: String) -> String {
 }
 
 impl AppConfig {
+    /// The audiences a token may be for, from [`jwt_aud`](Self::jwt_aud).
+    /// Empty when none is configured, and any will do.
+    pub fn jwt_audiences(&self) -> Vec<String> {
+        let Some(aud) = &self.jwt_aud else {
+            return Vec::new();
+        };
+        match audience_list(aud) {
+            Some(list) if !list.is_empty() => list,
+            // Not a list, or a broken one, which is refused when read from the
+            // environment. Taken as a name, no token is for it.
+            _ => vec![aud.clone()],
+        }
+    }
+
     /// Load configuration from environment variables.
     ///
     /// # Panics
@@ -654,7 +712,57 @@ impl AppConfig {
             config.jwt_secret = Some(secret);
         }
         if let Ok(aud) = get("PGRST_JWT_AUD") {
+            if audience_list(&aud).is_some_and(|list| list.is_empty()) {
+                return Err(invalid(
+                    "PGRST_JWT_AUD",
+                    &aud,
+                    "an audience, or a JSON array of one or more, as in [\"a\", \"b\"]",
+                ));
+            }
             config.jwt_aud = Some(aud);
+        }
+        // Not PostgREST settings. Neither falls back to its default when it
+        // cannot be read: each decides which tokens are accepted, and the
+        // operator who set it is not getting what they asked for.
+        if let Ok(skew) = get("PGRST_JWT_ALLOWED_SKEW") {
+            if !skew.trim().is_empty() {
+                config.jwt_allowed_skew = Some(skew.trim().parse().map_err(|_| {
+                    invalid(
+                        "PGRST_JWT_ALLOWED_SKEW",
+                        &skew,
+                        "a non-negative integer number of seconds",
+                    )
+                })?);
+            }
+        }
+        if let Ok(types) = get("PGRST_JWT_TYP") {
+            if !types.trim().is_empty() {
+                config.jwt_token_types = types
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|typ| !typ.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if config.jwt_token_types.is_empty() {
+                    return Err(invalid(
+                        "PGRST_JWT_TYP",
+                        &types,
+                        "one or more token types separated by commas",
+                    ));
+                }
+            }
+        }
+        // Read as text and parsed when the server is built. Nothing about
+        // either is logged here: they hold a key.
+        if let Ok(secret) = get("HASURA_GRAPHQL_JWT_SECRET") {
+            if !secret.trim().is_empty() {
+                config.hasura_jwt_secret = Some(secret);
+            }
+        }
+        if let Ok(secrets) = get("HASURA_GRAPHQL_JWT_SECRETS") {
+            if !secrets.trim().is_empty() {
+                config.hasura_jwt_secrets = Some(secrets);
+            }
         }
         // Not a PostgREST setting. Empty is read as unset rather than as an
         // issuer nobody can name, which would refuse every token.
@@ -1740,6 +1848,57 @@ mod tests {
                 .jwt_iss,
             None
         );
+    }
+
+    #[test]
+    fn several_audiences_are_a_json_array_and_a_name_is_itself() {
+        let read = |aud: &str| {
+            AppConfig::try_from_vars([("PGRST_JWT_AUD", aud)]).map(|c| c.jwt_audiences())
+        };
+        assert_eq!(read(r#"["a", "b"]"#).unwrap(), ["a", "b"]);
+        assert_eq!(read("a, b").unwrap(), ["a, b"]);
+        assert_eq!(read("https://a.example").unwrap(), ["https://a.example"]);
+        assert!(AppConfig::default().jwt_audiences().is_empty());
+        for broken in ["[]", "[", r#"["a", 1]"#, r#"[""]"#, "[a]"] {
+            assert_eq!(read(broken).unwrap_err().variable, "PGRST_JWT_AUD");
+            // One that did not come from the environment admits no audience,
+            // rather than any.
+            let config = AppConfig {
+                jwt_aud: Some(broken.into()),
+                ..AppConfig::default()
+            };
+            assert_eq!(config.jwt_audiences(), [broken]);
+        }
+    }
+
+    #[test]
+    fn the_skew_and_token_types_are_read_or_refused() {
+        let read = |name: &str, value: &str| AppConfig::try_from_vars([(name, value)]);
+        let skew = |value: &str| read("PGRST_JWT_ALLOWED_SKEW", value);
+        assert_eq!(skew("0").unwrap().jwt_allowed_skew, Some(0));
+        assert_eq!(skew(" 60 ").unwrap().jwt_allowed_skew, Some(60));
+        assert_eq!(skew("").unwrap().jwt_allowed_skew, None);
+        for bad in ["-1", "1.5", "1m"] {
+            assert!(skew(bad).is_err(), "{bad}");
+        }
+        let types = |value: &str| read("PGRST_JWT_TYP", value);
+        assert_eq!(
+            types("at+jwt, JWT").unwrap().jwt_token_types,
+            ["at+jwt", "JWT"]
+        );
+        assert!(types(" ").unwrap().jwt_token_types.is_empty());
+        assert!(types(",").is_err());
+    }
+
+    #[test]
+    fn hasuras_jwt_secrets_are_kept_as_written_and_an_empty_one_is_unset() {
+        let config = AppConfig::try_from_vars([
+            ("HASURA_GRAPHQL_JWT_SECRET", "{}"),
+            ("HASURA_GRAPHQL_JWT_SECRETS", " "),
+        ])
+        .unwrap();
+        assert_eq!(config.hasura_jwt_secret.as_deref(), Some("{}"));
+        assert_eq!(config.hasura_jwt_secrets, None);
     }
 
     #[test]

@@ -59,17 +59,23 @@ async fn health_check() -> Json<HealthResponse> {
 }
 
 async fn readiness_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // Keys from `PGRST_JWT_JWKS_URL` that have never loaded mean every token
-    // they would verify is refused: a replica in that state should not be
-    // sent traffic, though it is alive and will recover by itself.
-    let jwks = state.jwt_config.jwks.as_ref().map(|jwks| jwks.status());
-    let jwks_loaded = jwks.as_ref().map(|status| status.loaded);
-    let jwks_problem = jwks.filter(|status| !status.loaded).map(|status| {
-        format!(
-            "the keys at PGRST_JWT_JWKS_URL have not loaded: {}",
-            status.last_error.as_deref().unwrap_or("not fetched yet")
-        )
-    });
+    // Fetched keys that have never loaded mean every token they would verify
+    // is refused: a replica in that state should not be sent traffic, though
+    // it is alive and will recover by itself. Of several key sets, each has
+    // to have loaded.
+    let mut jwks_loaded = None;
+    let mut jwks_problem = None;
+    for jwks in crate::jwks::fetched(&state.jwt_config) {
+        let status = jwks.status();
+        jwks_loaded = Some(status.loaded && jwks_loaded != Some(false));
+        if !status.loaded {
+            jwks_problem = Some(format!(
+                "the keys at {} have not loaded: {}",
+                jwks.setting(),
+                status.last_error.as_deref().unwrap_or("not fetched yet")
+            ));
+        }
+    }
 
     // Check database connectivity
     let (database, message) = match sqlx::query("SELECT 1").execute(&state.pool).await {
