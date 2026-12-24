@@ -75,6 +75,11 @@ releases are described by their tags and the pull requests behind them.
   well. The fields joined on are asked of the remote whether or not the
   client selects them, and are not in the client's answer. One query per
   object; no `_aggregate` field.
+- **Actions: request and response transforms** (Hasura's REST connectors,
+  versions 1 and 2), in code and read from metadata, for synchronous and
+  asynchronous actions. Templates are Kriti, in the new `postrust-kriti`
+  crate. A URL template that uses `$base_url` has to stay at the handler's
+  host, which is stricter than Hasura.
 - **Metadata converters read the allowlist from commands**
   (`create_query_collection`, `add_query_to_collection`,
   `add_collection_to_allowlist` and those that take away), and the Python

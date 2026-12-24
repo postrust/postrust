@@ -15,7 +15,9 @@ mod stub;
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
-use postrust_actions::{sql, Action, Actions, ObjectType, TableRelationship};
+use postrust_actions::{
+    sql, Action, Actions, ObjectType, RequestTransform, ResponseTransform, TableRelationship,
+};
 use postrust_core::AppConfig;
 use postrust_server::{Builder, Host};
 use pretty_assertions::assert_eq;
@@ -649,5 +651,75 @@ async fn a_stored_result_is_joined_to_the_rows_of_a_table() {
         answer,
         json!({"data": {"later": {"output": {"note": {"id": 7}}}}})
     );
+    database.drop().await;
+}
+
+/// Both apply to a call made in the background, and a header that the
+/// transform does not send is not stored either.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_call_in_the_background_is_transformed() {
+    let database = Database::make().await;
+    let handler = stub::always(200, json!({"found": {"id": 7}})).await;
+    let action = |name: &str, template: &str| {
+        Action::asynchronous(name, &handler.url)
+            .argument("id", "Int!")
+            .returns("Int")
+            .roles(["reader"])
+            .forward_client_headers()
+            .request_transform(
+                RequestTransform::new()
+                    .method("PUT")
+                    .url("{{$base_url}}/things/{{$body.input.id}}")
+                    .body("[{{getSessionVariable(\"x-hasura-user-id\")}}]")
+                    .header("x-action-secret", "ours")
+                    .remove_header("authorization"),
+            )
+            .response_transform(ResponseTransform::new().body(template))
+    };
+    let actions = [
+        action("fine", "$body.found.id"),
+        action("wrong", "$body.lost.id"),
+    ];
+    let app = build(Actions::new(actions, []).unwrap()).await;
+    for (name, output, error) in [
+        ("fine", json!(7), json!(null)),
+        (
+            "wrong",
+            json!(null),
+            json!("action \"wrong\": its response transform failed"),
+        ),
+    ] {
+        let started = ask(
+            &app,
+            "reader",
+            "1",
+            &format!("mutation {{ {name}(id: 5) }}"),
+        )
+        .await;
+        let id = started["data"][name].as_str().unwrap();
+        let stored = database
+            .get("SELECT coalesce(string_agg(l::text, ' '), '') FROM postrust.action_log l")
+            .await;
+        assert!(!stored.to_string().contains("theirs"), "{stored}");
+        let query = format!("{{ {name}(id: \"{id}\") {{ output errors }} }}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let settled = loop {
+            let answer = ask(&app, "reader", "1", &query).await["data"][name].take();
+            if !answer["output"].is_null() || !answer["errors"].is_null() {
+                break answer;
+            }
+            assert!(Instant::now() < deadline, "{answer}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(settled["output"], output, "{settled}");
+        assert_eq!(settled["errors"]["error"], error, "{settled}");
+        let received = handler.only();
+        assert_eq!(received.method, "PUT");
+        assert_eq!(received.path, "/things/5");
+        assert_eq!(received.body, json!(["1"]));
+        assert_eq!(received.headers["x-action-secret"], "ours");
+        assert!(!received.headers.contains_key("authorization"));
+    }
     database.drop().await;
 }

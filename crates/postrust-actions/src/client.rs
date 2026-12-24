@@ -1,29 +1,35 @@
 //! Requests to a handler.
 //!
-//! Where a request goes is the operator's configuration and nothing else: no
-//! part of a client's query reaches the URL. A redirect is an error rather
-//! than followed, since following one would send the arguments, the session
-//! and the credentials to an address nobody configured.
+//! Where a request goes is the operator's configuration: no part of a client's
+//! query reaches the URL unless a template of the operator's puts it there. A
+//! redirect is an error rather than followed, since following one would send
+//! the arguments, the session and the credentials to an address nobody
+//! configured.
 //!
 //! Nothing refuses a URL that names or resolves to a private address: an
 //! internal service is the normal thing to configure here, and only the
 //! operator can configure one.
 
 use crate::config::ConfigError;
-use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
-use reqwest::{StatusCode, Url};
+use crate::transform::{Call, Outgoing, Request, Response, Sent};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, SET_COOKIE, USER_AGENT};
+use reqwest::{Method, StatusCode, Url};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// How much of an answer nobody can use goes in the log.
 const MAX_LOGGED: usize = 1024;
+
+/// What this server is called in a request, unless it is configured. Not set on
+/// the client, which would put it back where a transform removes it.
+const AGENT: &str = concat!("postrust-actions/", env!("CARGO_PKG_VERSION"));
 
 /// The client every handler is asked through. Timeouts are per action, so they
 /// are set on each request.
 pub(crate) fn http_client() -> Result<reqwest::Client, ConfigError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("postrust-actions/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| ConfigError::HttpClient(describe(e)))
 }
@@ -40,6 +46,9 @@ pub(crate) enum Failure {
     Unreachable(String),
     #[error("its handler's answer cannot be used")]
     Unusable(String),
+    /// A template, of the request or of the response, and why.
+    #[error("its {0} transform failed")]
+    Transform(&'static str, String),
     /// The handler's own refusal, which was written for the client.
     #[error("{message}")]
     Refused {
@@ -52,7 +61,9 @@ impl Failure {
     pub(crate) fn detail(&self) -> String {
         match self {
             Failure::TimedOut(timeout) => format!("no answer within {timeout:?}"),
-            Failure::Unreachable(detail) | Failure::Unusable(detail) => detail.clone(),
+            Failure::Unreachable(detail)
+            | Failure::Unusable(detail)
+            | Failure::Transform(_, detail) => detail.clone(),
             Failure::Refused { message, .. } => message.clone(),
         }
     }
@@ -62,6 +73,10 @@ impl Failure {
 pub(crate) struct Endpoint {
     pub(crate) client: reqwest::Client,
     pub(crate) url: Url,
+    /// The same as it was written, for the templates that name it.
+    pub(crate) base_url: String,
+    pub(crate) request: Option<Request>,
+    pub(crate) response: Option<Response>,
     /// The configured headers, which every request has.
     pub(crate) headers: HeaderMap,
     pub(crate) timeout: Duration,
@@ -72,8 +87,15 @@ pub(crate) struct Endpoint {
 const MAX_COOKIES: usize = 32;
 
 impl Endpoint {
-    /// Send `payload` and return what the handler answers. `headers` are all
-    /// there are to send, the configured ones included.
+    /// Whether a header of the client's that would be sent on is, once the
+    /// request was transformed.
+    pub(crate) fn keeps(&self, name: &HeaderName) -> bool {
+        self.request.as_ref().is_none_or(|all| all.keeps(name))
+    }
+
+    /// Send `payload` and return what the handler answers, both as the
+    /// action's transforms have them. `headers` are the configured ones and
+    /// the client's.
     ///
     /// With the answer come the cookies a handler that succeeded set, for a
     /// client that is there to be given them: a handler that signs somebody in
@@ -81,18 +103,40 @@ impl Endpoint {
     pub(crate) async fn call(
         &self,
         payload: &Value,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
     ) -> Result<(Value, Vec<HeaderValue>), Failure> {
+        headers
+            .entry(CONTENT_TYPE)
+            .or_insert(HeaderValue::from_static("application/json"));
+        headers
+            .entry(USER_AGENT)
+            .or_insert(HeaderValue::from_static(AGENT));
+        let call = Call {
+            base_url: &self.base_url,
+            url: &self.url,
+            payload,
+        };
+        let mut outgoing = match &self.request {
+            Some(transform) => transform.apply(&call, headers)?,
+            None => Outgoing {
+                method: Method::POST,
+                url: self.url.clone(),
+                headers,
+                body: Sent::Json(Cow::Borrowed(payload)),
+            },
+        };
         // The timeout covers the body too: it runs until the last byte.
-        let mut response = self
+        let request = self
             .client
-            .post(self.url.clone())
-            .headers(headers)
-            .timeout(self.timeout)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| self.failure(e))?;
+            .request(outgoing.method.clone(), outgoing.url.clone())
+            .headers(std::mem::take(&mut outgoing.headers))
+            .timeout(self.timeout);
+        let request = match &outgoing.body {
+            Sent::Json(body) => request.body(body.to_string()),
+            Sent::Form(body) => request.body(body.clone()),
+            Sent::Nothing => request,
+        };
+        let mut response = request.send().await.map_err(|e| self.failure(e))?;
 
         let status = response.status();
         let too_large = || {
@@ -125,7 +169,17 @@ impl Endpoint {
             .take(MAX_COOKIES)
             .cloned()
             .collect();
-        read(status, &bytes).map(|value| (value, cookies))
+        let transformed = |answer: Option<Value>| match &self.response {
+            Some(transform) => {
+                let sent = self.request.is_some().then_some(&outgoing);
+                let answer = answer.unwrap_or_default();
+                transform
+                    .apply(&call, sent, status, answer, self.max_bytes)
+                    .map(Some)
+            }
+            None => Ok(answer),
+        };
+        read(status, &bytes, transformed).map(|value| (value, cookies))
     }
 
     fn failure(&self, e: reqwest::Error) -> Failure {
@@ -139,7 +193,14 @@ impl Endpoint {
 
 /// Read an answer as Hasura does (`callWebhook`): a 2xx is the output, a 4xx
 /// that says why is an error for the client, and there is nothing else.
-fn read(status: StatusCode, bytes: &[u8]) -> Result<Value, Failure> {
+///
+/// `transformed` is given the answer, if it is JSON, before anything is made of
+/// the status.
+fn read(
+    status: StatusCode,
+    bytes: &[u8],
+    transformed: impl FnOnce(Option<Value>) -> Result<Option<Value>, Failure>,
+) -> Result<Value, Failure> {
     let unusable = |what: &str| {
         let start = bytes.get(..MAX_LOGGED).unwrap_or(bytes);
         Failure::Unusable(format!(
@@ -148,13 +209,14 @@ fn read(status: StatusCode, bytes: &[u8]) -> Result<Value, Failure> {
             String::from_utf8_lossy(start)
         ))
     };
+    let answer = transformed(serde_json::from_slice(bytes).ok())?;
     if status.is_success() {
-        return serde_json::from_slice(bytes).map_err(|_| unusable("a body that is not JSON"));
+        return answer.ok_or_else(|| unusable("a body that is not JSON"));
     }
     if !status.is_client_error() {
         return Err(unusable("neither a 2xx nor a 4xx"));
     }
-    let Ok(Value::Object(mut body)) = serde_json::from_slice(bytes) else {
+    let Some(Value::Object(mut body)) = answer else {
         return Err(unusable("a body that is not a JSON object"));
     };
     let Some(Value::String(message)) = body.remove("message") else {
@@ -195,7 +257,7 @@ mod tests {
     use serde_json::json;
 
     fn answered(status: u16, body: &str) -> Result<Value, Failure> {
-        read(StatusCode::from_u16(status).unwrap(), body.as_bytes())
+        read(StatusCode::from_u16(status).unwrap(), body.as_bytes(), Ok)
     }
 
     #[test]

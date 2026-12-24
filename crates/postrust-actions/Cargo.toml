@@ -17,6 +17,8 @@ postrust-server = { workspace = true, features = ["graphql"] }
 postrust-auth.workspace = true
 # Identifier quoting for the generated DDL.
 postrust-sql.workspace = true
+# The templates of request and response transforms.
+postrust-kriti = { version = "0.1.0", path = "../postrust-kriti" }
 # The query as it was written has variables in it, and async-graphql re-exports
 # only the value type that cannot. The same major version it uses itself.
 async-graphql-value = "7"

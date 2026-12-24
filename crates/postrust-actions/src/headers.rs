@@ -116,6 +116,12 @@ pub(crate) fn passed_on(
     Ok(headers)
 }
 
+/// Whether a header says how the body is framed, which only the client that
+/// sends it knows.
+pub(crate) fn is_framing(name: &str) -> bool {
+    matches!(name, "content-length" | "transfer-encoding" | "connection")
+}
+
 fn is_held_back(name: &str) -> bool {
     IGNORED_BY_HASURA.contains(&name) || HOP_BY_HOP.contains(&name)
 }

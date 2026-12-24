@@ -64,6 +64,7 @@ mutation { place_order(items: [{sku: "a1", count: 2}]) { id total } }
 | `ignore_client_headers` | none | Of those, ones to hold back too |
 | `timeout` | 30 s | For one request, up to its last byte; at most an hour |
 | `max_response_bytes` | 16 MiB | A larger answer is dropped and the field fails |
+| `request_transform`, `response_transform` | none | Change what is sent and what is read, see [below](#transforms) |
 | `roles` | none | Hasura roles that may use it, beside an administrator |
 | `comment` | none | The field's description in the schema |
 
@@ -195,6 +196,56 @@ A handler is sent `Content-Type`, `User-Agent` and the headers you configure. Wi
 
 As in Hasura, `Host`, `User-Agent` and `Origin` go as `X-Forwarded-Host`, `X-Forwarded-User-Agent` and `X-Forwarded-Origin`, unless the request already has those.
 
+## Transforms
+
+An API that was not written for Hasura can answer an action, with templates that make its request and read its answer: Hasura's REST connectors, `request_transform` and `response_transform`.
+
+```rust
+use postrust_actions::{Action, RequestTransform, ResponseTransform};
+
+let user = Action::query("user_name", "{{USERS_URL}}")
+    .argument("id", "Int!")
+    .returns("String")
+    .header_from_env("authorization", "USERS_TOKEN")
+    .request_transform(
+        RequestTransform::new()
+            .method("GET")
+            .url("{{$base_url}}/users/{{$body.input.id}}")
+            .query("as", "{{$session_variables['x-hasura-user-id']}}")
+            .remove_body()
+            .remove_header("content-type"),
+    )
+    .response_transform(ResponseTransform::new().body(
+        r#"{{ if $response.status == 200 }} {{ $body.user.name }}
+           {{ else }} {"message": "no such user"} {{ end }}"#,
+    ));
+```
+
+The templates are [Kriti](../postrust-kriti), parsed by `Actions::new`, which names the action, the part and the place of one that is wrong.
+
+| `RequestTransform` | |
+|---|---|
+| `method` | Not a template |
+| `url` | In place of the handler's. **A query in it is not sent**: that is what the next two are for |
+| `query`, or `query_string` | In place of the query of the handler's URL, which is sent otherwise. One that comes to `null` is left out |
+| `body`, `form` or `remove_body` | JSON, a form, or nothing. The `Content-Type` stays `application/json` until a `header` says otherwise |
+| `header`, `remove_header` | `header` replaces one of that name. `Content-Length`, `Transfer-Encoding` and `Connection` cannot be given |
+
+| A template can name | in a request's | in a response's |
+|---|---|---|
+| `$body` | the whole [payload](#what-a-handler-is-sent-and-answers): `$body.input.id` | what the handler answered, null if that is no JSON |
+| `$base_url` | the handler's URL | |
+| `$query_params` | its query, as a list of a name and a value each | |
+| `$response.status` | | the HTTP status |
+| `$request` | | what was sent, if there is a request transform: `$request.body.body`, `$request.body.base_url` |
+| `$session_variables`, `getSessionVariable("x-hasura-role")` | the session | the session |
+
+Every template of a request sees it as it was before any of them. Environment variables are not filled in in a template, as in Hasura: have the handler's URL or a configured header name one.
+
+**A response transform is evaluated whatever the status is**, and what it makes is then read as [an answer](#what-a-handler-is-sent-and-answers) with that status. So one for a handler that refuses anything has to make a `message` of a 4xx, as above.
+
+A template that fails fails the field: the client is told "its request transform failed" and the log says where and why, without a value. Nothing was sent if it was the request's. If it was the response's, the handler has done its work.
+
 ## Who may use an action
 
 An administrator and the roles given to `roles`. Another role's schema has neither the field nor the types that only such fields name. The permission document has to name a role for it to have a schema at all.
@@ -223,11 +274,12 @@ Nothing is run in another way than it was in Hasura. **Look at `ignored`**, whic
 
 | | |
 |---|---|
-| Read | `name`, `comment`, `type`, `kind`, `handler`, `arguments`, `output_type`, `headers`, `forward_client_headers`, `ignored_client_headers`, `timeout`, `permissions`; `scalars`, `enums`, `input_objects`, `objects` |
-| The action is left out and listed | `request_transform`, `response_transform` |
+| Read | `name`, `comment`, `type`, `kind`, `handler`, `arguments`, `output_type`, `headers`, `forward_client_headers`, `ignored_client_headers`, `timeout`, `request_transform`, `response_transform`, `permissions`; `scalars`, `enums`, `input_objects`, `objects` |
 | Refused | A relationship on an object type to a table of a source other than `default` |
-| Read and listed | A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent |
+| Read and listed | A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent. A `content_type` in a `request_transform` other than `application/json`: Hasura 2.48.1 does not read it either, and sends what `request_headers` says |
 | Refused | A key that is not known, or a value that cannot be read. Nothing is loaded, and the error names every entry and the key |
+
+Transforms are read in version 2 and in version 1, which has a body's template in place of an object.
 
 A configured `Content-Type` is passed over, since Hasura sends its own in its place.
 
@@ -235,11 +287,7 @@ An inherited role (`inherited_roles` in the metadata) has the actions of any rol
 
 ## Differences from Hasura
 
-Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Schema/Action.hs`, `RQL/Types/Action.hs`, `Authentication/Session.hs`).
-
-Not supported:
-
-- Request and response transforms.
+Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Schema/Action.hs`, `RQL/Types/Action.hs`, `RQL/DDL/Webhook/Transform`, `Authentication/Session.hs`).
 
 Different:
 
@@ -253,6 +301,13 @@ Different:
 - More headers of the client's are held back: the hop-by-hop ones, `Sec-WebSocket-*`, `Content-Encoding`, `Expect`, and `x_hasura_...` as `x-hasura-...` is.
 - A mutation selected twice under one name in one operation is refused, because it would be run twice.
 - An enum may be the whole answer.
+
+Different about transforms, beside [what is different about the templates](../postrust-kriti/README.md#differences-from-kriti):
+
+- **A transformed URL is not mended.** One with `.` or `..` in its path, an `@` before the path, no host, or a scheme other than `http` and `https` fails the action. Hasura sends the first as it is, and cannot reach the others or goes to the handler's own URL.
+- **A header a template makes replaces** the one of that name. Hasura's documentation says so, and it sends both.
+- **`Content-Length`, `Transfer-Encoding` and `Connection`** are refused as headers to add, and `CONNECT` as a method.
+- A query without any parameter is sent without the `?`.
 
 Different about asynchronous actions:
 
@@ -272,10 +327,12 @@ What the handler of a synchronous action does is not part of the database transa
 
 ## Security
 
-- **Where requests go** is your configuration and nothing else. No part of a query reaches the URL. A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
+- **Where requests go** is your configuration. No part of a query reaches the URL unless a `url` template puts it there. A template that does not use `$base_url` can name any host, as in Hasura, and the configured headers go with the request, so write the host out. One that uses `$base_url` has to come to a URL at the handler's scheme, host and port, or the action fails -- stricter than Hasura, where `{{$base_url}}{{$body.input.path}}` has a client lengthen the host's name. Put what a client sent through `escapeUri`.
+- **What a template can see** is the payload, the handler's URL and the answer: not the configured headers, the client's, or the environment. What it makes of the session or the answer goes where it says. The admin secret is in none of it.
+- A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
 - **What a handler may believe**: `session_variables`, if it knows the request is from here. One that anyone else can reach needs a secret to tell them apart, as a configured header.
 - **At rest**: see [what is stored](#what-is-stored) for an asynchronous action.
-- **Logs**: an error never holds the URL or a header's value. The log has the first 1 KiB of an answer that could not be used at all (a 5xx, or no JSON), which may have something of your users in it.
+- **Logs**: an error never holds the URL, a header's value, or a value a template had. The log has the first 1 KiB of an answer that could not be used at all (a 5xx, or no JSON), which may have something of your users in it.
 
 ## Tests
 

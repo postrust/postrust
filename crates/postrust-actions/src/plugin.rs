@@ -131,10 +131,13 @@ impl Actions {
         let types = Arc::new(types);
         let all = resolved
             .into_iter()
-            .map(|(config, resolved)| {
+            .map(|(config, mut resolved)| {
                 let endpoint = Endpoint {
                     client: client.clone(),
                     url: resolved.url.clone(),
+                    base_url: resolved.base_url.clone(),
+                    request: resolved.request.take(),
+                    response: resolved.response.take(),
                     headers: resolved.headers.clone(),
                     timeout: config.timeout,
                     max_bytes: config.max_response_bytes,
@@ -590,6 +593,7 @@ fn resolve<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> FieldFuture<'a> 
                 true => headers::passed_on(configured, ignored, &caller.client_headers)
                     .map_err(refused)?
                     .iter()
+                    .filter(|(name, _)| action.endpoint.keeps(name))
                     .map(|(name, value)| {
                         let value = String::from_utf8_lossy(value.as_bytes());
                         (name.to_string(), value.into_owned())

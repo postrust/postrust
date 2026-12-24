@@ -14,8 +14,11 @@ use std::sync::{Arc, Mutex};
 pub struct Received {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub headers: HeaderMap,
+    /// Null where it is not JSON, and then only `text` has it.
     pub body: Value,
+    pub text: String,
 }
 
 /// A status, extra headers, and a body.
@@ -49,7 +52,9 @@ async fn answer(State(handler): State<Handler>, request: Request) -> Response {
     let received = Received {
         method: parts.method.to_string(),
         path: parts.uri.path().to_string(),
+        query: parts.uri.query().map(str::to_string),
         headers: parts.headers,
+        text: String::from_utf8_lossy(&body).into_owned(),
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     };
     if received.path == "/slow" {

@@ -9,7 +9,8 @@
 //!
 //! | what is found | what happens |
 //! |---|---|
-//! | `request_transform`, `response_transform` | the action is left out and listed: its handler would be sent, or would answer, something else |
+//! | `request_transform`, `response_transform`, of version 1 or 2 | read, as [`RequestTransform`] and [`ResponseTransform`] |
+//! | `content_type` in a `request_transform`, other than `application/json` | listed: it has no effect in Hasura either, which sends `application/json` unless `request_headers` says otherwise |
 //! | `relationships` on an object type, to a table of another source | refused |
 //! | a type that is not declared | taken to be a column type of the tables, and listed |
 //! | a key that is not known | refused: what it would have changed is not known either |
@@ -20,6 +21,7 @@ use crate::custom::{
     TableRelationship, Written,
 };
 use crate::headers::{plain, IGNORED_BY_HASURA};
+use crate::transform::{RequestTransform, ResponseTransform};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -97,17 +99,21 @@ fn list_of(refused: &[RefusedEntry]) -> String {
 const UNKNOWN: &str = "is not supported";
 const MALFORMED: &str = "is missing or malformed";
 
-/// Why an action is left out, by its key.
-const NOT_SERVED: &[(&str, &str)] = &[
-    (
-        "definition.request_transform",
-        "the action is left out: its handler would be sent something else",
-    ),
-    (
-        "definition.response_transform",
-        "the action is left out: its handler's answer would be read as something else",
-    ),
-];
+/// What a list of ignored headers that is shorter than Hasura's own comes to.
+const FORWARDS_LESS: (&str, &str) = (
+    "definition.ignored_client_headers",
+    "headers about the client's own request are not sent on, though they are not listed",
+);
+
+const NO_CONTENT_TYPE: (&str, &str) = (
+    "definition.request_transform.content_type",
+    "it has no effect, as in Hasura: a Content-Type other than application/json is given in \
+     request_headers",
+);
+
+/// What an entry has that is not as it was in Hasura: the key, and what comes
+/// of it.
+type Notes = Vec<(&'static str, &'static str)>;
 
 /// A key and what is wrong with it.
 type Refusal = (String, &'static str);
@@ -201,28 +207,15 @@ impl Action {
                 .as_object()
                 .ok_or_else(|| shape("an entry of actions is not an object"))?;
             let label = label("action", entry);
-            // First, so that one of these is left out whatever else it has.
-            let skipped = not_served(entry);
-            if !skipped.is_empty() {
-                read.ignored
-                    .extend(skipped.into_iter().map(|(key, effect)| IgnoredSetting {
+            match action(entry, &mut named) {
+                Ok((action, notes)) => {
+                    read.actions.push(action);
+                    let notes = notes.into_iter().map(|(key, effect)| IgnoredSetting {
                         entry: label.clone(),
                         key: key.to_string(),
                         effect,
-                    }));
-                continue;
-            }
-            match action(entry, &mut named) {
-                Ok((action, forwards_less)) => {
-                    read.actions.push(action);
-                    if forwards_less {
-                        read.ignored.push(IgnoredSetting {
-                            entry: label,
-                            key: "definition.ignored_client_headers".to_string(),
-                            effect: "headers about the client's own request are not sent on, \
-                                     though they are not listed",
-                        });
-                    }
+                    });
+                    read.ignored.extend(notes);
                 }
                 Err((key, reason)) => refused.push(RefusedEntry {
                     entry: label,
@@ -337,24 +330,9 @@ fn label(what: &str, entry: &Object) -> String {
     }
 }
 
-/// What about an action keeps it from being served, if anything does.
-fn not_served(entry: &Object) -> Vec<(&'static str, &'static str)> {
-    let Some(definition) = entry.get("definition").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    NOT_SERVED
-        .iter()
-        .filter(|(key, _)| match key.strip_prefix("definition.") {
-            Some(key) => definition.get(key).is_some_and(|value| !value.is_null()),
-            None => false,
-        })
-        .copied()
-        .collect()
-}
-
-/// One entry of `actions`, in full or not at all, and whether Hasura was told
-/// to send on a header that is not sent on here.
-fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, bool), Refusal> {
+/// One entry of `actions`, in full or not at all, and what about it is not as
+/// it was.
+fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, Notes), Refusal> {
     only(entry, "", &["name", "comment", "definition", "permissions"])?;
     let name = needed(entry, "", "name")?;
 
@@ -370,7 +348,6 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, bool)
         "forward_client_headers",
         "ignored_client_headers",
         "timeout",
-        // Here only where they are null: `not_served` has seen to the rest.
         "request_transform",
         "response_transform",
     ];
@@ -411,7 +388,7 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, bool)
     if forwards {
         action = action.forward_client_headers();
     }
-    let mut forwards_less = false;
+    let mut notes = Notes::new();
     if given(definition, "ignored_client_headers").is_some() {
         let mut ignored = BTreeSet::new();
         for name in list(definition, WITHIN, "ignored_client_headers")? {
@@ -422,11 +399,20 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, bool)
         }
         // Hasura's own list is what it has where none is given, so one that
         // lacks some of it sends more on.
-        forwards_less = forwards
-            && IGNORED_BY_HASURA
-                .iter()
-                .any(|name| !ignored.contains(*name));
+        if forwards && !IGNORED_BY_HASURA.iter().all(|name| ignored.contains(*name)) {
+            notes.push(FORWARDS_LESS);
+        }
         action = action.ignore_client_headers(ignored);
+    }
+
+    if let Some(transform) = object(definition, WITHIN, "request_transform")? {
+        if given(transform, "content_type").is_some_and(|is| is != "application/json") {
+            notes.push(NO_CONTENT_TYPE);
+        }
+        action = action.request_transform(request_transform(transform)?);
+    }
+    if let Some(transform) = object(definition, WITHIN, "response_transform")? {
+        action = action.response_transform(response_transform(transform)?);
     }
 
     for permission in list(entry, "", "permissions")? {
@@ -437,7 +423,139 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, bool)
         only(permission, WITHIN, &["role", "comment"])?;
         action = action.roles([needed(permission, WITHIN, "role")?]);
     }
-    Ok((action, forwards_less))
+    Ok((action, notes))
+}
+
+/// The `version` of a transform, once it is seen to be of the one template
+/// engine there is.
+fn version(transform: &Object, within: &str) -> Result<u64, Refusal> {
+    match text(transform, within, "template_engine")? {
+        None | Some("Kriti") => {}
+        Some(_) => return Err((format!("{within}template_engine"), UNKNOWN)),
+    }
+    match given(transform, "version") {
+        None => Ok(1),
+        Some(version) => version
+            .as_u64()
+            .filter(|version| matches!(version, 1 | 2))
+            .ok_or_else(|| malformed(&format!("{within}version"))),
+    }
+}
+
+/// What a transform makes of a body.
+enum Body<'t> {
+    Template(&'t str),
+    Form(Vec<(&'t str, &'t str)>),
+    Remove,
+}
+
+/// The `body` of a transform. In version 1 it is the template of a JSON value,
+/// and in version 2 an object that says what to do.
+fn body<'t>(transform: &'t Object, within: &str) -> Result<Option<Body<'t>>, Refusal> {
+    if version(transform, within)? == 1 {
+        return Ok(text(transform, within, "body")?.map(Body::Template));
+    }
+    let Some(body) = object(transform, within, "body")? else {
+        return Ok(None);
+    };
+    let within = &format!("{within}body.");
+    only(body, within, &["action", "template", "form_template"])?;
+    Ok(Some(match needed(body, within, "action")? {
+        "remove" => Body::Remove,
+        "transform" => Body::Template(needed(body, within, "template")?),
+        "x_www_form_urlencoded" => {
+            let key = "form_template";
+            let fields = texts(body, within, key)?;
+            Body::Form(fields.ok_or_else(|| malformed(&format!("{within}{key}")))?)
+        }
+        _ => return Err((format!("{within}action"), UNKNOWN)),
+    }))
+}
+
+/// An object whose every value is text.
+fn texts<'t>(
+    of: &'t Object,
+    within: &str,
+    key: &str,
+) -> Result<Option<Vec<(&'t str, &'t str)>>, Refusal> {
+    let Some(all) = object(of, within, key)? else {
+        return Ok(None);
+    };
+    let text = |(name, value): (&'t String, &'t Value)| Some((name.as_str(), value.as_str()?));
+    let all: Option<_> = all.iter().map(text).collect();
+    all.map(Some)
+        .ok_or_else(|| malformed(&format!("{within}{key}")))
+}
+
+fn request_transform(of: &Object) -> Result<RequestTransform, Refusal> {
+    const WITHIN: &str = "definition.request_transform.";
+    let known = [
+        "version",
+        "template_engine",
+        "method",
+        "url",
+        "query_params",
+        "body",
+        "content_type",
+        "request_headers",
+    ];
+    only(of, WITHIN, &known)?;
+    text(of, WITHIN, "content_type")?;
+    let mut transform = RequestTransform::new();
+    if let Some(method) = text(of, WITHIN, "method")? {
+        transform = transform.method(method);
+    }
+    if let Some(url) = text(of, WITHIN, "url")? {
+        transform = transform.url(url);
+    }
+    match given(of, "query_params") {
+        None => {}
+        Some(Value::String(template)) => transform = transform.query_string(template),
+        Some(Value::Object(all)) => {
+            // One with nothing in it takes the handler's away all the same.
+            transform = transform.without_query();
+            for (name, value) in all {
+                let value = match value {
+                    Value::Null => None,
+                    Value::String(value) => Some(value.clone()),
+                    _ => return Err(malformed(&format!("{WITHIN}query_params"))),
+                };
+                transform = transform.query_written(name.clone(), value);
+            }
+        }
+        Some(_) => return Err(malformed(&format!("{WITHIN}query_params"))),
+    }
+    transform = match body(of, WITHIN)? {
+        None => transform,
+        Some(Body::Remove) => transform.remove_body(),
+        Some(Body::Template(template)) => transform.body(template),
+        Some(Body::Form(fields)) => transform.whole_form(&fields),
+    };
+    if let Some(headers) = object(of, WITHIN, "request_headers")? {
+        const WITHIN: &str = "definition.request_transform.request_headers.";
+        only(headers, WITHIN, &["add_headers", "remove_headers"])?;
+        for (name, value) in texts(headers, WITHIN, "add_headers")?.unwrap_or_default() {
+            transform = transform.header(name, value);
+        }
+        for name in list(headers, WITHIN, "remove_headers")? {
+            let name = name.as_str();
+            let name = name.ok_or_else(|| malformed(&format!("{WITHIN}remove_headers")))?;
+            transform = transform.remove_header(name);
+        }
+    }
+    Ok(transform)
+}
+
+fn response_transform(of: &Object) -> Result<ResponseTransform, Refusal> {
+    const WITHIN: &str = "definition.response_transform.";
+    only(of, WITHIN, &["version", "template_engine", "body"])?;
+    let transform = ResponseTransform::new();
+    Ok(match body(of, WITHIN)? {
+        None => transform,
+        Some(Body::Remove) => transform.remove_body(),
+        Some(Body::Template(template)) => transform.body(template),
+        Some(Body::Form(fields)) => transform.whole_form(&fields),
+    })
 }
 
 fn headers(mut action: Action, definition: &Object) -> Result<Action, Refusal> {
@@ -770,12 +888,8 @@ mod tests {
     }
 
     #[test]
-    fn what_would_run_in_another_way_is_left_out_and_named() {
+    fn a_relationship_to_a_table_is_read() {
         let read = read(json!({"actions": [
-            entry("later", json!({"kind": "asynchronous",
-                                  "request_transform": {"version": 2}})),
-            entry("both", json!({"request_transform": {"version": 2},
-                                 "response_transform": {"version": 2}})),
             entry("plain", json!({"output_type": "User"})),
         ], "custom_types": {"objects": [{
             "name": "User",
@@ -791,21 +905,117 @@ mod tests {
             user.relationships,
             [TableRelationship::array("orders", "shop", "orders").on("id", "user_id")]
         );
-        let names: Vec<_> = read.actions.iter().map(|action| &action.name).collect();
-        assert_eq!(names, ["plain"]);
-        let ignored = ignored(&read);
-        assert_eq!(ignored.len(), 3, "{ignored:#?}");
-        for (at, start) in [
-            "action \"later\": definition.request_transform: ",
-            "action \"both\": definition.request_transform: ",
-            "action \"both\": definition.response_transform: ",
-        ]
-        .iter()
-        .enumerate()
-        {
-            assert!(ignored[at].starts_with(start), "{}", ignored[at]);
-        }
+        assert_eq!(ignored(&read), [""; 0]);
         Actions::new(read.actions, read.types).unwrap();
+    }
+
+    #[test]
+    fn transforms_are_read_in_both_versions() {
+        let read = read(json!({"actions": [
+            entry("console", json!({
+                "request_transform": {
+                    "version": 2, "template_engine": "Kriti", "method": "PATCH",
+                    "url": "{{$base_url}}/{{$body.input.id}}",
+                    "query_params": {"a": "{{$body.input.id}}", "b": null},
+                    "body": {"action": "transform", "template": "{{$body.input}}"},
+                    "content_type": "application/json",
+                    "request_headers": {"add_headers": {"x-a": "1"},
+                                        "remove_headers": ["content-type"]}},
+                "response_transform": {
+                    "version": 2, "template_engine": "Kriti",
+                    "body": {"action": "transform", "template": "{{$body.id}}"}}})),
+            entry("first", json!({
+                "kind": "asynchronous",
+                "request_transform": {"body": "{{$body.input}}", "query_params": "a=1"},
+                "response_transform": {"version": 1, "template_engine": null, "body": "$body"}})),
+            entry("form", json!({
+                "request_transform": {"version": 2, "content_type": "application/x-www-form-urlencoded",
+                    "body": {"action": "x_www_form_urlencoded", "form_template": {"a": "1"}}},
+                "response_transform": {"version": 2, "body": {"action": "remove"}}})),
+            entry("bare", json!({"request_transform": {"version": 2},
+                                 "response_transform": {"version": 2}})),
+        ]}));
+        let ignored = ignored(&read);
+        assert_eq!(ignored.len(), 1, "{ignored:#?}");
+        let start = "action \"form\": definition.request_transform.content_type: ";
+        assert!(ignored[0].starts_with(start), "{}", ignored[0]);
+        assert_eq!(read.actions.len(), 4);
+        Actions::new(read.actions, read.types).unwrap();
+    }
+
+    #[test]
+    fn a_transform_that_cannot_be_read_is_refused_by_its_key() {
+        for (which, transform, key) in [
+            ("request", json!({"version": 3}), "version"),
+            (
+                "request",
+                json!({"version": 2, "template_engine": "Jinja"}),
+                "template_engine",
+            ),
+            ("request", json!({"version": 2, "surprise": 1}), "surprise"),
+            ("request", json!({"version": 2, "method": 1}), "method"),
+            ("request", json!({"version": 2, "url": {}}), "url"),
+            (
+                "request",
+                json!({"version": 2, "content_type": 1}),
+                "content_type",
+            ),
+            (
+                "request",
+                json!({"version": 2, "query_params": {"a": 1}}),
+                "query_params",
+            ),
+            (
+                "request",
+                json!({"version": 2, "query_params": []}),
+                "query_params",
+            ),
+            // Each version has a body of its own shape.
+            ("request", json!({"version": 2, "body": "{}"}), "body"),
+            ("request", json!({"body": {"action": "remove"}}), "body"),
+            (
+                "request",
+                json!({"version": 2, "body": {"action": "bake"}}),
+                "body.action",
+            ),
+            (
+                "request",
+                json!({"version": 2, "body": {"action": "transform"}}),
+                "body.template",
+            ),
+            (
+                "request",
+                json!({"version": 2, "body": {"action": "x_www_form_urlencoded"}}),
+                "body.form_template",
+            ),
+            (
+                "request",
+                json!({"version": 2, "body": {"action": "remove", "x": 1}}),
+                "body.x",
+            ),
+            (
+                "request",
+                json!({"request_headers": {"add_headers": {"a": 1}}}),
+                "request_headers.add_headers",
+            ),
+            (
+                "request",
+                json!({"request_headers": {"remove_headers": [1]}}),
+                "request_headers.remove_headers",
+            ),
+            (
+                "request",
+                json!({"request_headers": {"x": 1}}),
+                "request_headers.x",
+            ),
+            ("response", json!({"version": 2, "url": "a"}), "url"),
+            ("response", json!({"version": 0}), "version"),
+        ] {
+            let named = format!("{which}_transform");
+            let message = refused(json!({"actions": [entry("a", json!({&named: transform}))]}));
+            let key = format!("definition.{named}.{key} ");
+            assert!(message.contains(&key), "{key}: {message}");
+        }
     }
 
     #[test]

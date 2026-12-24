@@ -141,13 +141,21 @@ async fn the_server_serves_the_actions_of_a_metadata_export() {
         "actions": [
             action("make", json!({"type": "mutation"})),
             action("find", json!({"type": "query"})),
-            action("later", json!({"request_transform": {"version": 2}})),
+            action("change", json!({
+                "handler": format!("{}/base", handler.url),
+                "request_transform": {
+                    "version": 2, "template_engine": "Kriti", "method": "PUT",
+                    "url": "{{$base_url}}/{{escapeUri($body.input.name)}}",
+                    "query_params": {"as": "{{$session_variables['x-hasura-user-id']}}"},
+                    "body": {"action": "transform", "template": "{\"n\": {{$body.input.name}}}"}},
+                "response_transform": {"version": 2, "body": {
+                    "action": "transform", "template": "{\"id\": \"{{$response.status}}\"}"}}})),
         ],
         "custom_types": {"objects": [{
             "name": "Made", "fields": [{"name": "id", "type": "ID!"}]}]}
     });
     let read = Action::from_hasura_metadata(&metadata).unwrap();
-    assert_eq!(read.ignored.len(), 1);
+    assert!(read.ignored.is_empty());
     let actions = Actions::new(read.actions, read.types).unwrap();
     let app = build(actions, |_| {}).await.unwrap();
 
@@ -182,9 +190,19 @@ async fn the_server_serves_the_actions_of_a_metadata_export() {
         assert!(types["data"].is_object(), "{role}: {types}");
         assert!(!types.to_string().contains("Made"), "{role}: {types}");
     }
-    let answer = ask(&app, None, "mutation { later(name: \"a\") }").await;
-    assert!(answer["errors"].is_array(), "{answer}");
     assert!(handler.received().is_empty());
+
+    let query = "mutation { change(name: \"a/b\") { id } }";
+    let answer = ask(&app, Some("reader"), query).await;
+    assert_eq!(answer, json!({"data": {"change": {"id": "200"}}}));
+    let received = handler.only();
+    assert_eq!(received.method, "PUT");
+    assert_eq!(received.path, "/base/a%2Fb");
+    assert_eq!(received.query.as_deref(), Some("as=42"));
+    assert_eq!(received.body, json!({"n": "a/b"}));
+    for (name, value) in &received.headers {
+        assert!(value != SECRET, "the admin secret went out as {name}");
+    }
     notes.drop().await;
 }
 

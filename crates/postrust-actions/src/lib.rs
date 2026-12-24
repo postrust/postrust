@@ -5,7 +5,8 @@
 //! for each [`Action`] to the GraphQL schema of the roles that may use it,
 //! sends the field's arguments to the action's handler in the form Hasura
 //! sends them, and checks what comes back against the type the action
-//! declares.
+//! declares. Both can be changed on the way, with Hasura's transforms:
+//! [`RequestTransform`] and [`ResponseTransform`].
 //!
 //! An [asynchronous](Action::asynchronous) one answers with an id at once. Its
 //! call is written to a table in the mutation's transaction, made by a
@@ -29,6 +30,7 @@ mod payload;
 mod plugin;
 mod preflight;
 pub mod sql;
+mod transform;
 mod worker;
 
 #[cfg(test)]
@@ -40,6 +42,8 @@ pub use config::{
 pub use custom::{CustomType, EnumType, InputType, ObjectType, ScalarType, TableRelationship};
 pub use metadata::{HasuraActions, IgnoredSetting, MetadataError, RefusedEntry};
 pub use plugin::Actions;
+pub use postrust_kriti::Error as TemplateError;
+pub use transform::{RequestTransform, ResponseTransform};
 
 /// The README's example, compiled with the documentation tests.
 #[cfg(doctest)]

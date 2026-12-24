@@ -7,7 +7,8 @@
 mod stub;
 
 use crate::{
-    Action, Actions, ConfigError, CustomType, EnumType, InputType, ObjectType, ScalarType,
+    Action, Actions, ConfigError, CustomType, EnumType, InputType, ObjectType, RequestTransform,
+    ResponseTransform, ScalarType,
 };
 use postrust_core::SchemaCache;
 use postrust_server::graphql::async_graphql::{Request, Response, Variables};
@@ -870,4 +871,189 @@ fn a_relationship_is_joined_on_fields_the_type_has() {
         let refused = of(wrong).unwrap_err();
         assert!(refused.contains(said), "{refused}");
     }
+}
+
+// ------------------------------------------------------------- transforms
+
+#[tokio::test]
+async fn a_request_goes_out_as_its_transform_has_it() {
+    let handler = stub::always(200, json!({"id": "1"})).await;
+    let action = person(&format!("{}/base?own=1", handler.url))
+        .roles(["reader"])
+        .forward_client_headers()
+        .header("x-action-secret", "s3cret")
+        .request_transform(
+            RequestTransform::new()
+                .method("PUT")
+                .url(format!(
+                    "{}/people/{{{{escapeUri($body.input.id)}}}}",
+                    handler.url
+                ))
+                .query("as", "{{$session_variables['x-hasura-user-id']}}")
+                .query("after", "{{$body.input?.after}}")
+                .body("{\"id\": {{$body.input.id}}, \"from\": \"{{$base_url}}\"}")
+                .header("x-user", "{{getSessionVariable(\"x-hasura-user-id\")}}")
+                .header("x-tag", "ours")
+                .remove_header("cookie")
+                .remove_header("user-agent"),
+        );
+    let gateway = Gateway::with([action]);
+    let asking = Asking {
+        role: Some("reader"),
+        session: &[("user_id", "42")],
+        client: &[
+            ("cookie", "a=1"),
+            ("x_tag", "theirs"),
+            ("x-other", "2"),
+            ("x-hasura-admin-secret", "s"),
+        ],
+        ..Asking::default()
+    };
+    let answer = gateway
+        .ask_as(asking, "{ person(id: \"a/b\") { id } }")
+        .await;
+    assert_eq!(answer, json!({"data": {"person": {"id": "1"}}}));
+    let received = handler.only();
+    assert_eq!(received.method, "PUT");
+    assert_eq!(received.path, "/people/a%2Fb");
+    assert_eq!(received.query.as_deref(), Some("as=42"));
+    assert_eq!(
+        received.body,
+        json!({"id": "a/b", "from": format!("{}/base?own=1", handler.url)})
+    );
+    let headers = &received.headers;
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["x-action-secret"], "s3cret");
+    assert_eq!(headers["x-user"], "42");
+    assert_eq!(headers["x-tag"], "ours");
+    assert_eq!(headers["x-other"], "2");
+    for name in ["cookie", "user-agent", "x_tag", "x-hasura-admin-secret"] {
+        assert!(!headers.contains_key(name), "{name} went out");
+    }
+}
+
+#[tokio::test]
+async fn a_form_or_nothing_is_sent_in_place_of_json() {
+    let handler = stub::always(200, json!(1)).await;
+    let action = |name: &str, transform| {
+        Action::query(name, &handler.url)
+            .argument("name", "String")
+            .returns("Int")
+            .request_transform(transform)
+    };
+    let gateway = Gateway::with([
+        action(
+            "form",
+            RequestTransform::new()
+                .form("name", "{{$body.input.name}}")
+                .form("no", "{{null}}")
+                .header("content-type", "application/x-www-form-urlencoded"),
+        ),
+        action(
+            "nothing",
+            RequestTransform::new()
+                .method("GET")
+                .remove_body()
+                .remove_header("content-type"),
+        ),
+    ]);
+    gateway.ask("{ form(name: \"a b&c\") }").await;
+    let received = handler.only();
+    assert_eq!(received.text, "name=a%20b%26c");
+    let content_type: Vec<_> = received.headers.get_all("content-type").iter().collect();
+    assert_eq!(content_type, ["application/x-www-form-urlencoded"]);
+
+    let answer = gateway.ask("{ nothing }").await;
+    assert_eq!(answer, json!({"data": {"nothing": 1}}));
+    let received = handler.only();
+    assert_eq!(
+        (received.method.as_str(), received.text.as_str()),
+        ("GET", "")
+    );
+    assert!(!received.headers.contains_key("content-type"));
+}
+
+/// Whatever the status, and before anything is made of it.
+#[tokio::test]
+async fn an_answer_is_read_as_its_transform_has_it() {
+    let handler = stub::start(|received| match received.path.as_str() {
+        "/good" => (
+            200,
+            Vec::new(),
+            json!({"people": [{"id": 1}, {"id": 2}]}).to_string(),
+        ),
+        "/refused" => (422, Vec::new(), json!({"error": "too young"}).to_string()),
+        "/text" => (200, Vec::new(), "no JSON".to_string()),
+        _ => (
+            503,
+            Vec::new(),
+            json!({"message": "not for a client"}).to_string(),
+        ),
+    })
+    .await;
+    let action = |name: &str| {
+        Action::query(name, format!("{}/{name}", handler.url))
+            .returns("[Int!]")
+            .response_transform(ResponseTransform::new().body(
+                "{{ if $response.status == 422 }}
+                     {\"message\": {{ $body.error }}, \"extensions\": {\"code\": \"age\"}}
+                 {{ elif $body == null }} null
+                 {{ else }} {{ range _, x := $body?.people ?? [] }} {{ x.id }} {{ end }} {{ end }}",
+            ))
+    };
+    let gateway = Gateway::with(["good", "refused", "text", "broken"].map(action));
+    let answer = gateway.ask("{ good }").await;
+    assert_eq!(answer, json!({"data": {"good": [1, 2]}}));
+    let answer = gateway.ask("{ refused }").await;
+    assert_eq!(message(&answer), "too young");
+    assert_eq!(answer["errors"][0]["extensions"]["code"], "age");
+    let answer = gateway.ask("{ text }").await;
+    assert_eq!(answer, json!({"data": {"text": null}}));
+    // A 5xx is one whatever is made of it.
+    let answer = gateway.ask("{ broken }").await;
+    let expected = "action \"broken\": its handler's answer cannot be used";
+    assert_eq!(message(&answer), expected);
+}
+
+#[tokio::test]
+async fn a_template_that_fails_tells_the_client_only_that() {
+    let handler = stub::always(200, json!({"secret": "hunter2"})).await;
+    let action = |name: &str| Action::query(name, &handler.url).returns("Int");
+    let gateway = Gateway::with([
+        action("asked").request_transform(
+            RequestTransform::new().body("$session_variables[$session_variables['x-hasura-role']]"),
+        ),
+        action("answered").response_transform(ResponseTransform::new().body("$body.secret.x")),
+    ]);
+    let answer = gateway.ask("{ asked }").await;
+    assert_eq!(
+        message(&answer),
+        "action \"asked\": its request transform failed"
+    );
+    assert_eq!(answer["errors"][0]["extensions"]["code"], "unexpected");
+    assert!(handler.received().is_empty());
+
+    let answer = gateway.ask("{ answered }").await;
+    assert_eq!(
+        message(&answer),
+        "action \"answered\": its response transform failed"
+    );
+    assert!(!answer.to_string().contains("hunter2"), "{answer}");
+    assert_eq!(handler.received().len(), 1);
+}
+
+#[test]
+fn a_bad_template_stops_the_start_and_says_where() {
+    let action = Action::query("a", "http://localhost").returns("Int");
+    let action = action.request_transform(RequestTransform::new().body("{\n  \"a\": }"));
+    let Err(refused) = Actions::new([action], []) else {
+        panic!("it was taken");
+    };
+    assert!(
+        matches!(refused, ConfigError::Template { .. }),
+        "{refused:?}"
+    );
+    let expected = "the request_transform.body of action \"a\" is not a usable template: \
+                    line 2, column 8: ";
+    assert!(refused.to_string().starts_with(expected), "{refused}");
 }

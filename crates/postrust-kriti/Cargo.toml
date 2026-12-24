@@ -1,0 +1,19 @@
+[package]
+name = "postrust-kriti"
+# Versioned on its own and unpublished, as the plugins that use it are.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The Kriti template language, as Hasura's REST connectors use it: JSON in, JSON out"
+homepage.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true

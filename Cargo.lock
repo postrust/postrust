@@ -2803,6 +2803,7 @@ dependencies = [
  "indexmap",
  "postrust-auth",
  "postrust-core",
+ "postrust-kriti",
  "postrust-server",
  "postrust-sql",
  "pretty_assertions",
@@ -2941,6 +2942,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "yaml_serde",
+]
+
+[[package]]
+name = "postrust-kriti"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

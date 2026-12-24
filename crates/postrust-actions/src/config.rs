@@ -1,8 +1,11 @@
 //! What an action is.
 
 use crate::custom::{fields, is_declarable, parse_type, Fields, Side, Types, Written};
+use crate::headers::is_framing;
+use crate::transform::{Request, RequestTransform, Response, ResponseTransform};
+use postrust_kriti::Error as TemplateError;
 use postrust_server::graphql::async_graphql::dynamic::TypeRef;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Url;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -107,6 +110,8 @@ pub struct Action {
     pub(crate) max_response_bytes: usize,
     pub(crate) roles: BTreeSet<String>,
     pub(crate) comment: Option<String>,
+    request: Option<RequestTransform>,
+    response: Option<ResponseTransform>,
 }
 
 impl Action {
@@ -153,6 +158,8 @@ impl Action {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             roles: BTreeSet::new(),
             comment: None,
+            request: None,
+            response: None,
         }
     }
 
@@ -249,6 +256,21 @@ impl Action {
         self
     }
 
+    /// Change the request the handler is sent. Hasura's `request_transform`.
+    /// Replaces one given before.
+    pub fn request_transform(mut self, transform: RequestTransform) -> Self {
+        self.request = Some(transform);
+        self
+    }
+
+    /// Change what the handler's answer is read as, before it is checked
+    /// against the action's type. Hasura's `response_transform`. Replaces one
+    /// given before.
+    pub fn response_transform(mut self, transform: ResponseTransform) -> Self {
+        self.response = Some(transform);
+        self
+    }
+
     /// Whether the schema built for `scope` has the field.
     pub(crate) fn in_scope(&self, scope: Option<&str>) -> bool {
         scope.is_none_or(|role| self.roles.contains(role))
@@ -311,7 +333,8 @@ impl Action {
             reason,
         };
         let url = self.handler.read(&self.name)?;
-        let url = Url::parse(url.trim()).map_err(|e| refused(e.to_string()))?;
+        let base_url = url.trim().to_string();
+        let url = Url::parse(&base_url).map_err(|e| refused(e.to_string()))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(refused("the scheme is not http or https".to_string()));
         }
@@ -326,10 +349,7 @@ impl Action {
             let parsed = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| refused("it is not a valid header name"))?;
             // What the body is and how it is framed is not configuration.
-            if matches!(
-                parsed.as_str(),
-                "content-type" | "content-length" | "transfer-encoding" | "connection"
-            ) {
+            if parsed == CONTENT_TYPE || is_framing(parsed.as_str()) {
                 return Err(refused("it is set by the server itself"));
             }
             let mut value = HeaderValue::from_str(&value.read(&self.name)?)
@@ -340,11 +360,16 @@ impl Action {
                 return Err(refused("it is given twice"));
             }
         }
+        let request = self.request.as_ref();
+        let response = self.response.as_ref();
         Ok(Resolved {
             arguments,
             output,
             url,
+            base_url,
             headers,
+            request: request.map(|t| t.compile(&self.name)).transpose()?,
+            response: response.map(|t| t.compile(&self.name)).transpose()?,
         })
     }
 }
@@ -354,7 +379,10 @@ pub(crate) struct Resolved {
     pub(crate) arguments: Fields,
     pub(crate) output: TypeRef,
     pub(crate) url: Url,
+    pub(crate) base_url: String,
     pub(crate) headers: HeaderMap,
+    pub(crate) request: Option<Request>,
+    pub(crate) response: Option<Response>,
 }
 
 /// Why actions were refused.
@@ -415,6 +443,17 @@ pub enum ConfigError {
         action: String,
         /// The variable's name.
         variable: String,
+    },
+
+    /// A template that is not one.
+    #[error("the {part} of action {action:?} is not a usable template: {error}")]
+    Template {
+        /// The action.
+        action: String,
+        /// Which of its templates, by its key in Hasura's metadata.
+        part: String,
+        /// What is wrong with it, and where in it.
+        error: TemplateError,
     },
 
     /// Any other setting that cannot be used.
