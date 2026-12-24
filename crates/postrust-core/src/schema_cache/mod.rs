@@ -146,6 +146,14 @@ impl SchemaCache {
         let failed = |e: crate::db::DbError| Error::SchemaCacheLoadFailed(e.to_string());
         let mut tx = db.begin().await.map_err(failed)?;
 
+        // One snapshot for every query below. Read committed gives each
+        // statement its own, so a table created or dropped meanwhile was in
+        // one answer and not in the next: a table without its columns, or a
+        // relationship to a table that is not there.
+        tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &[])
+            .await
+            .map_err(failed)?;
+
         // Get PostgreSQL version
         let pg_version = queries::get_pg_version(&mut tx).await?;
         info!("PostgreSQL version: {}", pg_version);
