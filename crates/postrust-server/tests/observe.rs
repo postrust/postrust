@@ -322,6 +322,20 @@ async fn a_gate_refuses_an_operation_by_its_verified_caller() {
     assert_eq!(told[0].outcome, Outcome::Failed);
     assert_eq!(told[1].outcome, Outcome::Succeeded);
 
+    // A token for a database role there is none of.
+    let stranger = bearer(json!({"role": "observe_no_such_role", "exp": 4_000_000_000_u64}));
+    let stranger = [("authorization", stranger.as_str())];
+    let (status, body) = api.send("GET", path, &stranger, Value::Null).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["code"], "PGRST505", "{body}");
+    assert_eq!(
+        body["message"], "The role this token names is not one the server has",
+        "{body}"
+    );
+    let (status, body) = api.send("POST", path, &stranger, json!({"id": 9})).await;
+    assert_eq!(status, 401, "{body}");
+    api.take();
+
     // A caller who is not verified is the server's to refuse, as ever.
     let bad = [("authorization", "Bearer nope")];
     let (status, _) = api.send("POST", path, &bad, json!({"id": 4})).await;

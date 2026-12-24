@@ -4340,6 +4340,12 @@ fn sanitize_error_message(error: &postrust_core::Error) -> String {
         // says, which is what a client branching on it will be matching.
         Error::AggregatesNotAllowed => "Use of aggregate functions is not allowed",
         Error::InvalidHeader(_) | Error::InvalidQueryParam(_) => "Invalid request",
+        // The token's own claim, which its holder can read: saying so tells
+        // them nothing new, and "Database error" beside a 401 tells them
+        // nothing at all.
+        Error::Database(db) if db.is_missing_role() => {
+            "The role this token names is not one the server has"
+        }
         Error::Database(_) => "Database error",
         Error::ConnectionPool(_) => "Service temporarily unavailable",
         Error::Internal(_) => "Internal server error",

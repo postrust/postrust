@@ -1006,7 +1006,7 @@ impl DatabaseError {
             },
             // Invalid parameter value, which is also how PostgreSQL reports a
             // `SET ROLE` to a role that does not exist.
-            "22023" => match message.starts_with("role") && message.ends_with("does not exist") {
+            "22023" => match self.is_missing_role() {
                 true => StatusCode::UNAUTHORIZED,
                 false => StatusCode::BAD_REQUEST,
             },
@@ -1075,8 +1075,22 @@ impl DatabaseError {
         }
     }
 
+    /// Whether this is a request made as a role the database has none of: a
+    /// token whose role claim names one. Read from the message, as the
+    /// unwritable view is, since `22023` is any invalid parameter value.
+    pub fn is_missing_role(&self) -> bool {
+        self.code == "22023"
+            && self.message.starts_with("role")
+            && self.message.ends_with("does not exist")
+    }
+
     /// Get error code for API response.
     pub fn code(&self) -> &'static str {
+        // The caller's credential is what is wrong, and a 401 that called
+        // itself a generic database error would send them looking elsewhere.
+        if self.is_missing_role() {
+            return "PGRST505";
+        }
         if self.is_unwritable_view() {
             // PostgREST's code for a verb the resource does not support.
             return "PGRST117";

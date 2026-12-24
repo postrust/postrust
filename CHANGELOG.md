@@ -80,6 +80,9 @@ releases are described by their tags and the pull requests behind them.
   durations, backlogs, deletions and abandoned calls, exported with the
   server's own over OTLP and at `/metrics`. Call
   `postrust_server::otel::init_metrics` before building the application.
+- **A token for a role the database has none of is told so.** The 401 it
+  got carried `PGRST500` and "Database error"; it now carries `PGRST505`
+  and says that the token's role is not one the server has.
 - **Storage plugin** (`postrust-storage`, unpublished): files in an
   S3-compatible store, with their rows in `storage.files`. A caller uploads,
   downloads and deletes by presigned URL if their role may insert, select
