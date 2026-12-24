@@ -1,0 +1,32 @@
+{
+  "tables": {
+    "public.notes": {
+      "permissions": {
+        "anonymous": {
+          "select": {
+            "columns": ["id", "body"],
+            "filter": { "is_public": true }
+          }
+        },
+        "user": {
+          "select": {
+            "columns": ["id", "owner", "body"],
+            "filter": { "owner": "X-Hasura-User-Id" }
+          },
+          "insert": {
+            "columns": ["body"],
+            "set": { "owner": "X-Hasura-User-Id" },
+            "check": { "owner": "X-Hasura-User-Id" }
+          }
+        },
+        "editor": {
+          "select": {
+            "columns": ["id", "owner", "body"],
+            "filter": { "owner": "X-Hasura-User-Id" },
+            "allow_aggregations": true
+          }
+        }
+      }
+    }
+  }
+}

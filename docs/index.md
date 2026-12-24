@@ -9,6 +9,7 @@ Welcome to the Postrust documentation. Postrust serves a PostgreSQL schema as a 
 - [PostgREST Compatibility Mode](./compat-mode.md) - What `PGRST_COMPAT_MODE` changes, and how to take one behaviour without the rest
 - [API Reference](./api-reference.md) - Complete API documentation
 - [Authentication](./authentication.md) - JWT and role-based access
+- [Identity Providers](./auth-providers.md) - Nhost Auth, Supabase Auth, Keycloak and others in front of Postrust
 - [Realtime Subscriptions](./realtime.md) - Table changes streamed over GraphQL subscriptions
 - [pgvector Integration](./pgvector.md) - Vector similarity search for AI applications
 - [Custom Routes](./custom-routes.md) - Add webhooks, health checks, and custom endpoints
