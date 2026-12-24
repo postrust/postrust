@@ -339,6 +339,16 @@ releases are described by their tags and the pull requests behind them.
 
 ### Fixed
 
+- **A root aggregate reads `distinct_on`.** `project_aggregate(distinct_on:
+  status)` counted every project, and listed every one under `nodes`; the
+  argument was offered and ignored. A relationship's aggregate already read
+  it.
+- **A document refused before it is run is `validation-failed`.** A required
+  argument left out, a selection with no fields, two fields answering under
+  one name, an unknown directive and the like carried the code
+  `postgres-error`, though no statement was sent. A client that switches on
+  the code now sees what Hasura sends.
+
 - **A write to a table with a `uuid` key is answered.** Where the written
   rows are read again -- a `returning` with a relationship or a computed
   field, or a table with a renamed column -- the key was compared as text,

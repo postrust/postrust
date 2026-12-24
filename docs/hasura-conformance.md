@@ -170,6 +170,28 @@ does not publish a `[patch]`, so the fix belongs upstream. It matters beyond
 conformance: any schema with a constraint or enum member named `nullable_x` or
 `truestore` hit it.
 
+**A `_by_pk` subscription to a row that is not there** is answered with an
+error, "non-null types require a return value", where Hasura answers `null`
+and a query here does too. async-graphql resolves whatever a subscription's
+stream yields as a value that is present, so there is no way to hand it an
+absent row. The subscription works again once the row exists.
+
+**A `numeric` keeps the digits a double can hold.** A number written in a
+document or sent as a JSON variable is read as a 64-bit float before this
+server sees it, and a `numeric` read back is a JSON number that passes through
+one too: `0.12345678901234567890` is stored as `0.123456789012346`. Hasura
+keeps every digit. A value written as a string (`price: "0.12345678901234567890"`)
+is stored exactly; it is still rounded when read.
+
+**Found by running both servers on one database** (see
+[`scripts/hasura-diff`](../scripts/hasura-diff/README.md), from Hasura's own
+export of a schema built around permissions): comparisons on array columns,
+functions that return one row, subscriptions to functions, and an insert
+through a manual relationship into a view are not here; a function outside the
+default schema is named without its schema's prefix; `float8`, `smallint` and
+`bpchar` are called `Float`, `Int` and `String`, so a variable declared
+`float8!` is refused.
+
 **Generated descriptions** are this server's wording rather than Hasura's, and
 arguments come back in declaration order where Hasura sorts them. Nothing
 breaks on it — a description is documentation — but it is one reason no large

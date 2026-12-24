@@ -3514,6 +3514,10 @@ fn live<'a>(
                             continue;
                         }
                         live.sent = Some(seen);
+                        // An absent row is answered "non-null types require a
+                        // return value" where a field of it is non-null: the
+                        // library resolves what a stream yields as a value
+                        // that is there, and has no way to be told otherwise.
                         let value = value.unwrap_or_else(|| FieldValue::value(Value::Null));
                         return Some((Ok(value), live));
                     }
@@ -4618,9 +4622,31 @@ async fn aggregate_values(
         // A function's rows are its answer, not a table read by this role.
         Some(_) => "*".to_string(),
     };
+    // `distinct_on` is an argument of this field as of the rows': it was
+    // offered and not read, so `project_aggregate(distinct_on: status)`
+    // counted every project where it was asked how many statuses there are.
+    let distinct_on = build_distinct_on(
+        ctx,
+        &gql_ctx.schema_cache,
+        &spec.schema_name,
+        &spec.table_name,
+        spec.names.as_ref(),
+    )
+    .await?;
+    let (distinct_sql, order_sql) = {
+        let (prefix, order) =
+            distinct_on_clause(&distinct_on, order_sql.strip_prefix(" ORDER BY "))?;
+        (
+            prefix,
+            match order {
+                Some(order) => format!(" ORDER BY {}", order),
+                None => String::new(),
+            },
+        )
+    };
     let rows = format!(
-        "SELECT {} FROM {}{}{}",
-        columns, source, where_sql, order_sql
+        "SELECT {}{} FROM {}{}{}",
+        distinct_sql, columns, source, where_sql, order_sql
     );
 
     // What `nodes` reads: the page, bounded by whichever ceiling is lowest.

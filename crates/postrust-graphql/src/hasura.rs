@@ -106,6 +106,14 @@ fn code_for(error: &ServerError) -> &'static str {
         || message.starts_with("variable \"")
     {
         "validation-failed"
+    } else if error.path.is_empty() {
+        // Refused before any field was resolved: the document was checked
+        // against the schema and found wanting -- a required argument left
+        // out, a selection with no fields, two answers under one name, a
+        // directive nobody defined. No statement was sent, so it is not the
+        // database's error, whatever the words are; an error a resolver
+        // raises says where in the answer it was.
+        "validation-failed"
     } else {
         "postgres-error"
     }
@@ -532,6 +540,19 @@ mod tests {
     fn a_validation_message_is_coded_as_one() {
         let error = ServerError::new("Unknown argument \"filter\" on field \"author\"", None);
         assert_eq!(code_for(&error), "validation-failed");
+    }
+
+    /// What decides it, where the words do not: whether any field had been
+    /// reached. Hasura says `validation-failed` of a document it refused, and
+    /// this said `postgres-error` of one no statement was ever sent for.
+    #[test]
+    fn a_refusal_before_any_field_is_resolved_is_a_failed_validation() {
+        let unresolved =
+            ServerError::new("Field \"widgets\" must have a selection of subfields", None);
+        assert_eq!(code_for(&unresolved), "validation-failed");
+        let mut resolving = ServerError::new("division by zero", None);
+        resolving.path = vec![async_graphql::PathSegment::Field("widgets".to_string())];
+        assert_eq!(code_for(&resolving), "postgres-error");
     }
 
     #[test]

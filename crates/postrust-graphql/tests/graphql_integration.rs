@@ -2548,6 +2548,40 @@ async fn a_parent_the_role_is_not_shown_is_null_and_the_rest_is_answered() {
     drop_schema(&pool, &schema).await;
 }
 
+/// `distinct_on` is an argument of an aggregate and was not read by it: the
+/// widgets were counted where the categories were asked for.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_aggregate_counts_the_distinct_rows_it_was_asked_for() {
+    let pool = connect().await;
+    let schema = unique_schema_name("distinctagg");
+    create_widgets_schema(&pool, &schema).await;
+    let state = build_state(&pool, &schema, None, false).await;
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ widgets_aggregate(distinct_on: category, order_by: [{category: asc}, {price: desc}]) \
+           { aggregate { count max { price } } nodes { name } } \
+           all: widgets_aggregate { aggregate { count } } }",
+    )
+    .await;
+    assert_eq!(data["widgets_aggregate"]["aggregate"]["count"], 2);
+    assert_eq!(data["all"]["aggregate"]["count"], 4);
+    // The dearest of each category: charlie of the books, delta of the tools.
+    assert_eq!(
+        data["widgets_aggregate"]["nodes"],
+        serde_json::json!([{"name": "charlie"}, {"name": "delta"}])
+    );
+    assert_eq!(
+        data["widgets_aggregate"]["aggregate"]["max"]["price"].as_f64(),
+        Some(40.75)
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// A table with no columns is a table PostgreSQL allows and a type GraphQL
 /// does not. It is left out, and the tables beside it are served.
 #[tokio::test]
