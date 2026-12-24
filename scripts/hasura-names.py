@@ -531,16 +531,16 @@ def convert(tables):
     return names
 
 
-# Which keys of a Hasura permission this server reads, per verb. Everything
-# else Hasura accepts there -- `validate_input` -- is reported rather than
-# dropped silently, because a permission that converts to something weaker
-# than it was is worse than one that fails to convert.
+# Which keys of a Hasura permission this server reads, per verb. Anything
+# else found there is reported rather than dropped silently, because a
+# permission that converts to something weaker than it was is worse than one
+# that fails to convert.
 PERMISSION_KEYS = {
     "select": {"columns", "filter", "limit", "allow_aggregations", "computed_fields",
                "query_root_fields", "subscription_root_fields"},
-    "insert": {"columns", "check", "set", "backend_only"},
-    "update": {"columns", "filter", "check", "set"},
-    "delete": {"filter"},
+    "insert": {"columns", "check", "set", "backend_only", "validate_input"},
+    "update": {"columns", "filter", "check", "set", "validate_input"},
+    "delete": {"filter", "validate_input"},
 }
 
 # Keys metadata may carry that Hasura itself discards, so that leaving them out

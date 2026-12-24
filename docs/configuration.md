@@ -758,6 +758,42 @@ default — a role the document says nothing about has no access at all.
 - **`backend_only`** hides a mutation from anything but a caller that proved it
   holds the admin secret (see [Hasura Authentication](#hasura-authentication)),
   whatever role it then claims.
+- **`validate_input`** on an `insert`, `update` or `delete` permission names a
+  webhook that is asked before the write is made, in Hasura's shape:
+
+  ```json
+  "validate_input": {"type": "http", "definition": {
+    "url": "{{CHECKS_URL}}/article",
+    "headers": [{"name": "X-Check-Key", "value_from_env": "CHECK_KEY"}],
+    "forward_client_headers": false,
+    "timeout": 10
+  }}
+  ```
+
+  The server POSTs `{"version": 1, "role", "session_variables", "data":
+  {"input": [...]}}`: the rows as the client wrote them for an insert, and the
+  mutation's arguments (`_set` and the other operators, with `where` or
+  `pk_columns`) for an update or a delete. A success status lets the write go
+  ahead. `400` with `{"message": "..."}` refuses it with that message and the
+  code `validation-failed`. Anything else (another status, a timeout, a
+  redirect, an unreadable answer) refuses the write too, with `unexpected` and
+  no detail; the reason is in the server log. Rows nested in an insert are
+  sent to their own table's webhook as well, and every webhook of one root
+  field is asked before that field writes anything. An administrator is not
+  asked. What differs from Hasura:
+
+  - A mutation with several root fields asks each field's webhook when that
+    field is reached, so an earlier field's writes are already made (and are
+    rolled back on a refusal) and a slow webhook holds the transaction open.
+    Hasura asks every webhook before starting the transaction.
+  - `x-hasura-admin-secret` is never forwarded, even with
+    `forward_client_headers`.
+  - `timeout` is in seconds and is capped at 120.
+  - `{{NAME}}` in the URL and `value_from_env` are read from the environment
+    when the document is loaded, and a missing variable stops the document
+    being read rather than failing the first write.
+  - The URL may be any `http` or `https` address the server can reach,
+    internal ones included; it comes from the operator's metadata.
 
 There is no `allow_upsert`. Hasura has no such setting either and discards the
 key: whether an insert's `on_conflict` may overwrite a row is decided by the
@@ -890,7 +926,7 @@ server refuses to start rather than pick one.
 Four things to know:
 
 - **What does not carry over is logged, once, at start-up.** A permission key
-  this server does not read (`validate_input`), actions, remote schemas and
+  this server does not read, actions, remote schemas and
   triggers each produce a warning naming where it was. A
   role may be allowed more here than in Hasura for exactly those reasons, so
   read the warnings before serving traffic.

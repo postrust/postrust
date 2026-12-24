@@ -313,9 +313,15 @@ pub(crate) const PERMISSION_KEYS: &[(&str, &[&str])] = &[
             "subscription_root_fields",
         ],
     ),
-    ("insert", &["columns", "check", "set", "backend_only"]),
-    ("update", &["columns", "filter", "check", "set"]),
-    ("delete", &["filter"]),
+    (
+        "insert",
+        &["columns", "check", "set", "backend_only", "validate_input"],
+    ),
+    (
+        "update",
+        &["columns", "filter", "check", "set", "validate_input"],
+    ),
+    ("delete", &["filter", "validate_input"]),
 ];
 
 /// Keys metadata may carry that Hasura itself discards, as `(verb, key)`.

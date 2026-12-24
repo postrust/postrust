@@ -364,6 +364,17 @@ fn a_write_the_parents_differ_over_is_nobodys() {
             json!({"columns": "*", "filter": {}}),
         ),
         ("delete", json!({"filter": {}}), json!({"filter": {"x": 1}})),
+        // Sent to different webhooks, or to one by only one of them.
+        (
+            "delete",
+            json!({"filter": {}, "validate_input": {"type": "http", "definition": {"url": "http://a"}}}),
+            json!({"filter": {}, "validate_input": {"type": "http", "definition": {"url": "http://b"}}}),
+        ),
+        (
+            "insert",
+            json!({"check": {}, "validate_input": {"type": "http", "definition": {"url": "http://a"}}}),
+            json!({"check": {}}),
+        ),
     ] {
         let (given, warnings) = heir(verb, &[("a", a), ("b", b)]);
         assert_eq!(given, None, "{verb}");

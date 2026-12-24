@@ -4666,6 +4666,17 @@ async fn resolve_mutation<'a>(
                 "\"updates\" takes a list of {where, _set, …} objects",
             ));
         };
+        // Every update is put to the permission's webhook before the first
+        // is made, as the `updates` argument the client wrote.
+        crate::validate::check(
+            gql_ctx,
+            names.as_ref(),
+            schema_name,
+            table_name,
+            crate::role::Verb::Update,
+            || entries.clone(),
+        )
+        .await?;
         let column_types = column_types_of(&gql_ctx.schema_cache, schema_name, table_name).await;
         let mut answers: Vec<FieldValue<'_>> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -4785,6 +4796,22 @@ async fn resolve_mutation<'a>(
                 conflict: format!("{}.args.on_conflict", here),
             };
 
+            // The rows, and the rows nested in them, each put to its own
+            // table's webhook before any of them is written.
+            for ((schema, table), rows) in
+                rows_by_table(schema_name, table_name, &objects, &context)
+            {
+                crate::validate::check(
+                    gql_ctx,
+                    names.as_ref(),
+                    &schema,
+                    &table,
+                    crate::role::Verb::Insert,
+                    || rows,
+                )
+                .await?;
+            }
+
             execute_insert(
                 pool,
                 gql_ctx,
@@ -4824,6 +4851,27 @@ async fn resolve_mutation<'a>(
             } else {
                 ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v))
             };
+            // The arguments as the client wrote them, which is what Hasura
+            // sends: the operators, and the rows they were aimed at.
+            crate::validate::check(
+                gql_ctx,
+                names.as_ref(),
+                schema_name,
+                table_name,
+                crate::role::Verb::Update,
+                || {
+                    let mut written: serde_json::Map<String, serde_json::Value> = operators
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.clone()))
+                        .collect();
+                    written.extend(aimed_at(
+                        mutation_type == MutationType::UpdateByPk,
+                        where_clause.as_ref(),
+                    ));
+                    vec![serde_json::Value::Object(written)]
+                },
+            )
+            .await?;
             // Which rows this role may change, beside which rows the request
             // asked to change. A by-key update is narrowed too: naming the key
             // of a row the permission withholds must not be a way to reach it.
@@ -4868,6 +4916,20 @@ async fn resolve_mutation<'a>(
             } else {
                 ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v))
             };
+            crate::validate::check(
+                gql_ctx,
+                names.as_ref(),
+                schema_name,
+                table_name,
+                crate::role::Verb::Delete,
+                || {
+                    vec![serde_json::Value::Object(aimed_at(
+                        mutation_type == MutationType::DeleteByPk,
+                        where_clause.as_ref(),
+                    ))]
+                },
+            )
+            .await?;
             let where_clause = and_predicates(
                 where_clause,
                 permission_filter(
@@ -4923,6 +4985,113 @@ async fn resolve_mutation<'a>(
     };
 
     Ok(mutation_result(result, affected, by_key))
+}
+
+/// Which rows a write was aimed at, as an input check is told it: `where` as
+/// the client wrote it, or `pk_columns` for a write by key.
+///
+/// A key arrives here already turned into a predicate, `{id: {_eq: 1}}`, and
+/// Hasura sends the key itself, `{id: 1}`.
+fn aimed_at(
+    by_key: bool,
+    predicate: Option<&serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut aimed = serde_json::Map::new();
+    match (by_key, predicate) {
+        (true, Some(serde_json::Value::Object(key))) => {
+            let columns: serde_json::Map<String, serde_json::Value> = key
+                .iter()
+                .map(|(column, test)| {
+                    let value = test.get("_eq").cloned().unwrap_or_else(|| test.clone());
+                    (column.clone(), value)
+                })
+                .collect();
+            aimed.insert("pk_columns".to_string(), columns.into());
+        }
+        (_, Some(predicate)) if !predicate.is_null() => {
+            aimed.insert("where".to_string(), predicate.clone());
+        }
+        _ => {}
+    }
+    aimed
+}
+
+/// The rows an insert writes, by the table each goes to: the rows given, and
+/// every row nested in them under a relationship.
+///
+/// Each row is as the client wrote it, nested rows included, which is what
+/// Hasura sends a table's webhook. The table asked for comes first and the
+/// rest follow in the order they are met. A value that is not the shape an
+/// insert takes is left out here and refused where it is written.
+fn rows_by_table(
+    schema_name: &str,
+    table_name: &str,
+    objects: &serde_json::Value,
+    context: &InsertContext<'_>,
+) -> Vec<((String, String), Vec<serde_json::Value>)> {
+    fn walk(
+        schema_name: &str,
+        table_name: &str,
+        rows: &[serde_json::Value],
+        context: &InsertContext<'_>,
+        found: &mut Vec<((String, String), Vec<serde_json::Value>)>,
+        depth: usize,
+    ) {
+        // Deeper than any insert this server would carry out.
+        if rows.is_empty() || depth > 32 {
+            return;
+        }
+        let key = (schema_name.to_string(), table_name.to_string());
+        match found.iter_mut().find(|(table, _)| *table == key) {
+            Some((_, all)) => all.extend(rows.iter().cloned()),
+            None => found.push((key.clone(), rows.to_vec())),
+        }
+        let relationships: &[RelationshipField] = context
+            .type_names
+            .get(&key)
+            .and_then(|name| context.relationships.get(name))
+            .map_or(&[], |all| all.as_slice());
+        for row in rows {
+            let Some(row) = row.as_object() else { continue };
+            for (field, value) in row {
+                let Some(relationship) = relationships.iter().find(|r| r.name == *field) else {
+                    continue;
+                };
+                if value.is_null() {
+                    continue;
+                }
+                let Ok(plan) = postrust_core::embed::EmbedPlan::resolve(
+                    &relationship.relationship,
+                    context.cache,
+                ) else {
+                    continue;
+                };
+                let data = value.get("data").unwrap_or(value);
+                let nested: Vec<serde_json::Value> = match data {
+                    serde_json::Value::Array(all) => all.clone(),
+                    serde_json::Value::Object(_) => vec![data.clone()],
+                    _ => continue,
+                };
+                walk(
+                    &plan.foreign_schema,
+                    &plan.foreign_table,
+                    &nested,
+                    context,
+                    found,
+                    depth + 1,
+                );
+            }
+        }
+    }
+
+    let rows: Vec<serde_json::Value> = match objects {
+        serde_json::Value::Array(all) => all.clone(),
+        serde_json::Value::Object(_) => vec![objects.clone()],
+        _ => Vec::new(),
+    };
+    let mut found = Vec::new();
+    walk(schema_name, table_name, &rows, context, &mut found, 0);
+    found
 }
 
 /// The transaction this operation's writes share, opening it if this is the

@@ -591,6 +591,24 @@ async fn assemble(
                 Some(Arc::new(graphql_state))
             }
             Err(e) => {
+                // Unless it is a plugin's field that cannot be added. That is
+                // not a table a migration will fix: it is how the server was
+                // put together, it will fail the same way on every reload,
+                // and serving without GraphQL would hide it until someone
+                // asked why the endpoint has no schema. Told apart by building
+                // once more without the plugins' fields.
+                if !graphql_config.extensions.is_empty() {
+                    let mut plain = graphql_config.clone();
+                    plain.extensions = Default::default();
+                    if GraphQLState::new(state.pool.clone(), schema_cache_arc.clone(), plain)
+                        .is_ok()
+                    {
+                        anyhow::bail!(
+                            "the GraphQL schema cannot be built with the fields plugins add \
+                             to it: {e}"
+                        );
+                    }
+                }
                 tracing::error!(
                     "GraphQL schema could not be built, serving without it: {}",
                     e
@@ -635,6 +653,8 @@ async fn assemble(
                 /// Changes when the metadata document does; see where it is
                 /// made. A stream started before a change ends at it.
                 metadata_changes: tokio::sync::watch::Receiver<u64>,
+                /// Makes the calls a permission's `validate_input` asks for.
+                validator: Arc<crate::validate::HttpValidator>,
             }
 
             impl GraphQLAppState {
@@ -673,6 +693,9 @@ async fn assemble(
                 },
                 config: Arc::new(state.config.clone()),
                 metadata_changes,
+                validator: Arc::new(
+                    crate::validate::HttpValidator::new().map_err(|e| anyhow::anyhow!(e))?,
+                ),
             };
 
             // Wrapper handler that creates context from request with proper auth
@@ -1090,7 +1113,14 @@ async fn assemble(
                 .with_session(session)
                 .with_identity(hasura_role.clone(), elevated)
                 .with_write(Arc::clone(&write))
-                .with_config(Arc::clone(&app_state.config));
+                .with_config(Arc::clone(&app_state.config))
+                .with_validator(app_state.validator.clone())
+                .with_client_headers(Arc::new(
+                    pairs
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                ));
 
                 // A role may be told it cannot read the schema as data. Not a
                 // permission on a table, so it is not settled by which schema
@@ -1700,6 +1730,7 @@ async fn load_graphql_names(
             "{var}: {TRACKED_ONLY_VAR} is set and the document names no table, so nothing              would be served"
         );
     }
+    crate::validate::check_document(&names).map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
     if !announce {
         return Ok(names);
     }

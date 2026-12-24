@@ -9,6 +9,7 @@ pub mod error;
 pub mod extension;
 pub mod scalar;
 pub mod types;
+pub mod validate;
 
 pub mod input;
 pub mod resolver;

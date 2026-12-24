@@ -24,6 +24,20 @@
           "columns": "*",
           "set": {
             "author_id": "X-Hasura-User-Id"
+          },
+          "validate_input": {
+            "definition": {
+              "forward_client_headers": true,
+              "headers": [
+                {
+                  "name": "X-Validate-Key",
+                  "value_from_env": "VALIDATION_KEY"
+                }
+              ],
+              "timeout": 5,
+              "url": "{{VALIDATION_HOST}}/article"
+            },
+            "type": "http"
           }
         },
         "select": {

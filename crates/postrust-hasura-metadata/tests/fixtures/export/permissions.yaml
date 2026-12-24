@@ -30,7 +30,15 @@ sources:
               set: {author_id: X-Hasura-User-Id}
               backend_only: false
               allow_upsert: true
-              validate_input: {type: http}
+              validate_input:
+                type: http
+                definition:
+                  url: "{{VALIDATION_HOST}}/article"
+                  headers:
+                    - {name: X-Validate-Key, value_from_env: VALIDATION_KEY}
+                  forward_client_headers: true
+                  timeout: 5
+              a_key_from_a_later_hasura: true
         update_permissions:
           - role: user
             permission:

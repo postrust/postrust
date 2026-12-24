@@ -377,6 +377,10 @@ pub struct InsertPermission {
     /// reach by naming a role.
     #[serde(default)]
     pub backend_only: bool,
+
+    /// A webhook asked whether this write may go ahead, before it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_input: Option<ValidateInput>,
 }
 
 /// Which rows a role may change, which columns of them, and what the result
@@ -402,6 +406,9 @@ pub struct UpdatePermission {
     /// asked for. Hasura's `set`, used for things like an updated-at stamp.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub set: HashMap<String, serde_json::Value>,
+    /// A webhook asked whether this write may go ahead, before it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_input: Option<ValidateInput>,
 }
 
 /// Which rows a role may delete.
@@ -411,6 +418,77 @@ pub struct DeletePermission {
     /// Which rows may be deleted. Null means every row the role can see.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub filter: serde_json::Value,
+    /// A webhook asked whether this write may go ahead, before it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_input: Option<ValidateInput>,
+}
+
+/// A webhook that is asked whether a write may go ahead.
+///
+/// Hasura's `validate_input`, in Hasura's own shape so that metadata carries
+/// over as it is written. The request is sent before the statement: what the
+/// client asked to write, who is asking, and nothing the database has not been
+/// told yet. An answer of 400 refuses the write with the webhook's message;
+/// anything that is neither that nor a success refuses it too, since a check
+/// that could not be made is not a check that passed.
+///
+/// A key this does not know stops the document being read. The alternative is
+/// a check that silently means less than its author wrote.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ValidateInput {
+    /// How the check is reached. Only `http`, as in Hasura.
+    #[serde(rename = "type", default)]
+    pub kind: ValidateInputKind,
+    /// Where it is and how to call it.
+    pub definition: ValidateInputDefinition,
+}
+
+/// How an input check is reached.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ValidateInputKind {
+    /// A POST to a URL.
+    #[default]
+    Http,
+}
+
+/// Where an input check is and how to call it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ValidateInputDefinition {
+    /// The address. `{{NAME}}` stands for an environment variable, read when
+    /// the document is loaded and again at each call.
+    pub url: String,
+    /// Headers sent with every call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ValidateInputHeader>,
+    /// Whether the caller's own request headers go to the webhook as well.
+    /// Off unless asked for: it hands the caller's token to a third party.
+    #[serde(default)]
+    pub forward_client_headers: bool,
+    /// Seconds to wait for an answer. Absent is Hasura's ten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// One header sent to an input check: a value, or the name of an environment
+/// variable holding it, so that a secret need not be written into metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ValidateInputHeader {
+    /// The header's name.
+    pub name: String,
+    /// Its value, written out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The environment variable its value is read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_from_env: Option<String>,
 }
 
 /// The columns a permission covers.
@@ -785,6 +863,42 @@ impl NameOverrides {
     /// decision someone wrote down.
     pub fn permissions(&self, schema: &str, table: &str, role: &str) -> Option<&RolePermissions> {
         self.table(schema, table)?.permissions.get(role)
+    }
+
+    /// Every input check the document names, with where it was written:
+    /// `public.article`, the role, and the verb.
+    pub fn input_checks(&self) -> impl Iterator<Item = (&str, &str, &'static str, &ValidateInput)> {
+        self.tables.iter().flat_map(|(table, names)| {
+            names.permissions.iter().flat_map(move |(role, granted)| {
+                [
+                    (
+                        "insert",
+                        granted
+                            .insert
+                            .as_ref()
+                            .and_then(|p| p.validate_input.as_ref()),
+                    ),
+                    (
+                        "update",
+                        granted
+                            .update
+                            .as_ref()
+                            .and_then(|p| p.validate_input.as_ref()),
+                    ),
+                    (
+                        "delete",
+                        granted
+                            .delete
+                            .as_ref()
+                            .and_then(|p| p.validate_input.as_ref()),
+                    ),
+                ]
+                .into_iter()
+                .filter_map(move |(verb, check)| {
+                    check.map(|check| (table.as_str(), role.as_str(), verb, check))
+                })
+            })
+        })
     }
 
     /// What one role was granted, across every table that grants it anything.
@@ -1439,5 +1553,52 @@ mod tests {
         .unwrap();
         let again = NameOverrides::parse(&written).unwrap();
         assert_eq!(again, names);
+    }
+
+    #[test]
+    fn an_input_check_is_read_in_hasuras_shape() {
+        let names = NameOverrides::parse(
+            r#"{"tables": {"public.article": {"permissions": {"user": {
+                "insert": {"columns": "*", "validate_input": {"type": "http", "definition": {
+                    "url": "http://checks/article",
+                    "headers": [{"name": "x-key", "value_from_env": "KEY"}],
+                    "forward_client_headers": true,
+                    "timeout": 5
+                }}},
+                "delete": {"filter": {}, "validate_input": null}
+            }}}}}"#,
+        )
+        .unwrap();
+        let checks: Vec<_> = names.input_checks().collect();
+        assert_eq!(checks.len(), 1);
+        let (table, role, verb, check) = checks[0];
+        assert_eq!((table, role, verb), ("public.article", "user", "insert"));
+        assert_eq!(check.definition.url, "http://checks/article");
+        assert_eq!(check.definition.timeout, Some(5));
+        assert!(check.definition.forward_client_headers);
+        assert_eq!(
+            check.definition.headers[0].value_from_env.as_deref(),
+            Some("KEY")
+        );
+    }
+
+    /// A check this server would make differently from how it was written is
+    /// not made at all: the document does not load.
+    #[test]
+    fn an_input_check_it_cannot_read_stops_the_document() {
+        for check in [
+            r#"{"type": "http"}"#,
+            r#"{"type": "grpc", "definition": {"url": "http://x"}}"#,
+            r#"{"type": "http", "definition": {"url": "http://x", "retries": 3}}"#,
+            r#"{"type": "http", "definition": {"url": "http://x"}, "when": "later"}"#,
+            r#""http://x""#,
+        ] {
+            let document = format!(
+                r#"{{"tables": {{"public.article": {{"permissions": {{"user": {{
+                    "update": {{"columns": "*", "filter": {{}}, "validate_input": {check}}}
+                }}}}}}}}}}"#
+            );
+            assert!(NameOverrides::parse(&document).is_err(), "{check}");
+        }
     }
 }

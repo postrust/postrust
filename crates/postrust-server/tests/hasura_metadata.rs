@@ -54,8 +54,17 @@ async fn metadata_is_read_or_the_server_does_not_start() {
     std::env::remove_var("PGRST_GRAPHQL_METADATA");
     std::env::remove_var("PGRST_GRAPHQL_NAMES");
 
-    // An export and a directory both start.
+    // An export whose input check reads its address from the environment does
+    // not start without it: the first write would otherwise be the first
+    // anyone heard of it.
     std::env::set_var(VAR, fixture("export/permissions.yaml"));
+    std::env::remove_var("VALIDATION_HOST");
+    std::env::set_var("VALIDATION_KEY", "k");
+    let refused = start(&database_url).await.unwrap_err();
+    assert!(refused.contains("VALIDATION_HOST"), "{refused}");
+    std::env::set_var("VALIDATION_HOST", "http://127.0.0.1:9");
+
+    // An export and a directory both start.
     start(&database_url).await.expect("an export");
     std::env::set_var(VAR, fixture("directory"));
     start(&database_url).await.expect("a directory");
@@ -106,12 +115,12 @@ async fn metadata_is_read_or_the_server_does_not_start() {
         .expect("metadata from the database");
 
     // Strict: metadata asking for something this server does not enforce
-    // (here `validate_input`) is refused, and what it was is said.
+    // (here a key no Hasura has yet) is refused, and what it was is said.
     std::env::set_var(VAR, fixture("export/permissions.yaml"));
     std::env::set_var("PGRST_GRAPHQL_HASURA_METADATA_STRICT", "true");
     let refused = start(&database_url).await.unwrap_err();
     assert!(refused.contains("would not be enforced"), "{refused}");
-    assert!(refused.contains("validate_input"), "{refused}");
+    assert!(refused.contains("a_key_from_a_later_hasura"), "{refused}");
     std::env::remove_var("PGRST_GRAPHQL_HASURA_METADATA_STRICT");
 
     sqlx::query("DROP SCHEMA hdb_catalog CASCADE")
@@ -121,6 +130,7 @@ async fn metadata_is_read_or_the_server_does_not_start() {
 
     reloaded(&database_url, &pool).await;
     tracked_only(&database_url, &pool).await;
+    input_checks(&database_url, &pool).await;
     std::env::remove_var(VAR);
 
     // Tracked-only with nothing to say what is tracked is refused.
@@ -192,6 +202,317 @@ async fn tracked_only(database_url: &str, pool: &sqlx::PgPool) {
     std::env::remove_var("PGRST_GRAPHQL_TRACKED_ONLY");
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP TABLE public.{PROBE}, public.{PROBE}_untracked"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// What the stub webhook was sent: the path, the headers, and the body.
+type Asked =
+    std::sync::Arc<std::sync::Mutex<Vec<(String, axum::http::HeaderMap, serde_json::Value)>>>;
+
+/// A webhook that refuses anything with the word `bad` in it, breaks on
+/// `explode`, and accepts the rest.
+async fn checker() -> (String, Asked) {
+    let asked = Asked::default();
+    let seen = asked.clone();
+    let app = axum::Router::new().fallback(
+        move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+            let seen = seen.clone();
+            async move {
+                let said = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                seen.lock()
+                    .unwrap()
+                    .push((uri.path().to_string(), headers, said));
+                if body.contains("\"bad\"") {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        r#"{"message": "no bad words"}"#.to_string(),
+                    )
+                } else if body.contains("\"explode\"") {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "a secret the client must not see".to_string(),
+                    )
+                } else {
+                    (axum::http::StatusCode::OK, String::new())
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, asked)
+}
+
+/// A permission's `validate_input` is asked before the write, told what
+/// Hasura tells it, and obeyed. Run after `reloaded`, which makes the role.
+async fn input_checks(database_url: &str, pool: &sqlx::PgPool) {
+    use tower::ServiceExt;
+    let post = format!("{PROBE}_post");
+    let note = format!("{PROBE}_note");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS public.{note}, public.{post};
+         CREATE TABLE public.{post} (id int PRIMARY KEY, title text);
+         CREATE TABLE public.{note} (
+             id int PRIMARY KEY,
+             post_id int REFERENCES public.{post},
+             body text
+         );
+         GRANT ALL ON public.{post}, public.{note} TO {ROLE};"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let (address, asked) = checker().await;
+    std::env::set_var("HASURA_METADATA_TEST_CHECKER", &address);
+    std::env::set_var("HASURA_METADATA_TEST_KEY", "the-key");
+    let check = |path: &str| {
+        serde_json::json!({"type": "http", "definition": {
+            "url": format!("{{{{HASURA_METADATA_TEST_CHECKER}}}}/{path}"),
+            "headers": [{"name": "x-check-key", "value_from_env": "HASURA_METADATA_TEST_KEY"}],
+            "forward_client_headers": true,
+            "timeout": 5
+        }})
+    };
+    let everything = serde_json::json!({"columns": "*", "filter": {}});
+    let document = serde_json::json!({"version": 3, "sources": [{
+        "name": "default", "kind": "postgres", "tables": [
+            {
+                "table": {"schema": "public", "name": post},
+                "array_relationships": [{"name": "notes", "using": {
+                    "foreign_key_constraint_on": {
+                        "column": "post_id", "table": {"schema": "public", "name": note}
+                    }
+                }}],
+                "select_permissions": [{"role": "user", "permission": everything}],
+                "insert_permissions": [{"role": "user", "permission": {
+                    "columns": "*", "check": {}, "validate_input": check("post")
+                }}],
+                "update_permissions": [{"role": "user", "permission": {
+                    "columns": "*", "filter": {}, "validate_input": check("post-update")
+                }}],
+                "delete_permissions": [{"role": "user", "permission": {
+                    "filter": {}, "validate_input": check("post-delete")
+                }}]
+            },
+            {
+                "table": {"schema": "public", "name": note},
+                "select_permissions": [{"role": "user", "permission": everything}],
+                "insert_permissions": [{"role": "user", "permission": {
+                    "columns": "*", "check": {}, "validate_input": check("note")
+                }}]
+            }
+        ]
+    }]});
+    let file = std::env::temp_dir().join(format!("{PROBE}-checks-{}.json", std::process::id()));
+    std::fs::write(&file, document.to_string()).unwrap();
+    std::env::set_var(VAR, &file);
+
+    // A header read from a variable that is not set stops the start.
+    std::env::remove_var("HASURA_METADATA_TEST_KEY");
+    let refused = start(database_url).await.unwrap_err();
+    assert!(refused.contains("HASURA_METADATA_TEST_KEY"), "{refused}");
+    std::env::set_var("HASURA_METADATA_TEST_KEY", "the-key");
+
+    let mut config = AppConfig::default();
+    config.db_uri = database_url.to_string();
+    config.db_pool_size = 2;
+    config.hasura_admin_secret = Some(SECRET.to_string());
+    config.db_anon_role = Some(ROLE.to_string());
+    let app = Builder::new(config, Host::LAMBDA)
+        .build()
+        .await
+        .expect("build")
+        .router;
+    let ask = |role: Option<&'static str>, query: String| {
+        let app = app.clone();
+        async move {
+            let mut request = axum::http::Request::post("/v1/graphql")
+                .header("content-type", "application/json")
+                .header("x-hasura-admin-secret", SECRET)
+                .header("x-request-source", "the-test");
+            if let Some(role) = role {
+                request = request
+                    .header("x-hasura-role", role)
+                    .header("x-hasura-user-id", "7");
+            }
+            let response = app
+                .oneshot(
+                    request
+                        .body(axum::body::Body::from(
+                            serde_json::json!({ "query": query }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+    let user = |query: String| ask(Some("user"), query);
+    let count = |table: String| async move {
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM public.{table}"
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let taken = || std::mem::take(&mut *asked.lock().unwrap());
+
+    // Accepted: the parent's webhook is sent the row as it was written, nested
+    // rows and all, and the nested table's webhook its own rows.
+    let answer = user(format!(
+        "mutation {{ insert_{post}(objects: [{{id: 1, title: \"fine\", notes: {{data: [
+            {{id: 1, body: \"a\"}}, {{id: 2, body: \"b\"}}]}}}}]) {{ affected_rows }} }}"
+    ))
+    .await;
+    assert!(answer.get("errors").is_none(), "{answer}");
+    let calls = taken();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let (path, headers, body) = &calls[0];
+    assert_eq!(path, "/post");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["role"], "user");
+    assert_eq!(body["session_variables"]["x-hasura-role"], "user");
+    assert_eq!(body["session_variables"]["x-hasura-user-id"], "7");
+    assert_eq!(
+        body["data"]["input"],
+        serde_json::json!([{"id": 1, "title": "fine", "notes": {"data": [
+            {"id": 1, "body": "a"}, {"id": 2, "body": "b"}
+        ]}}])
+    );
+    assert_eq!(headers["x-check-key"], "the-key");
+    assert_eq!(headers["x-request-source"], "the-test");
+    assert!(headers.get("x-hasura-admin-secret").is_none());
+    let (path, _, body) = &calls[1];
+    assert_eq!(path, "/note");
+    assert_eq!(
+        body["data"]["input"],
+        serde_json::json!([{"id": 1, "body": "a"}, {"id": 2, "body": "b"}])
+    );
+    assert_eq!(
+        (count(post.clone()).await, count(note.clone()).await),
+        (1, 2)
+    );
+
+    // Refused, with the webhook's words; nothing is written.
+    let answer = user(format!(
+        "mutation {{ insert_{post}_one(object: {{id: 2, title: \"bad\"}}) {{ id }} }}"
+    ))
+    .await;
+    assert_eq!(answer["errors"][0]["message"], "no bad words", "{answer}");
+    assert_eq!(
+        answer["errors"][0]["extensions"]["code"],
+        "validation-failed"
+    );
+    assert_eq!(count(post.clone()).await, 1);
+
+    // Refused by the nested table's webhook: the parent is not written either.
+    let answer = user(format!(
+        "mutation {{ insert_{post}(objects: [{{id: 3, title: \"fine\", notes: {{data: [
+            {{id: 3, body: \"bad\"}}]}}}}]) {{ affected_rows }} }}"
+    ))
+    .await;
+    assert_eq!(answer["errors"][0]["message"], "no bad words", "{answer}");
+    assert_eq!(
+        (count(post.clone()).await, count(note.clone()).await),
+        (1, 2)
+    );
+
+    // A webhook that breaks refuses the write and says nothing of why.
+    let answer = user(format!(
+        "mutation {{ insert_{post}_one(object: {{id: 4, title: \"explode\"}}) {{ id }} }}"
+    ))
+    .await;
+    assert_eq!(
+        answer["errors"][0]["message"], "internal error when validating input data",
+        "{answer}"
+    );
+    assert_eq!(answer["errors"][0]["extensions"]["code"], "unexpected");
+    assert!(!answer.to_string().contains("a secret"), "{answer}");
+    assert_eq!(count(post.clone()).await, 1);
+    taken();
+
+    // An update is sent its arguments: by key, the key.
+    let answer = user(format!(
+        "mutation {{ update_{post}_by_pk(pk_columns: {{id: 1}}, _set: {{title: \"bad\"}}) {{ id }} }}"
+    ))
+    .await;
+    assert_eq!(answer["errors"][0]["message"], "no bad words", "{answer}");
+    let calls = taken();
+    assert_eq!(calls[0].0, "/post-update");
+    assert_eq!(
+        calls[0].2["data"]["input"],
+        serde_json::json!([{"_set": {"title": "bad"}, "pk_columns": {"id": 1}}])
+    );
+    let answer = user(format!(
+        "mutation {{ update_{post}(where: {{id: {{_eq: 1}}}}, _set: {{title: \"bad\"}}) {{ affected_rows }} }}"
+    ))
+    .await;
+    assert_eq!(answer["errors"][0]["message"], "no bad words", "{answer}");
+    assert_eq!(
+        taken()[0].2["data"]["input"],
+        serde_json::json!([{"_set": {"title": "bad"}, "where": {"id": {"_eq": 1}}}])
+    );
+    // Several updates are sent together, before the first is made.
+    let answer = user(format!(
+        "mutation {{ update_{post}_many(updates: [
+            {{where: {{id: {{_eq: 1}}}}, _set: {{title: \"changed\"}}}},
+            {{where: {{id: {{_eq: 1}}}}, _set: {{title: \"bad\"}}}}]) {{ affected_rows }} }}"
+    ))
+    .await;
+    assert_eq!(answer["errors"][0]["message"], "no bad words", "{answer}");
+    let calls = taken();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].2["data"]["input"],
+        serde_json::json!([
+            {"where": {"id": {"_eq": 1}}, "_set": {"title": "changed"}},
+            {"where": {"id": {"_eq": 1}}, "_set": {"title": "bad"}}
+        ])
+    );
+    let title: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT title FROM public.{post} WHERE id = 1"
+    )))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(title, "fine");
+
+    // A delete is sent which rows it was aimed at.
+    let answer = user(format!(
+        "mutation {{ delete_{post}(where: {{title: {{_eq: \"bad\"}}}}) {{ affected_rows }} }}"
+    ))
+    .await;
+    assert_eq!(answer["errors"][0]["message"], "no bad words", "{answer}");
+    let calls = taken();
+    assert_eq!(calls[0].0, "/post-delete");
+    assert_eq!(
+        calls[0].2["data"]["input"],
+        serde_json::json!([{"where": {"title": {"_eq": "bad"}}}])
+    );
+
+    // An administrator is under no permission, so nothing is asked.
+    let answer = ask(
+        None,
+        format!("mutation {{ insert_{post}_one(object: {{id: 5, title: \"bad\"}}) {{ id }} }}"),
+    )
+    .await;
+    assert!(answer.get("errors").is_none(), "{answer}");
+    assert!(taken().is_empty());
+    assert_eq!(count(post.clone()).await, 2);
+
+    let _ = std::fs::remove_file(&file);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE public.{note}, public.{post}"
     )))
     .execute(pool)
     .await

@@ -33,6 +33,8 @@ pub mod plugin;
 pub mod state;
 pub mod telemetry;
 mod user;
+#[cfg(feature = "graphql")]
+mod validate;
 
 #[cfg(feature = "admin-ui")]
 pub mod admin;

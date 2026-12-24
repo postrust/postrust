@@ -247,8 +247,9 @@ What an extension cannot do:
 - Replace anything. A root field or a type whose name is already in the
   schema, or that two extensions both add, is refused. A role whose schema
   hits such a clash is answered as a role with nothing granted, with an error
-  in the log; a clash in the unrestricted schema leaves the server without
-  GraphQL until it is fixed.
+  in the log. A clash in the unrestricted schema stops the server from
+  starting; one that first appears on a schema reload keeps the previous
+  schema in service.
 - Reach a role the permission document does not name. That schema is built
   without extensions.
 - Add fields to a table's type, or to the subscription root. There are no
@@ -539,9 +540,9 @@ code of your own: written or reviewed by you.
 - A plugin can add GraphQL root fields ([`graphql`](#graphql)), and that is
   what `crates/postrust-remote-schema` is built on (see its README), but
   there is no way to add a field to a table's type or a subscription.
-- A resolver a plugin adds cannot read the client's request headers, a plugin
-  cannot ask for the GraphQL schema to be rebuilt, and a clash between an
-  extension and the schema is logged and not a reason to refuse start-up.
+- A plugin cannot ask for the GraphQL schema to be rebuilt. A resolver it adds
+  can read the request's headers from `GraphQLContext::client_headers`, and
+  those include the caller's credentials: pass on only what was asked for.
 - There is no hook for reading a verified request's claims. A plugin's own
   routes can take a `User`, but neither a plugin nor a layer is told who the
   caller of a REST or GraphQL request turned out to be: a layer runs before the

@@ -70,9 +70,21 @@ releases are described by their tags and the pull requests behind them.
   events are off unless asked for, since they let an administrator have the
   server call any address it can reach; an event may name only the
   environment variables the operator offered.
+- **`validate_input` on GraphQL write permissions.** An insert, update or
+  delete permission may name a webhook that is asked before the write, with
+  Hasura's payload and Hasura's reading of the answer; a refusal carries the
+  webhook's message and anything else refuses the write without detail. It is
+  read from the metadata document and from Hasura's own metadata, where it
+  used to be reported as unsupported. With several root fields in one mutation
+  a webhook is asked when its field is reached rather than before the
+  transaction starts, which differs from Hasura. See
+  [configuration](docs/configuration.md).
 
 ### Changed
 
+- **A plugin's GraphQL field that cannot be added stops start-up.** A name
+  clash in the unrestricted schema used to be logged and leave the server
+  running without GraphQL.
 - **The GraphQL metadata document is read again on a schema reload**, so a
   permission changed in a file `PGRST_GRAPHQL_METADATA` names takes a
   `NOTIFY` and not a restart. A document that can no longer be read leaves the

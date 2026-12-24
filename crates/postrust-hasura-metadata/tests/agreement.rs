@@ -79,7 +79,7 @@ fn a_yaml_export_with_permissions() {
     // Of the two keys that insert carries and the document does not, only the
     // one Hasura acts on is worth a warning.
     let message = &converted.warnings[0].message;
-    assert!(message.contains("validate_input"), "{message}");
+    assert!(message.contains("a_key_from_a_later_hasura"), "{message}");
     assert!(!message.contains("allow_upsert"), "{message}");
 }
 

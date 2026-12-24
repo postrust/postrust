@@ -173,7 +173,7 @@ fn a_write_permission_without_columns_covers_them_all() {
 fn a_permission_key_the_server_does_not_read_is_reported() {
     let (given, warnings) = table(
         json!({"insert_permissions": [{"role": "user", "permission": {
-            "columns": [], "check": {}, "validate_input": {"type": "http"}, "allow_upsert": false
+            "columns": [], "check": {}, "a_key_from_a_later_hasura": true, "allow_upsert": false
         }}]}),
     );
     assert_eq!(
@@ -183,7 +183,7 @@ fn a_permission_key_the_server_does_not_read_is_reported() {
     warned(
         &warnings,
         "public.article insert_permissions[user]",
-        "says validate_input, which",
+        "says a_key_from_a_later_hasura, which",
     );
 }
 

@@ -456,6 +456,26 @@ impl Grant<'_> {
     }
 }
 
+/// The webhook a role's permission has asked before one kind of write, if it
+/// names one. `Ok(None)` for an unrestricted caller, which no permission
+/// applies to.
+pub fn input_check<'a>(
+    caller: &Caller<'_>,
+    names: &'a NameOverrides,
+    schema: &str,
+    table: &str,
+    verb: Verb,
+) -> Result<Option<&'a crate::names::ValidateInput>, Fault> {
+    Ok(
+        grant_for(caller, names, schema, table, verb)?.and_then(|grant| match grant {
+            Grant::Insert(p) => p.validate_input.as_ref(),
+            Grant::Update(p) => p.validate_input.as_ref(),
+            Grant::Delete(p) => p.validate_input.as_ref(),
+            Grant::Select(_) => None,
+        }),
+    )
+}
+
 fn grant_for<'a>(
     caller: &Caller<'_>,
     names: &'a NameOverrides,

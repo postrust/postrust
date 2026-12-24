@@ -709,9 +709,11 @@ fn surely_differ(a: &Value, b: &Value) -> bool {
         || ["filter", "check"]
             .iter()
             .any(|key| given(a, key).map(normal) != given(b, key).map(normal))
-        || ["backend_only", "validate_input"]
-            .iter()
-            .any(|key| said(a, key) != said(b, key))
+        || said(a, "backend_only") != said(b, "backend_only")
+        // Two parents sending a write to two different webhooks do not agree
+        // on what may be written, and neither do one that asks and one that
+        // does not.
+        || given(a, "validate_input") != given(b, "validate_input")
 }
 
 /// A boolean expression with the ways of writing one thing made one: the

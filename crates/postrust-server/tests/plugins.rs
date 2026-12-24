@@ -198,3 +198,55 @@ async fn a_plugin_adds_a_graphql_field() {
         serde_json::json!({"data": {"plugin_hello": "from a plugin"}}),
     );
 }
+
+/// A plugin whose field cannot be added stops the start, rather than leaving
+/// a server that runs with no GraphQL schema and a line in the log.
+#[cfg(feature = "graphql")]
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn a_plugin_field_that_cannot_be_added_stops_the_start() {
+    use postrust_server::graphql::async_graphql::dynamic::{FieldFuture, TypeRef};
+    use postrust_server::graphql::async_graphql::Value;
+    use postrust_server::graphql::{RootField, SchemaExtender, SchemaExtension, Scope};
+
+    struct Reserved;
+
+    impl SchemaExtension for Reserved {
+        fn name(&self) -> &str {
+            "reserved"
+        }
+        fn extend(&self, _: Scope<'_>, schema: &mut SchemaExtender) -> Result<(), String> {
+            schema.query_field(RootField::new(
+                "__not_a_plugins_to_take",
+                TypeRef::named_nn(TypeRef::STRING),
+                |_| FieldFuture::new(async { Ok(Some(Value::from("never served"))) }),
+            ));
+            Ok(())
+        }
+    }
+
+    impl Plugin for Reserved {
+        fn name(&self) -> &'static str {
+            "reserved"
+        }
+        fn graphql(&self) -> Option<Arc<dyn SchemaExtension>> {
+            Some(Arc::new(Reserved))
+        }
+    }
+
+    let mut config = AppConfig::default();
+    config.db_uri = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        "postgres://postgres:postgres@localhost:5432/postrust_test".to_string()
+    });
+    config.db_pool_size = 2;
+    let refused = match Builder::new(config, Host::LAMBDA)
+        .plugin(Reserved)
+        .build()
+        .await
+    {
+        Ok(_) => panic!("built with a field no plugin may add"),
+        Err(e) => e.to_string(),
+    };
+    assert!(refused.contains("plugins add"), "{refused}");
+    assert!(refused.contains("__not_a_plugins_to_take"), "{refused}");
+}
