@@ -10060,7 +10060,7 @@ fn count_expression(
 #[allow(clippy::too_many_arguments)] // the recursion carries its whole context
 fn nested_aggregate_select(
     caller: &crate::role::Caller<'_>,
-    selection: async_graphql::SelectionField<'_>,
+    selections: &[async_graphql::SelectionField<'_>],
     child_alias: &str,
     schema_cache: &SchemaCache,
     relationships: &HashMap<String, Vec<RelationshipField>>,
@@ -10076,8 +10076,23 @@ fn nested_aggregate_select(
 
     let mut parts: Vec<String> = Vec::new();
 
-    for child in selection.selection_set() {
-        match child.name() {
+    // Written more than once -- by two fragments, or under two aliases -- each
+    // half is still one object in the answer, read under every name it was
+    // given, so it is built once from everything asked of it.
+    let halves = |name: &'static str| {
+        let written: Vec<_> = selections
+            .iter()
+            .flat_map(|selection| selection.selection_set())
+            .filter(|child| child.name() == name)
+            .collect();
+        (name, written)
+    };
+    for (half, written) in [halves("aggregate"), halves("nodes")] {
+        if written.is_empty() {
+            continue;
+        }
+        let asked = || written.iter().flat_map(|child| child.selection_set());
+        match half {
             "aggregate" => {
                 let of_table = child_table
                     .map(|table| (table.schema.as_str(), table.name.as_str()))
@@ -10088,7 +10103,7 @@ fn nested_aggregate_select(
                 // its columns are the union of what all of them named.
                 let mut counts: Vec<(String, String)> = Vec::new();
                 let mut wanted: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-                for function in child.selection_set() {
+                for function in asked() {
                     if function.name() == "count" {
                         counts.push((
                             function.alias().unwrap_or("count").to_string(),
@@ -10167,7 +10182,7 @@ fn nested_aggregate_select(
                     relationships,
                     target_type,
                     child_alias,
-                    child.selection_set(),
+                    asked().collect::<Vec<_>>(),
                     max_rows,
                     alias_counter,
                     param_idx,
@@ -10180,7 +10195,7 @@ fn nested_aggregate_select(
                 // nor computed from the row: a field an extension added,
                 // which is answered from columns it does not name here.
                 let mut whole_row = false;
-                for column in child.selection_set() {
+                for column in asked() {
                     let name = column.name();
                     if name == "__typename"
                         || embeds.iter().any(|(key, _)| embed_field(key) == name)
@@ -10201,7 +10216,9 @@ fn nested_aggregate_select(
                         whole_row = true;
                         continue;
                     }
-                    named.insert(name);
+                    if !named.insert(name) {
+                        continue;
+                    }
                     columns.push(format!(
                         "{}, {}",
                         postrust_sql::quote_literal(name),
@@ -10690,8 +10707,7 @@ fn build_embed_expressions<'a>(
 
     for (key, same) in readings {
         // What narrows the rows is the same on each, or the document would not
-        // have been valid; the first speaks for all of them. An aggregate is
-        // read from the first alone.
+        // have been valid; the first speaks for all of them.
         let field = same[0];
         let selected = || same.iter().flat_map(|field| field.selection_set());
         // `<relationship>_aggregate` is the same embed with an aggregate
@@ -10734,7 +10750,7 @@ fn build_embed_expressions<'a>(
                 ));
             let select = nested_aggregate_select(
                 caller,
-                field,
+                &same,
                 &child_alias,
                 schema_cache,
                 relationships,

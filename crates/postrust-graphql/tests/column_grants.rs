@@ -95,6 +95,24 @@ fn count() -> u32 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The schema cache, asked for again where the connection was dropped under
+/// it. A database behind a container's port forwarder does that now and then
+/// when many tests connect at once, and it says nothing about what is tested.
+async fn load(pool: &PgPool, schemas: &[String]) -> SchemaCache {
+    let mut tries = 0;
+    loop {
+        match SchemaCache::load(pool, schemas).await {
+            Ok(cache) => return cache,
+            Err(error) if tries < 3 => {
+                tries += 1;
+                eprintln!("loading the cache again: {error}");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("cache: {error}"),
+        }
+    }
+}
+
 /// A schema of the fixture's, served with `document`, in which `{s}` is it.
 async fn fixture(document: &str, set: impl Fn(&mut SchemaConfig)) -> Fixture {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
@@ -123,7 +141,7 @@ async fn fixture(document: &str, set: impl Fn(&mut SchemaConfig)) -> Fixture {
         .expect("fixture");
 
     let schemas = vec![schema.clone()];
-    let cache = Arc::new(SchemaCache::load(&pool, &schemas).await.expect("cache"));
+    let cache = Arc::new(load(&pool, &schemas).await);
     let mut config = SchemaConfig::default();
     config.exposed_schemas = schemas;
     config.names = NameOverrides::parse(&document.replace("{s}", &schema)).expect("document");
@@ -684,15 +702,13 @@ async fn an_authenticator_sees_what_its_roles_may_write_by_column() {
     let f = fixture(NO_DOCUMENT, |_| {}).await;
     let url = std::env::var("DATABASE_URL").unwrap();
     let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    // Lazily, so that a connection dropped while it is made is made again by
+    // the load below and does not fail the test here.
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(std::time::Duration::from_secs(120))
-        .connect_with(options.username(&f.role("login")).password("column_grants"))
-        .await
-        .expect("connect as the login");
-    let cache = SchemaCache::load(&pool, std::slice::from_ref(&f.schema))
-        .await
-        .expect("cache");
+        .connect_lazy_with(options.username(&f.role("login")).password("column_grants"));
+    let cache = load(&pool, std::slice::from_ref(&f.schema)).await;
     let table = |name: &str| {
         let found = cache.tables.values().find(|table| table.name == name);
         found.unwrap_or_else(|| panic!("{name} is visible"))

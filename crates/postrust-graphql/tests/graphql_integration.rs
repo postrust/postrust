@@ -2324,6 +2324,8 @@ async fn a_relationship_asked_for_twice_is_read_twice() {
              called: name \
              name: books(where: {in_print: {_eq: false}}) { title } \
              all: books_aggregate { aggregate { count } } \
+             all: books_aggregate { aggregate { max { id } } nodes { id } } \
+             all: books_aggregate { nodes { title } } \
              printed: books_aggregate(where: {in_print: {_eq: true}}) { \
                aggregate { count } \
                nodes { title by: author { name } } \
@@ -2340,7 +2342,10 @@ async fn a_relationship_asked_for_twice_is_read_twice() {
             ],
             "called": "ada",
             "name": [{"title": "a-two"}],
-            "all": {"aggregate": {"count": 2}},
+            "all": {
+                "aggregate": {"count": 2, "max": {"id": 2}},
+                "nodes": [{"id": 1, "title": "a-one"}, {"id": 2, "title": "a-two"}],
+            },
             "printed": {
                 "aggregate": {"count": 1},
                 "nodes": [{"title": "a-one", "by": {"name": "ada"}}],
