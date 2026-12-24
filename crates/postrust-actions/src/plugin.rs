@@ -3,9 +3,12 @@
 use crate::answer;
 use crate::client::{self, Endpoint, Failure};
 use crate::config::{Action, ActionKind, ConfigError, Resolved};
-use crate::custom::{CustomType, FieldDef, Kind, Types};
+use crate::custom::{CustomType, FieldDef, Kind, Types, RESULT_ID};
 use crate::headers;
+use crate::log;
 use crate::payload::{self, Operation};
+use crate::preflight;
+use crate::worker;
 use indexmap::IndexSet;
 use postrust_server::graphql::async_graphql::dynamic::{
     Enum, EnumItem, Field, FieldFuture, FieldValue, InputObject, InputValue, Object,
@@ -19,10 +22,12 @@ use postrust_server::graphql::async_graphql::{
 };
 use postrust_server::graphql::context::GraphQLContext;
 use postrust_server::graphql::{RootField, SchemaExtender, SchemaExtension, Scope};
-use postrust_server::plugin::Plugin;
-use serde_json::{json, Value as Json};
+use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
+use reqwest::header::HeaderMap;
+use serde_json::{json, Map, Value as Json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// `$item`, with a description where there is one. A macro because the
 /// builders share the method and no trait.
@@ -37,10 +42,10 @@ macro_rules! described {
 }
 
 /// One action, checked: how it is configured and where its handler is.
-struct Bound {
-    config: Action,
+pub(crate) struct Bound {
+    pub(crate) config: Action,
     resolved: Resolved,
-    endpoint: Endpoint,
+    pub(crate) endpoint: Endpoint,
     types: Arc<Types>,
 }
 
@@ -78,8 +83,16 @@ struct Bound {
 /// schema, so everybody can *see* every action there. Using one still takes a
 /// caller the server knows as an administrator or as one of the roles given:
 /// anyone else is refused before the handler is called.
+///
+/// # Asynchronous actions
+///
+/// With one or more of them the application is not built on a host that runs
+/// no background work, nor when the table of [`crate::sql`] is not in the
+/// database or the server's role may not use it; the error names the SQL to
+/// apply. Synchronous actions need neither.
 pub struct Actions {
     all: Bindings,
+    keep: Option<Duration>,
 }
 
 impl Actions {
@@ -92,15 +105,29 @@ impl Actions {
         types: impl IntoIterator<Item = CustomType>,
     ) -> Result<Self, ConfigError> {
         let client = client::http_client()?;
-        let types = Arc::new(Types::new(types)?);
+        let mut types = Types::new(types)?;
         let mut seen = HashSet::new();
-        let all = actions
+        let resolved = actions
             .into_iter()
             .map(|config| {
                 let resolved = config.resolve(&types)?;
-                if !seen.insert(config.name.clone()) {
-                    return Err(ConfigError::DuplicateAction(config.name));
+                match seen.insert(config.name.clone()) {
+                    true => Ok((config, resolved)),
+                    false => Err(ConfigError::DuplicateAction(config.name)),
                 }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // After every action was read, so that none can name one of these as
+        // a type of its own.
+        for (config, resolved) in &resolved {
+            if config.kind == ActionKind::Asynchronous {
+                types.add_result(&config.name, &resolved.output)?;
+            }
+        }
+        let types = Arc::new(types);
+        let all = resolved
+            .into_iter()
+            .map(|(config, resolved)| {
                 let endpoint = Endpoint {
                     client: client.clone(),
                     url: resolved.url.clone(),
@@ -108,17 +135,39 @@ impl Actions {
                     timeout: config.timeout,
                     max_bytes: config.max_response_bytes,
                 };
-                Ok(Arc::new(Bound {
+                Arc::new(Bound {
                     config,
                     resolved,
                     endpoint,
                     types: Arc::clone(&types),
-                }))
+                })
             })
-            .collect::<Result<_, _>>()?;
+            .collect();
         let all = Bindings { all, types };
         all.check().map_err(ConfigError::Schema)?;
-        Ok(Actions { all })
+        Ok(Actions { all, keep: None })
+    }
+
+    /// Delete the result of an asynchronous action, with its input and the
+    /// session it was called with, once it was settled this long ago, whether
+    /// or not anybody read it. Looked for every ten minutes, in small batches.
+    ///
+    /// Without this nothing is deleted and the table grows with every call, as
+    /// in Hasura. Only results of this plugin's actions are deleted, and none
+    /// of a call still to be made.
+    ///
+    /// The server's role needs
+    /// [`grant_retention_sql`](crate::sql::grant_retention_sql).
+    pub fn keep_results_for(mut self, keep: Duration) -> Self {
+        self.keep = Some(keep);
+        self
+    }
+
+    fn asynchronous(&self) -> Vec<Arc<Bound>> {
+        let all = self.all.all.iter();
+        all.filter(|action| action.config.kind == ActionKind::Asynchronous)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn extension(&self) -> Arc<dyn SchemaExtension> {
@@ -133,6 +182,27 @@ impl Plugin for Actions {
 
     fn graphql(&self) -> Option<Arc<dyn SchemaExtension>> {
         Some(self.extension())
+    }
+
+    /// Without a worker an asynchronous action is only ever written down.
+    fn requires_background(&self) -> bool {
+        !self.asynchronous().is_empty()
+    }
+
+    fn init<'a>(&'a self, ctx: &'a PluginContext) -> Init<'a> {
+        Box::pin(async move {
+            match self.asynchronous().is_empty() {
+                true => Ok(()),
+                false => preflight::check(&ctx.state.pool, self.keep.is_some()).await,
+            }
+        })
+    }
+
+    fn background(&self, ctx: PluginContext) -> Option<BackgroundTask> {
+        let actions = self.asynchronous();
+        (!actions.is_empty()).then(|| -> BackgroundTask {
+            Box::pin(worker::run(ctx.state.pool.clone(), actions, self.keep))
+        })
     }
 }
 
@@ -151,6 +221,10 @@ impl Bindings {
             for ty in named.chain([&action.resolved.output]) {
                 self.types.reach(ty.type_name(), &mut found);
             }
+            // Of its own name, and leads to the rest.
+            if action.config.kind == ActionKind::Asynchronous {
+                self.types.reach(&action.config.name, &mut found);
+            }
         }
         found
     }
@@ -168,7 +242,15 @@ impl Bindings {
         let root = actions.iter().fold(root, |root, action| {
             let ty = action.resolved.output.clone();
             let field = Field::new(action.config.name.clone(), ty, |_| FieldFuture::Value(None));
-            root.field(action.configure(field))
+            let root = root.field(action.configure(field));
+            match action.config.kind {
+                ActionKind::Asynchronous => {
+                    let name = format!("result of {}", action.config.name);
+                    let ty = TypeRef::named(action.config.name.clone());
+                    root.field(Field::new(name, ty, |_| FieldFuture::Value(None)))
+                }
+                _ => root,
+            }
         });
         self.reached(&actions)
             .into_iter()
@@ -218,15 +300,30 @@ impl SchemaExtension for Bindings {
         }
         for action in open {
             let bound = Arc::clone(action);
-            let field = RootField::new(
-                action.config.name.clone(),
-                action.resolved.output.clone(),
-                move |ctx| resolve(Arc::clone(&bound), ctx),
-            )
+            let ty = match action.config.kind {
+                ActionKind::Asynchronous => TypeRef::named_nn(RESULT_ID),
+                _ => action.resolved.output.clone(),
+            };
+            let field = RootField::new(action.config.name.clone(), ty, move |ctx| {
+                resolve(Arc::clone(&bound), ctx)
+            })
             .with(|field| action.configure(field));
             match action.config.kind {
                 ActionKind::Query => schema.query_field(field),
                 ActionKind::Mutation => schema.mutation_field(field),
+                ActionKind::Asynchronous => {
+                    let bound = Arc::clone(action);
+                    let result = RootField::new(
+                        action.config.name.clone(),
+                        TypeRef::named(action.config.name.clone()),
+                        move |ctx| result(Arc::clone(&bound), ctx),
+                    );
+                    let id = InputValue::new("id", TypeRef::named_nn(RESULT_ID))
+                        .description("the unique id of an action");
+                    schema.mutation_field(field).query_field(
+                        result.with(|field| described!(field, &action.config.comment).argument(id)),
+                    )
+                }
             };
         }
         Ok(())
@@ -240,6 +337,75 @@ impl Bound {
             |field, (name, def)| field.argument(input_value(name, def)),
         )
     }
+
+    /// Ask the handler, and check its answer. What cannot be told to the
+    /// client goes to the log here.
+    pub(crate) async fn ask(&self, payload: &Json, headers: HeaderMap) -> Result<Json, Refusal> {
+        let name = self.config.name.as_str();
+        let message = match self.endpoint.call(payload, headers).await {
+            Ok(value) => {
+                let output = &self.resolved.output;
+                let Err(e) = answer::check(&self.types, output, &value) else {
+                    return Ok(value);
+                };
+                tracing::warn!("Action {name:?} was answered against its type {output}: {e}");
+                format!("action {name:?} was answered against its output type: {e}")
+            }
+            // The handler's own words, for whoever sent the query.
+            Err(Failure::Refused {
+                message,
+                extensions,
+            }) => {
+                return Err(Refusal {
+                    message,
+                    extensions: Some(extensions),
+                })
+            }
+            Err(failure) => {
+                tracing::warn!("Action {name:?}: {failure}: {}", failure.detail());
+                format!("action {name:?}: {failure}")
+            }
+        };
+        Err(Refusal {
+            message,
+            extensions: None,
+        })
+    }
+
+    /// Who is asking, if they may use the action. Asked in each request,
+    /// because one schema may answer callers who may not.
+    fn caller<'a>(&self, ctx: &ResolverContext<'a>) -> Result<&'a GraphQLContext, Error> {
+        ctx.data_opt::<GraphQLContext>()
+            .filter(|caller| self.config.allows(caller.hasura_role.as_deref()))
+            .ok_or_else(|| {
+                let message = format!("action {:?} is not open to this role", self.config.name);
+                error("access-denied", ctx, message)
+            })
+    }
+}
+
+/// Why there is no answer, as the client may be told.
+pub(crate) struct Refusal {
+    pub(crate) message: String,
+    /// The handler's own, where the refusal is.
+    pub(crate) extensions: Option<Map<String, Json>>,
+}
+
+/// An error as an asynchronous action's `errors` has it: in Hasura's shape,
+/// which is not the one errors have in a response.
+///
+/// Hasura drops the handler's `extensions`, a code among them. They were
+/// written for the client, so the code is used and any others are added.
+pub(crate) fn stored_error(message: &str, extensions: Option<&Map<String, Json>>) -> Json {
+    let code = extensions
+        .and_then(|extensions| extensions.get("code"))
+        .and_then(Json::as_str)
+        .unwrap_or("unexpected");
+    let mut error = json!({"error": message, "path": "$", "code": code});
+    if let Some(all) = extensions.filter(|all| all.keys().any(|key| key != "code")) {
+        error["extensions"] = json!(all);
+    }
+    error
 }
 
 fn input_value(name: &str, def: &FieldDef) -> InputValue {
@@ -305,19 +471,11 @@ fn object_field(types: &Arc<Types>, name: &str, def: &FieldDef) -> Field {
 fn resolve<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> FieldFuture<'a> {
     FieldFuture::new(async move {
         let name = action.config.name.as_str();
-        // Asked in each request, because one schema may answer callers who
-        // may not.
-        let caller = ctx
-            .data_opt::<GraphQLContext>()
-            .filter(|caller| action.config.allows(caller.hasura_role.as_deref()))
-            .ok_or_else(|| {
-                let message = format!("action {name:?} is not open to this role");
-                error("access-denied", &ctx, message)
-            })?;
+        let caller = action.caller(&ctx)?;
 
         let env = ctx.query_env;
         let key = ctx.item.node.response_key().node.as_str();
-        if action.config.kind == ActionKind::Mutation
+        if action.config.kind != ActionKind::Query
             && times_selected(&env.operation.node.selection_set.node, &env.fragments, key) > 1
         {
             return Err(error(
@@ -339,26 +497,47 @@ fn resolve<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> FieldFuture<'a> 
         };
         let input = payload::input(&action.types, &action.resolved, &operation, &ctx.item.node)
             .map_err(refused)?;
+        let session = payload::session(caller);
+        let configured = &action.endpoint.headers;
+        let ignored = &action.config.ignored_headers;
+        if action.config.kind == ActionKind::Asynchronous {
+            // Only what the handler will be sent is stored. Hasura stores
+            // every header of the request, the admin secret among them.
+            let stored: Vec<_> = match action.config.client_headers {
+                false => Vec::new(),
+                true => headers::passed_on(configured, ignored, &caller.client_headers)
+                    .map_err(refused)?
+                    .iter()
+                    .map(|(name, value)| {
+                        let value = String::from_utf8_lossy(value.as_bytes());
+                        (name.to_string(), value.into_owned())
+                    })
+                    .collect(),
+            };
+            let id = log::enqueue(caller, name, &input, &stored, &session)
+                .await
+                .map_err(|e| {
+                    tracing::error!("Action {name:?} could not be queued: {e}");
+                    let message = format!("action {name:?} could not be queued");
+                    error("unexpected", &ctx, message)
+                })?;
+            return Ok(Some(FieldValue::value(id.to_string())));
+        }
         let payload = json!({
             "action": {"name": name},
             "input": input,
-            "session_variables": payload::session(caller),
+            "session_variables": session,
             "request_query": payload::query(&operation),
         });
-        let mut outgoing = action.endpoint.headers.clone();
-        if action.config.client_headers {
-            outgoing = headers::with_clients(&outgoing, &action.config.ignored_headers, caller)
-                .map_err(refused)?;
-        }
+        let outgoing = match action.config.client_headers {
+            false => configured.clone(),
+            true => headers::with_clients(configured, ignored, &caller.client_headers)
+                .map_err(refused)?,
+        };
 
-        let answered = action.endpoint.call(&payload, outgoing).await;
-        let value = answered.map_err(|failure| failed(name, failure, &ctx))?;
+        let answered = action.ask(&payload, outgoing).await;
+        let value = answered.map_err(|refusal| failed(refusal, &ctx))?;
         let output = &action.resolved.output;
-        answer::check(&action.types, output, &value).map_err(|e| {
-            tracing::warn!("Action {name:?} was answered against its type {output}: {e}");
-            let message = format!("action {name:?} was answered against its output type: {e}");
-            error("unexpected", &ctx, message)
-        })?;
         // Copied once here, to be owned by the value it becomes. Everything
         // below borrows from it.
         Ok(answer::convert(&action.types, output, &value, &|object| {
@@ -367,19 +546,44 @@ fn resolve<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> FieldFuture<'a> 
     })
 }
 
+/// Answer the query field of an asynchronous action: what became of one call.
+fn result<'a>(action: Arc<Bound>, ctx: ResolverContext<'a>) -> FieldFuture<'a> {
+    FieldFuture::new(async move {
+        let name = action.config.name.as_str();
+        let caller = action.caller(&ctx)?;
+        let id = ctx.args.try_get("id")?;
+        let id = id.string().ok().and_then(|id| id.parse().ok());
+        let id = id.ok_or_else(|| {
+            let message = "the argument \"id\" is not a uuid".to_string();
+            error("validation-failed", &ctx, message)
+        })?;
+        let is_admin = caller.hasura_role.as_deref() == Some(postrust_auth::hasura::ADMIN_ROLE);
+        let session = (!is_admin).then(|| payload::session(caller));
+        let unreadable = |e: String| {
+            tracing::error!("The result of action {name:?} could not be read: {e}");
+            let message = format!("the result of action {name:?} could not be read");
+            error("unexpected", &ctx, message)
+        };
+        let found = log::read(&caller.pool, name, id, session.as_ref())
+            .await
+            .map_err(unreadable)?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        // It was checked when it came, and the type may have changed since.
+        answer::check(&action.types, &TypeRef::named(name), &found).map_err(unreadable)?;
+        Ok(Some(FieldValue::owned_any(found)))
+    })
+}
+
 /// The error for a call that gave no answer.
-fn failed(name: &str, failure: Failure, ctx: &ResolverContext<'_>) -> Error {
-    let Failure::Refused {
-        message,
-        extensions,
-    } = failure
-    else {
-        tracing::warn!("Action {name:?}: {failure}: {}", failure.detail());
-        return error("unexpected", ctx, format!("action {name:?}: {failure}"));
+fn failed(refusal: Refusal, ctx: &ResolverContext<'_>) -> Error {
+    let mut error = error("unexpected", ctx, refusal.message);
+    let Some(extensions) = refusal.extensions else {
+        return error;
     };
-    // The handler's own words, for whoever sent the query. Its extensions are
-    // laid over this server's: it may have a path of its own to report.
-    let mut error = error("unexpected", ctx, message);
+    // Laid over this server's: the handler may have a path of its own to
+    // report.
     let all = error.extensions.get_or_insert_with(Default::default);
     for (key, value) in &extensions {
         all.set(key, payload::from_json(value));

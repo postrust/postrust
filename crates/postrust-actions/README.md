@@ -77,6 +77,65 @@ mutation { place_order(items: [{sku: "a1", count: 2}]) { id total } }
 
 **A scalar that a column is of** (`uuid`, `timestamptz`, `jsonb`) is in the schema already, so it is declared with `ScalarType::of_tables("uuid")`, which uses the schema's own where it has one and adds the scalar where it has not (a role's schema has it only when a column the role may read is of that type).
 
+## Asynchronous actions
+
+`Action::asynchronous` is Hasura's `kind: asynchronous`: a mutation that answers with an id at once, while the handler is called in the background, and a query field of the same name for the result.
+
+```graphql
+mutation { send_report(month: "2026-01") }   # "4b2f6a55-0b1f-4d8a-9a3e-0d3b7c1f8e11"
+
+query { send_report(id: "4b2f6a55-0b1f-4d8a-9a3e-0d3b7c1f8e11") { id created_at output { url } errors } }
+```
+
+`output` and `errors` are both null until the call is settled. **There is no subscription field**, because a plugin cannot add one to this server: a client has to ask again.
+
+### Setting it up
+
+Calls are kept in a table, `postrust.action_log`, in the schema `postrust-events` uses too. As there, the server never creates it. This crate generates the SQL and you apply it as a migration:
+
+```rust,no_run
+use postrust_actions::sql;
+
+fn main() -> anyhow::Result<()> {
+    // Once, and again after upgrading this crate.
+    println!("{}", sql::install_sql());
+    // What the role in PGRST_DB_URI needs, unless it owns the table.
+    println!("{}", sql::grant_sql("authenticator")?);
+    // Only with `Actions::keep_results_for`.
+    println!("{}", sql::grant_retention_sql("authenticator")?);
+    Ok(())
+}
+```
+
+Grant it to that role alone, and not to the roles your callers are given: whoever can write to the table can have a handler called with a session they made up.
+
+With an asynchronous action among them, `Actions` stops the server from starting when the table is missing or may not be used, and on a host without background work (AWS Lambda). With synchronous ones alone it needs neither.
+
+### What happens to a call
+
+- **It is queued in the mutation's own transaction**, with the writes to your tables beside it. If the mutation fails, on either side of it, nothing was queued and the handler is never called.
+- **It is made at most once**, by one server however many there are. A handler that fails is not called again, as in Hasura.
+- **It may be lost to a crash, and then says so.** When a server stops with a call under way, nobody can tell whether the handler did its work. The call gets an error that says that, 30 seconds after the action's timeout would have been up, rather than being made again (`postrust-events` does deliver again) or staying unsettled for ever, as in Hasura.
+- It is picked up within about a second, and a server has at most 10 calls of one action under way.
+- A call of an action that no server has any more stays `created` in the table.
+
+`errors` is `{"error": ..., "path": "$", "code": ...}`, Hasura's shape for it, with the handler's `extensions` added when there is more in them than a code.
+
+### Who may read a result
+
+An administrator, and a caller of a role the action is open to **whose session variables are all those of the caller that started it**, role included. To anybody else the answer is null, as for an id that never was. So a caller whose token gets another `x-hasura-*` claim can no longer read what it started, and callers with the same session, every anonymous one say, are kept apart only by the id, which is random.
+
+### What is stored
+
+| | |
+|---|---|
+| The arguments, the session variables, the answer or the errors | until the row is deleted |
+| With `forward_client_headers`, the client's headers **that the handler will be sent**, `Authorization` and `Cookie` among them | in plain text, until the call is settled |
+
+A header that is [never sent on](#headers), the admin secret included, is not stored, nor is a configured one. Without `forward_client_headers` no header is. Backups and the write-ahead log keep what was there for as long as you keep them.
+
+Nothing is deleted unless you ask: `Actions::keep_results_for(Duration)` deletes a call that long after it was settled.
+
 ## What a handler is sent, and answers
 
 A `POST` with this body:
@@ -90,7 +149,7 @@ A `POST` with this body:
 }
 ```
 
-`session_variables` is the session this server verified, never what a client says of itself. An argument the client leaves out is left out of `input`, and one given as null is null.
+`session_variables` is the session this server verified, never what a client says of itself. An argument the client leaves out is left out of `input`, and one given as null is null. For an asynchronous action `request_query` is null, as in Hasura.
 
 | The handler answers | The client gets |
 |---|---|
@@ -142,21 +201,21 @@ Nothing is run in another way than it was in Hasura. **Look at `ignored`**, whic
 
 | | |
 |---|---|
-| Read | `name`, `comment`, `type`, `kind: synchronous`, `handler`, `arguments`, `output_type`, `headers`, `forward_client_headers`, `ignored_client_headers`, `timeout`, `permissions`; `scalars`, `enums`, `input_objects`, `objects` |
-| The action is left out and listed | `kind: asynchronous`, `request_transform`, `response_transform` |
+| Read | `name`, `comment`, `type`, `kind`, `handler`, `arguments`, `output_type`, `headers`, `forward_client_headers`, `ignored_client_headers`, `timeout`, `permissions`; `scalars`, `enums`, `input_objects`, `objects` |
+| The action is left out and listed | `request_transform`, `response_transform` |
 | The field is left out and listed | `relationships` on an object type |
-| Read and listed | A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent |
+| Read and listed | `kind: asynchronous`, which has no subscription field here. A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent |
 | Refused | A key that is not known, or a value that cannot be read. Nothing is loaded, and the error names every entry and the key |
 
 A configured `Content-Type` is passed over, since Hasura sends its own in its place.
 
 ## Differences from Hasura
 
-Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `RQL/Types/Action.hs`, `Authentication/Session.hs`).
+Checked against the source of 2.48.1 (`GraphQL/Execute/Action.hs`, `GraphQL/Schema/Action.hs`, `RQL/Types/Action.hs`, `Authentication/Session.hs`).
 
 Not supported:
 
-- Asynchronous actions.
+- The subscription field of an asynchronous action.
 - Request and response transforms.
 - Relationships from an action's answer to a table.
 - Passing on a handler's `Set-Cookie`.
@@ -175,14 +234,27 @@ Different:
 - A mutation selected twice under one name in one operation is refused, because it would be run twice.
 - An enum may be the whole answer.
 
+Different about asynchronous actions:
+
+- **Queued in the mutation's transaction.** Hasura writes to its metadata database, on its own.
+- **A caller with another session gets null** always. Hasura compares the session only for an action whose output type has relationships. For any other, whoever may use the action and has the id is given the result.
+- **An id that does not exist** is answered with null too, and so is another action's. In Hasura the first is an error, and the second is answered.
+- **Fewer headers are stored**: Hasura stores all of the request's, whatever `forward_client_headers` says, and keeps them.
+- **`output` is always nullable** in the schema. Hasura declares it as the action does and answers null all the same.
+- **An action that returns a scalar** has the same `{ id created_at output errors }`. Hasura gives its query field the scalar's type.
+- **The handler's `extensions`** are in `errors`, and a `code` in them is the code. Hasura drops them.
+- A call under way when its server stops becomes an error. Hasura makes it again after an orderly stop, and leaves it `processing` for ever after a crash.
+- The table is `postrust.action_log`, not `hdb_catalog.hdb_action_log`, and what is in Hasura's is not read.
+
 ## Mutations
 
-What a handler does is not part of the database transaction. If an operation writes to your tables and calls an action, and either fails, your rows are rolled back and what the handler did stays done. If the database write came first, its transaction, and the locks it holds, stay open while the handler answers, so keep the timeout of such an action short.
+What the handler of a synchronous action does is not part of the database transaction. If an operation writes to your tables and calls an action, and either fails, your rows are rolled back and what the handler did stays done. If the database write came first, its transaction, and the locks it holds, stay open while the handler answers, so keep the timeout of such an action short.
 
 ## Security
 
 - **Where requests go** is your configuration and nothing else. No part of a query reaches the URL. A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
 - **What a handler may believe**: `session_variables`, if it knows the request is from here. One that anyone else can reach needs a secret to tell them apart, as a configured header.
+- **At rest**: see [what is stored](#what-is-stored) for an asynchronous action.
 - **Logs**: an error never holds the URL or a header's value. The log has the first 1 KiB of an answer that could not be used at all (a 5xx, or no JSON), which may have something of your users in it.
 
 ## Tests
@@ -193,4 +265,4 @@ DATABASE_URL=postgres://postgres:postgres@localhost:55471/postgres \
   cargo test --package postrust-actions -- --include-ignored
 ```
 
-Most need no database. The handlers are servers the tests start themselves.
+The role has to be a superuser. Most need no database. The handlers are servers the tests start themselves.

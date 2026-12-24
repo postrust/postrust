@@ -7,6 +7,11 @@
 //! sends them, and checks what comes back against the type the action
 //! declares.
 //!
+//! An [asynchronous](Action::asynchronous) one answers with an id at once. Its
+//! call is written to a table in the mutation's transaction, made by a
+//! background task, and its result asked for with the id. The table is the
+//! operator's to create, with [`sql`].
+//!
 //! What it does, what it refuses and where it differs from Hasura are in the
 //! crate's README.
 
@@ -18,9 +23,13 @@ mod client;
 mod config;
 mod custom;
 mod headers;
+mod log;
 pub mod metadata;
 mod payload;
 mod plugin;
+mod preflight;
+pub mod sql;
+mod worker;
 
 #[cfg(test)]
 mod tests;

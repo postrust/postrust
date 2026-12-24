@@ -26,6 +26,9 @@ pub enum ActionKind {
     Query,
     /// One that does something.
     Mutation,
+    /// A mutation that answers with an id before the handler is called, and a
+    /// query field of the same name that answers with the result.
+    Asynchronous,
 }
 
 /// Text with `{{NAME}}` in it for what is in the environment, or the name of
@@ -121,6 +124,21 @@ impl Action {
         Self::new(ActionKind::Mutation, name.into(), handler.into())
     }
 
+    /// A field of the mutation root that answers with a `uuid!` at once, and
+    /// has the handler called in the background. A field of the query root of
+    /// the same name takes that as `id` and answers with `id`, `created_at`,
+    /// `output` and `errors`. Hasura's `kind: asynchronous`.
+    ///
+    /// The result can be read by an administrator, and by a caller of a role
+    /// given to [`roles`](Self::roles) whose session variables are all those
+    /// of the caller that started it.
+    ///
+    /// Needs the table of [`crate::sql`], and a host that runs background
+    /// work.
+    pub fn asynchronous(name: impl Into<String>, handler: impl Into<String>) -> Self {
+        Self::new(ActionKind::Asynchronous, name.into(), handler.into())
+    }
+
     pub(crate) fn new(kind: ActionKind, name: String, handler: String) -> Self {
         Action {
             name,
@@ -174,6 +192,9 @@ impl Action {
     /// `Authorization` and `Cookie` among them. Hasura's
     /// `forward_client_headers`. Only for a handler that may act as your
     /// users.
+    ///
+    /// Those of an [`asynchronous`](Self::asynchronous) action are kept in the
+    /// database until its handler was called.
     ///
     /// Not sent on are those about the request itself (`Host`, `Accept`,
     /// `Content-Type` and such) and any `x-hasura-*` header, the admin secret
@@ -408,6 +429,10 @@ pub enum ConfigError {
     /// Actions and types that are each well-formed and do not make a schema.
     #[error("the actions and their types do not make a GraphQL schema: {0}")]
     Schema(String),
+
+    /// A database role that cannot be named in SQL.
+    #[error("{0:?} is not the name of a database role")]
+    InvalidRole(String),
 
     /// The HTTP client could not be made.
     #[error("could not set up the HTTP client for actions: {0}")]

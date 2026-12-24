@@ -712,3 +712,128 @@ fn a_configuration_does_not_show_what_may_be_a_secret() {
     let action = Action::query("a", "http://user:secret@localhost").header("x", "secret");
     assert!(!format!("{action:?}").contains("secret"));
 }
+
+// ---------------------------------------------------- asynchronous actions
+// Their schema and what is refused before the database is asked. The rest is
+// in `tests/asynchronous.rs`.
+
+#[tokio::test]
+async fn an_asynchronous_action_has_an_id_and_a_result() {
+    let gateway = Gateway::with([Action::asynchronous("later", "http://localhost")
+        .argument("n", "Int!")
+        .returns("[Person!]!")
+        .roles(["reader"])]);
+    let fields = "fields { name args { name type { kind ofType { name } } }
+                  type { kind name ofType { kind name } } }";
+    let query = format!(
+        "{{ __schema {{ mutationType {{ {fields} }} queryType {{ {fields} }} }}
+            __type(name: \"later\") {{ {fields} }} }}"
+    );
+    let named = |fields: &Value, name: &str| {
+        let fields = fields["fields"].as_array().unwrap();
+        fields.iter().find(|field| field["name"] == name).cloned()
+    };
+    for role in [ADMIN, Some("reader")] {
+        let asking = Asking {
+            role,
+            ..Asking::default()
+        };
+        let answer = gateway.ask_as(asking, &query).await;
+        let schema = &answer["data"]["__schema"];
+        let call = named(&schema["mutationType"], "later").unwrap();
+        assert_eq!(call["type"]["kind"], "NON_NULL");
+        assert_eq!(call["type"]["ofType"]["name"], "uuid");
+        assert_eq!(call["args"][0]["name"], "n");
+        let result = named(&schema["queryType"], "later").unwrap();
+        assert_eq!(
+            result["type"],
+            json!({"kind": "OBJECT", "name": "later", "ofType": null})
+        );
+        assert_eq!(
+            result["args"],
+            json!([{"name": "id", "type": {"kind": "NON_NULL", "ofType": {"name": "uuid"}}}])
+        );
+        let ty = &answer["data"]["__type"];
+        for (name, kind) in [
+            ("id", "NON_NULL"),
+            ("created_at", "NON_NULL"),
+            ("errors", "SCALAR"),
+            // Nullable, whatever the action declares: there may be none yet.
+            ("output", "LIST"),
+        ] {
+            assert_eq!(named(ty, name).unwrap()["type"]["kind"], kind, "{name}");
+        }
+    }
+    let asking = Asking {
+        role: Some("other"),
+        ..Asking::default()
+    };
+    let answer = gateway
+        .ask_as(asking, "{ __schema { types { name } } }")
+        .await;
+    assert!(!answer.to_string().contains("later"), "{answer}");
+}
+
+#[tokio::test]
+async fn an_asynchronous_action_refuses_before_it_is_queued() {
+    // No permission document, so that everybody sees the fields.
+    let action = Action::asynchronous("later", "http://localhost")
+        .argument("n", "Int")
+        .returns("Int")
+        .roles(["reader"]);
+    let gateway = Gateway::build(&Actions::new([action], []).unwrap(), "{}").unwrap();
+    let id = "4b2f6a55-0b1f-4d8a-9a3e-0d3b7c1f8e11";
+    for role in [None, Some("other")] {
+        for query in [
+            "mutation { later }".to_string(),
+            format!("{{ later(id: \"{id}\") {{ output }} }}"),
+        ] {
+            let asking = Asking {
+                role,
+                ..Asking::default()
+            };
+            let answer = gateway.ask_as(asking, &query).await;
+            assert!(
+                message(&answer).contains("not open to this role"),
+                "{answer}"
+            );
+        }
+    }
+    let answer = gateway.ask("{ later(id: \"x\") { output } }").await;
+    assert!(message(&answer).contains("uuid"), "{answer}");
+    let answer = gateway.ask("mutation { later later }").await;
+    assert!(message(&answer).contains("more than once"), "{answer}");
+}
+
+#[test]
+fn a_type_in_the_way_of_a_result_is_refused() {
+    let action = |name: &str| Action::asynchronous(name, "http://localhost").returns("Int");
+    let object = |name: &str| -> CustomType { ObjectType::new(name).field("a", "Int").into() };
+    for (name, ty) in [("later", "later"), ("later", "uuid"), ("later", "json")] {
+        let refused = Actions::new([action(name)], [object(ty)]).err().unwrap();
+        assert!(
+            matches!(&refused, ConfigError::Type { name, .. } if name == ty),
+            "{refused}"
+        );
+    }
+    assert!(Actions::new([action("uuid")], []).is_err());
+    // Declared as a scalar, it is what is needed.
+    Actions::new([action("later")], [ScalarType::of_tables("uuid").into()]).unwrap();
+}
+
+#[test]
+fn an_error_is_stored_as_hasura_shows_it() {
+    let stored = |extensions: Value| crate::plugin::stored_error("no", extensions.as_object());
+    let plain = json!({"error": "no", "path": "$", "code": "unexpected"});
+    assert_eq!(stored(json!(null)), plain);
+    assert_eq!(stored(json!({})), plain);
+    assert_eq!(
+        stored(json!({"code": "c"})),
+        json!({"error": "no", "path": "$", "code": "c"})
+    );
+    assert_eq!(
+        stored(json!({"code": "c", "left": 0})),
+        json!({"error": "no", "path": "$", "code": "c",
+               "extensions": {"code": "c", "left": 0}})
+    );
+}

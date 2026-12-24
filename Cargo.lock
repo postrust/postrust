@@ -2799,10 +2799,12 @@ dependencies = [
  "anyhow",
  "async-graphql-value",
  "axum",
+ "chrono",
  "indexmap",
  "postrust-auth",
  "postrust-core",
  "postrust-server",
+ "postrust-sql",
  "pretty_assertions",
  "reqwest",
  "serde_json",
@@ -2811,6 +2813,7 @@ dependencies = [
  "tokio",
  "tower 0.5.3",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

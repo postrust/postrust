@@ -53,9 +53,13 @@ releases are described by their tags and the pull requests behind them.
   in code or read from Hasura metadata (`actions`, `custom_types`). Open to
   the roles an action names and to an administrator. The handler's answer is
   checked against the declared type; its refusal reaches the client with its
-  own message and `extensions`. Asynchronous actions, actions with a request
-  or response transform and relationships on custom types are left out and
-  listed, never run in a changed way. See the crate's README for the
+  own message and `extensions`. Asynchronous actions queue a call in the
+  mutation's own transaction (table `postrust.action_log`, applied by the
+  operator), return its id, and are made by a background worker; the result
+  is read through a query field by the session that made the call, or an
+  administrator. There is no subscription field for it. Actions with a
+  request or response transform and relationships on custom types are left
+  out and listed, never run in a changed way. See the crate's README for the
   differences from Hasura.
 - **Plugins: `SchemaExtender::scalar`** names a scalar the schema may have
   already (`uuid`, `timestamptz`), adding it only where it is missing. An

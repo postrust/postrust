@@ -6,7 +6,6 @@
 //! CGI or WSGI) hand their application both under one name: a client's
 //! `x_action_secret` would be read there as the configured header.
 
-use postrust_server::graphql::context::GraphQLContext;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::{BTreeSet, HashSet};
 
@@ -53,20 +52,39 @@ const RENAMED: &[(&str, &str)] = &[
     ("origin", "x-forwarded-origin"),
 ];
 
-/// The `configured` headers and those of `caller`'s own that go on, less the
-/// ones the action ignores. An error names a header and never its value.
+/// The `configured` headers and those of the client's own, `given`, that go
+/// on. As [`passed_on`].
 pub(crate) fn with_clients(
     configured: &HeaderMap,
     ignored: &BTreeSet<String>,
-    caller: &GraphQLContext,
+    given: &[(String, String)],
 ) -> Result<HeaderMap, String> {
     let mut headers = configured.clone();
+    for (name, value) in passed_on(configured, ignored, given)? {
+        // Not `insert`: a request may have several of one name.
+        headers.append(name, value);
+    }
+    Ok(headers)
+}
+
+/// Of the client's headers, `given`, those that go on to the handler: less
+/// what is never sent, what the action ignores, and what is `configured`. An
+/// error names a header and never its value.
+///
+/// What this lets through it lets through again, under the same names. That is
+/// how the headers of an asynchronous action are checked both when they are
+/// stored and when they are sent.
+pub(crate) fn passed_on(
+    configured: &HeaderMap,
+    ignored: &BTreeSet<String>,
+    given: &[(String, String)],
+) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
+    let mut headers = Vec::new();
     let withheld: HashSet<String> = configured
         .keys()
         .map(|name| plain(name.as_str()))
         .chain(ignored.iter().map(|name| plain(name)))
         .collect();
-    let given = caller.client_headers.as_slice();
     let own: HashSet<String> = given.iter().map(|(name, _)| plain(name)).collect();
     for (name, value) in given {
         let mut name = name.as_str();
@@ -90,10 +108,10 @@ pub(crate) fn with_clients(
         if withheld.contains(&known_as) {
             continue;
         }
-        let (name, value) = header(name, value)
-            .ok_or_else(|| format!("the client's header {name:?} cannot be sent on"))?;
-        // Not `insert`: a request may have several of one name.
-        headers.append(name, value);
+        headers.push(
+            header(name, value)
+                .ok_or_else(|| format!("the client's header {name:?} cannot be sent on"))?,
+        );
     }
     Ok(headers)
 }
@@ -120,29 +138,28 @@ fn header(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
-    use std::sync::Arc;
 
     fn sent(client: &[(&str, &str)], configured: &[(&str, &str)], ignored: &[&str]) -> Vec<String> {
-        let caller = GraphQLContext::new(
-            sqlx::PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/nowhere").unwrap(),
-            Default::default(),
-            postrust_auth::AuthResult {
-                role: "web_anon".to_string(),
-                claims: Default::default(),
-            },
-        )
-        .with_client_headers(Arc::new(
-            client
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
-        ));
-        let configured = configured
+        let given: Vec<_> = client
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let configured: HeaderMap = configured
             .iter()
             .map(|(name, value)| header(name, value).unwrap())
             .collect();
         let ignored = ignored.iter().map(|name| name.to_string()).collect();
-        let headers = with_clients(&configured, &ignored, &caller).unwrap();
+        let headers = with_clients(&configured, &ignored, &given).unwrap();
+        // Stored in between, they come out the same.
+        let stored: Vec<_> = passed_on(&configured, &ignored, &given)
+            .unwrap()
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            with_clients(&configured, &ignored, &stored).unwrap(),
+            headers
+        );
         let mut sent: Vec<String> = headers
             .iter()
             .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
@@ -151,8 +168,8 @@ mod tests {
         sent
     }
 
-    #[tokio::test]
-    async fn credentials_go_on_and_what_is_about_the_request_does_not() {
+    #[test]
+    fn credentials_go_on_and_what_is_about_the_request_does_not() {
         let mut client = vec![
             ("authorization", "Bearer a"),
             ("cookie", "b=1"),
@@ -185,8 +202,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_configured_header_replaces_and_an_ignored_one_is_dropped() {
+    #[test]
+    fn a_configured_header_replaces_and_an_ignored_one_is_dropped() {
         let client = [("X_Secret", "theirs"), ("x-secret", "t"), ("cookie", "b")];
         assert_eq!(
             sent(&client, &[("x-secret", "ours")], &["Cookie"]),

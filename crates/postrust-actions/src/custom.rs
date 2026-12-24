@@ -12,6 +12,9 @@ const BUILT_IN: &[&str] = &["Int", "Float", "String", "Boolean", "ID"];
 /// there, and registering it would be a clash.
 const ALWAYS_THERE: &str = "JSON";
 
+/// The scalar an asynchronous action's id is of.
+pub(crate) const RESULT_ID: &str = "uuid";
+
 /// How deep lists may nest in a type string. Reading one calls itself, and the
 /// text may come out of a file.
 const MAX_LISTS: usize = 8;
@@ -339,6 +342,69 @@ impl Types {
             }
         }
         Ok(types)
+    }
+
+    /// Add what the query field of the asynchronous action `action` answers
+    /// with, an object of the action's own name as in Hasura.
+    ///
+    /// `output` loses its outermost `!`, which it keeps in Hasura's schema:
+    /// there is no output until the handler has answered.
+    pub(crate) fn add_result(&mut self, action: &str, output: &TypeRef) -> Result<(), ConfigError> {
+        let refused = |name: &str, reason: String| ConfigError::Type {
+            name: name.to_string(),
+            reason,
+        };
+        for name in [RESULT_ID, "timestamptz", "json"] {
+            let scalar = || TypeDef {
+                kind: Kind::Scalar { of_tables: true },
+                description: None,
+            };
+            let def = self.0.entry(name.to_string()).or_insert_with(scalar);
+            if !matches!(def.kind, Kind::Scalar { .. }) {
+                return Err(refused(
+                    name,
+                    format!("asynchronous action {action:?} needs the scalar of that name"),
+                ));
+            }
+        }
+        let output = match output {
+            TypeRef::NonNull(ty) => ty.as_ref().clone(),
+            ty => ty.clone(),
+        };
+        let field = |name: &str, ty: TypeRef, description: &str| {
+            let description = Some(description.to_string());
+            (name.to_string(), FieldDef { ty, description })
+        };
+        let fields = Fields::from_iter([
+            field(
+                "id",
+                TypeRef::named_nn(RESULT_ID),
+                "the unique id of an action",
+            ),
+            field(
+                "created_at",
+                TypeRef::named_nn("timestamptz"),
+                "the time at which this action was created",
+            ),
+            field(
+                "errors",
+                TypeRef::named("json"),
+                "errors related to the invocation",
+            ),
+            field("output", output, "the output fields of this action"),
+        ]);
+        let def = TypeDef {
+            kind: Kind::Object(fields),
+            description: Some(format!("fields of action: {action:?}")),
+        };
+        match self.0.insert(action.to_string(), def) {
+            None => Ok(()),
+            Some(_) => Err(refused(
+                action,
+                "an asynchronous action has its name, and so has the type of its result"
+                    .to_string(),
+            )),
+        }
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&TypeDef> {

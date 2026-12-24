@@ -141,7 +141,7 @@ async fn the_server_serves_the_actions_of_a_metadata_export() {
         "actions": [
             action("make", json!({"type": "mutation"})),
             action("find", json!({"type": "query"})),
-            action("later", json!({"kind": "asynchronous"})),
+            action("later", json!({"request_transform": {"version": 2}})),
         ],
         "custom_types": {"objects": [{
             "name": "Made", "fields": [{"name": "id", "type": "ID!"}]}]}

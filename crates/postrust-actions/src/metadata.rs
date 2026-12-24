@@ -9,7 +9,7 @@
 //!
 //! | what is found | what happens |
 //! |---|---|
-//! | an action of the kind `asynchronous` | the action is left out and listed |
+//! | an action of the kind `asynchronous` | it is read, and listed because it has no subscription field |
 //! | `request_transform`, `response_transform` | the action is left out and listed: its handler would be sent, or would answer, something else |
 //! | `relationships` on an object type | the relationship's field is left out and listed |
 //! | a type that is not declared | taken to be a column type of the tables, and listed |
@@ -100,10 +100,6 @@ const MALFORMED: &str = "is missing or malformed";
 
 /// Why an action is left out, by its key.
 const NOT_SERVED: &[(&str, &str)] = &[
-    (
-        "definition.kind",
-        "the action is left out: asynchronous actions are not supported",
-    ),
     (
         "definition.request_transform",
         "the action is left out: its handler would be sent something else",
@@ -227,6 +223,14 @@ impl Action {
             }
             match action(entry, &mut named) {
                 Ok((action, forwards_less)) => {
+                    if action.kind == ActionKind::Asynchronous {
+                        read.ignored.push(IgnoredSetting {
+                            entry: label.clone(),
+                            key: "definition.kind".to_string(),
+                            effect: "it has no subscription field: a client has to ask its query \
+                                     field for the result",
+                        });
+                    }
                     read.actions.push(action);
                     if forwards_less {
                         read.ignored.push(IgnoredSetting {
@@ -307,14 +311,9 @@ fn not_served(entry: &Object) -> Vec<(&'static str, &'static str)> {
     let Some(definition) = entry.get("definition").and_then(Value::as_object) else {
         return Vec::new();
     };
-    // A query has no kind in Hasura, which passes over one it finds.
-    let is_query = definition.get("type").and_then(Value::as_str) == Some("query");
     NOT_SERVED
         .iter()
         .filter(|(key, _)| match key.strip_prefix("definition.") {
-            Some("kind") => {
-                !is_query && definition.get("kind").and_then(Value::as_str) == Some("asynchronous")
-            }
             Some(key) => definition.get(key).is_some_and(|value| !value.is_null()),
             None => false,
         })
@@ -346,18 +345,15 @@ fn action(entry: &Object, named: &mut BTreeSet<String>) -> Result<(Action, bool)
     ];
     only(definition, WITHIN, &known)?;
     let kind = match text(definition, WITHIN, "type")? {
-        None | Some("mutation") => ActionKind::Mutation,
+        None | Some("mutation") => match text(definition, WITHIN, "kind")? {
+            None | Some("synchronous") => ActionKind::Mutation,
+            Some("asynchronous") => ActionKind::Asynchronous,
+            Some(_) => return Err(malformed("definition.kind")),
+        },
+        // A query has no kind in Hasura, which passes over one it finds.
         Some("query") => ActionKind::Query,
         Some(_) => return Err(malformed("definition.type")),
     };
-    if kind == ActionKind::Mutation
-        && !matches!(
-            text(definition, WITHIN, "kind")?,
-            None | Some("synchronous")
-        )
-    {
-        return Err(malformed("definition.kind"));
-    }
     let handler = needed(definition, WITHIN, "handler")?;
     let output = needed(definition, WITHIN, "output_type")?;
     note(output, "definition.output_type", named)?;
@@ -689,9 +685,22 @@ mod tests {
     }
 
     #[test]
+    fn an_asynchronous_action_is_read_and_its_subscription_missed() {
+        let read = read(json!({"actions": [
+            entry("later", json!({"type": "mutation", "kind": "asynchronous"})),
+        ]}));
+        assert_eq!(read.actions[0].kind, ActionKind::Asynchronous);
+        let ignored = ignored(&read);
+        assert_eq!(ignored.len(), 1, "{ignored:#?}");
+        assert!(ignored[0].starts_with("action \"later\": definition.kind: it has no subscription"));
+        Actions::new(read.actions, read.types).unwrap();
+    }
+
+    #[test]
     fn what_would_run_in_another_way_is_left_out_and_named() {
         let read = read(json!({"actions": [
-            entry("later", json!({"kind": "asynchronous"})),
+            entry("later", json!({"kind": "asynchronous",
+                                  "request_transform": {"version": 2}})),
             entry("both", json!({"request_transform": {"version": 2},
                                  "response_transform": {"version": 2}})),
             entry("plain", json!({"output_type": "User"})),
@@ -706,7 +715,7 @@ mod tests {
         assert_eq!(ignored.len(), 4, "{ignored:#?}");
         for (at, start) in [
             "custom type \"User\": the relationship \"orders\": ",
-            "action \"later\": definition.kind: ",
+            "action \"later\": definition.request_transform: ",
             "action \"both\": definition.request_transform: ",
             "action \"both\": definition.response_transform: ",
         ]

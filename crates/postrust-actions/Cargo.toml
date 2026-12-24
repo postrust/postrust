@@ -15,6 +15,8 @@ publish = false
 postrust-server = { workspace = true, features = ["graphql"] }
 # What an administrator is called.
 postrust-auth.workspace = true
+# Identifier quoting for the generated DDL.
+postrust-sql.workspace = true
 # The query as it was written has variables in it, and async-graphql re-exports
 # only the value type that cannot. The same major version it uses itself.
 async-graphql-value = "7"
@@ -23,12 +25,17 @@ indexmap.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
+# The log of asynchronous actions, and the task that works it off.
+sqlx.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+uuid.workspace = true
+chrono.workspace = true
+# What `Plugin::init` returns.
+anyhow.workspace = true
 
 [dev-dependencies]
 postrust-core.workspace = true
 pretty_assertions.workspace = true
 axum.workspace = true
 tower.workspace = true
-sqlx.workspace = true
 tokio = { workspace = true, features = ["full"] }
-anyhow.workspace = true
