@@ -191,8 +191,10 @@ services:
     environment:
       <<: *postrust-env
       DATABASE_URL: postgres://authenticator:${AUTHENTICATOR_PASSWORD}@db:5432/app_nhost
-      # Every request, signed in or not: see db/nhost.sql.
-      PGRST_DB_ANON_ROLE: nhost_request
+      PGRST_DB_ANON_ROLE: anon
+      # Nhost Auth's tokens have no `role` claim. Their Hasura default role
+      # (AUTH_USER_DEFAULT_ROLE above) is the database role: `user`.
+      PGRST_JWT_ROLE_CLAIM_KEY: '."https://hasura.io/jwt/claims"."x-hasura-default-role"'
       PGRST_JWT_JWKS_URL: http://127.0.0.1:4000/.well-known/jwks.json
       PGRST_JWT_ISS: http://localhost:55585
       PGRST_JWT_AUD: postrust

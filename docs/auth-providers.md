@@ -103,19 +103,20 @@ database login must be able to become every role a token may name
 (`GRANT anon, authenticated TO authenticator`); see
 [Authentication](./authentication.md#the-role-postrust-connects-as).
 
-If GraphQL is to serve a table, grant privileges on the whole table and not on
-columns. GraphQL reads `SELECT *`, which PostgreSQL refuses to a role with
-column grants only, and it offers no insert or update for a table where only
-columns were granted. Restrict columns in the permission document. REST works
-with column grants.
+Privileges may be granted on columns, as in `GRANT SELECT (id, body)`, and hold
+on both APIs. GraphQL shows a role the columns it was granted, narrowed further
+by the permission document. The grants have to cover the columns that document
+uses without showing them: those in a `filter`, and those `set` writes. Over
+REST, a role with column grants has to name its columns: `GET /notes` asks for
+all of them and is refused, and `GET /notes?select=id,body` is not.
 
 ## Nhost Auth (hasura-auth)
 
 The image is `nhost/auth`; it was `nhost/hasura-auth` until October 2025.
 Checked with 0.55.0, with the settings in
-`examples/auth-bridge`. Taking the database role from the token, `PGRST_JWT_TYP`
-and `HASURA_GRAPHQL_JWT_SECRET` have been tested with tokens of the shape it
-issues, and not against the service itself.
+`examples/auth-bridge`, which take the database role from the token.
+`PGRST_JWT_TYP` and `HASURA_GRAPHQL_JWT_SECRET` have been tested with tokens of
+the shape it issues, and not against the service itself.
 
 **What it issues.** RS256, RS384 or RS512, or HS256, HS384 or HS512, as
 `HASURA_GRAPHQL_JWT_SECRET` says. The user's id is in `sub`, and the Hasura
@@ -131,7 +132,9 @@ but the default role can serve as one.
 PGRST_JWT_JWKS_URL="https://auth.example.com/.well-known/jwks.json"
 PGRST_JWT_ISS="https://auth.example.com"    # AUTH_SERVER_URL, or `issuer` in the provider's JWT secret
 PGRST_JWT_AUD="postrust"                    # AUTH_JWT_AUDIENCE
-PGRST_DB_ANON_ROLE="nhost_request"
+PGRST_DB_ANON_ROLE="anon"
+# Signed in: the Hasura default role is the database role. See below.
+PGRST_JWT_ROLE_CLAIM_KEY='."https://hasura.io/jwt/claims"."x-hasura-default-role"'
 ```
 
 Or the provider's `HASURA_GRAPHQL_JWT_SECRET`, in place of the first three. Leave
@@ -150,13 +153,8 @@ verifies HS256 only; for HS384 or HS512 write the key as a JWK,
   permission document applies as it does in Hasura.
 - Database role, on both APIs: there are two ways.
 
-  *From the token.* Take the Hasura default role as the database role:
-
-  ```bash
-  PGRST_JWT_ROLE_CLAIM_KEY='."https://hasura.io/jwt/claims"."x-hasura-default-role"'
-  ```
-
-  Signed-in users are then a role apart from `PGRST_DB_ANON_ROLE`, with grants
+  *From the token*, with the `PGRST_JWT_ROLE_CLAIM_KEY` above, as the example
+  does. Signed-in users are then a role apart from `PGRST_DB_ANON_ROLE`, with grants
   and policies of its own. Every default role the provider may issue has to
   exist in the database, and be one Postrust's login can become; the provider's
   default is `user`, which SQL needs quoted:

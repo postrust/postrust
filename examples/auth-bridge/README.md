@@ -111,9 +111,16 @@ curl -s "$API/v1/graphql" -H 'Content-Type: application/json' \
 {"data":{"notes":[{"body":"welcome"}]}}
 ```
 
-Only the public note. Over GraphQL the `owner` column does not exist for an
-anonymous caller; over REST it does, because the permission document governs
-GraphQL only.
+Only the public note, and not whose it is: the database role `anon` is granted
+the columns `id`, `body` and `is_public`, which holds on both APIs. Over GraphQL
+the `owner` column does not exist for an anonymous caller. Over REST, asking for
+it is refused with a 401, and so is `$API/api/notes` without a `select=`, which
+asks for every column. The body says only `Database error`; PostgreSQL's own
+words (`permission denied for table notes`) are in Postrust's log.
+
+`is_public` is granted because the permission document filters on it. GraphQL
+does not show it, since the document does not list it; over REST, which does not
+read the document, anyone may select it.
 
 ### 4. Ask for another role (Keycloak)
 
@@ -130,13 +137,48 @@ curl -s "$API/v1/graphql" -H "Authorization: Bearer $TOKEN" -H 'X-Hasura-Role: e
 With alice's token the same request is refused: `Your requested role is not in
 allowed roles`.
 
+### 5. What a signed-in user may write
+
+The signed-in role is granted `INSERT (body, owner)`, so nobody can publish a
+note. With alice's token again:
+
+```bash
+curl -s "$API/api/notes" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"body":"look","is_public":true}'
+```
+
+is refused with a 403. `owner` is granted because
+the permission document sets it on a GraphQL insert. Naming somebody else there
+over REST is refused by the row-level security policy.
+
+## The database role
+
+A request without a token runs as `anon`. Keycloak and GoTrue put
+`"role": "authenticated"` in their tokens, which Postrust reads without being
+told. Nhost Auth has no such claim, so that profile takes the database role from
+the Hasura claims:
+
+```yaml
+PGRST_JWT_ROLE_CLAIM_KEY: '."https://hasura.io/jwt/claims"."x-hasura-default-role"'
+```
+
+That is `user`, Nhost Auth's `AUTH_USER_DEFAULT_ROLE`, so there is a database
+role of that name. `db/schema.sql` gives it the grants and policies that
+`authenticated` has in the other two databases.
+
+No profile uses `HASURA_GRAPHQL_JWT_SECRET` for Postrust, which can also read
+it. With a `jwk_url` it says the same as the three `PGRST_JWT_*` settings here,
+and with Nhost Auth's `key` it would need a second copy without the private
+`signing_key`, and would not follow a change of key.
+
 ## What is where
 
 | File | |
 |---|---|
 | `docker-compose.yml` | The services, and every Postrust setting |
+| `db/init.sql` | The database roles, and a database for each provider |
 | `db/schema.sql` | The table, its row-level security policies and grants |
-| `db/gotrue.sql`, `db/nhost.sql` | The database role each provider logs in as, and what it needs |
+| `db/gotrue.sql`, `db/nhost.sql` | The login each provider uses, and what it needs |
 | `metadata.json` | GraphQL permissions for `anonymous`, `user` and `editor` |
 | `keycloak/realm.json` | The realm: a client, its claim mappers, two users |
 | `hasura-stub.conf` | Answers the calls Nhost Auth makes to Hasura when it starts |

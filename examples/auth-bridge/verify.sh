@@ -127,8 +127,20 @@ check "GraphQL: anonymous sees public notes only" '{"data":{"notes":[{"body":"we
     "$(gql '' '{ notes { body } }')"
 contains "GraphQL: anonymous has no owner column" "'owner' not found in type: 'notes'" \
     "$(gql '' '{ notes { owner } }')"
+check "REST: anonymous may not read the owner column" 401 \
+    "$(rest '' 'notes?select=id,owner' -o /dev/null -w '%{http_code}')"
+check "REST: anonymous has to name the columns" 401 "$(rest '' notes -o /dev/null -w '%{http_code}')"
 check "REST: anonymous cannot write" 401 \
     "$(rest '' notes -H 'Content-Type: application/json' -d '{"body":"x"}' -o /dev/null -w '%{http_code}')"
+
+# --- What a signed-in user may not write --------------------------------------
+check "REST: alice may not publish a note" 403 \
+    "$(rest "$ALICE" notes -H 'Content-Type: application/json' -d '{"body":"x","is_public":true}' \
+        -o /dev/null -w '%{http_code}')"
+check "REST: alice may not write a note as somebody else" 403 \
+    "$(rest "$ALICE" notes -H 'Content-Type: application/json' \
+        -d '{"body":"x","owner":"00000000-0000-0000-0000-000000000000"}' \
+        -o /dev/null -w '%{http_code}')"
 
 # --- What a caller cannot claim -----------------------------------------------
 check "GraphQL: X-Hasura-User-Id beside a token is ignored" '{"data":{"notes":[{"body":"from alice"}]}}' \

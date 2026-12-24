@@ -11,14 +11,18 @@ CREATE ROLE authenticator LOGIN NOINHERIT PASSWORD :'authenticator_password';
 
 -- What requests run as.
 CREATE ROLE anon NOLOGIN;            -- no token
-CREATE ROLE authenticated NOLOGIN;   -- a token whose `role` claim says so
-CREATE ROLE nhost_request NOLOGIN;   -- every request behind Nhost Auth, whose
-                                     -- tokens name no database role
-GRANT anon, authenticated, nhost_request TO authenticator;
+CREATE ROLE authenticated NOLOGIN;   -- signed in with Keycloak or GoTrue, whose
+                                     -- tokens say so in their `role` claim
+CREATE ROLE "user" NOLOGIN;          -- signed in with Nhost Auth, whose tokens
+                                     -- have it as the Hasura default role
+GRANT anon, authenticated, "user" TO authenticator;
 
 CREATE DATABASE app_keycloak;
 CREATE DATABASE app_gotrue;
 CREATE DATABASE app_nhost;
+
+-- schema.sql gives the signed-in role its grants and policies. This is its name.
+\set signed_in authenticated
 
 \connect app_keycloak
 \ir /sql/schema.sql
@@ -27,6 +31,7 @@ CREATE DATABASE app_nhost;
 \ir /sql/schema.sql
 \ir /sql/gotrue.sql
 
+\set signed_in user
 \connect app_nhost
 \ir /sql/schema.sql
 \ir /sql/nhost.sql
