@@ -269,9 +269,38 @@ impl TableField {
     }
 }
 
+/// The values of the columns a [`SchemaExtender::rows_field`] is joined on,
+/// for the object being resolved: one for each column, in their order.
+/// `None`, or a null among them, joins to nothing, and the table is not asked.
+pub type RowsKey = Arc<
+    dyn for<'a> Fn(&ResolverContext<'a>) -> Result<Option<Vec<serde_json::Value>>, String>
+        + Send
+        + Sync,
+>;
+
+/// How to read a table's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rows {
+    /// At most one row: a nullable object.
+    One,
+    /// Every row that matches: a list, with the arguments a table's own list
+    /// field takes (`where`, `order_by`, `limit`, `offset`, `distinct_on`).
+    Many,
+}
+
+/// Makes the field [`SchemaExtender::rows_field`] asks for, from the schema
+/// being built.
+pub(crate) type RowsLookup = Arc<
+    dyn Fn(&str, &str, &str, Rows, &[String], RowsKey) -> Result<Option<Field>, String>
+        + Send
+        + Sync,
+>;
+
 /// What an extension adds, gathered before any of it is applied.
 #[derive(Default)]
 pub struct SchemaExtender {
+    pub(crate) rows: Option<RowsLookup>,
     pub(crate) query: Vec<RootField>,
     pub(crate) mutation: Vec<RootField>,
     pub(crate) subscription: Vec<SubscriptionRootField>,
@@ -312,6 +341,37 @@ impl SchemaExtender {
         let ty = ty.into();
         self.types.push((type_name(&ty), ty));
         self
+    }
+
+    /// A field for one of the extension's own object types that is answered
+    /// with rows of a table: those whose `columns` equal what `key` gives for
+    /// the object. It is how an action's answer, or another server's, is
+    /// joined to the database.
+    ///
+    /// The rows are read as the table's own list field reads them, for
+    /// whoever is asking: the role's row filter and row limit apply, the
+    /// selection may name only what the role may read, and relationships and
+    /// arguments work as they do there. One query is made for each object the
+    /// field is resolved on.
+    ///
+    /// `Ok(None)` where the schema being built has no rows of the table to
+    /// give: a role that may not read it, or may not read one of `columns`,
+    /// since a join on a column is a way of reading it. The extension then
+    /// leaves the field out. An error where nobody could ever be answered:
+    /// no such table, or no such column.
+    pub fn rows_field(
+        &self,
+        schema: &str,
+        table: &str,
+        name: &str,
+        rows: Rows,
+        columns: &[String],
+        key: RowsKey,
+    ) -> Result<Option<Field>, String> {
+        match &self.rows {
+            Some(lookup) => lookup(schema, table, name, rows, columns, key),
+            None => Err("this schema's tables cannot be read from here".to_string()),
+        }
     }
 
     /// A scalar the added fields name, which the schema may have already:
@@ -402,11 +462,15 @@ pub(crate) fn gather(
     extensions: &[Arc<dyn SchemaExtension>],
     scope: Scope<'_>,
     mut taken: Taken,
+    rows: RowsLookup,
 ) -> Result<SchemaExtender, String> {
     let mut all = SchemaExtender::default();
     for extension in extensions {
         let name = extension.name();
-        let mut added = SchemaExtender::default();
+        let mut added = SchemaExtender {
+            rows: Some(Arc::clone(&rows)),
+            ..SchemaExtender::default()
+        };
         extension
             .extend(scope, &mut added)
             .map_err(|e| format!("extension \"{name}\": {e}"))?;

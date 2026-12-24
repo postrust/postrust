@@ -26,7 +26,8 @@ pub mod role;
 // Re-exports
 pub use error::GraphQLError;
 pub use extension::{
-    ParentRow, RootField, SchemaExtender, SchemaExtension, Scope, SubscriptionRootField, TableField,
+    ParentRow, RootField, Rows, RowsKey, SchemaExtender, SchemaExtension, Scope,
+    SubscriptionRootField, TableField,
 };
 
 /// The GraphQL library the schema is built with, for whoever writes a

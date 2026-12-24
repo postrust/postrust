@@ -52,6 +52,72 @@ pub struct ObjectType {
     pub(crate) name: String,
     pub(crate) description: Option<String>,
     pub(crate) fields: Vec<Written>,
+    pub(crate) relationships: Vec<TableRelationship>,
+}
+
+/// A field of an [`ObjectType`] answered with rows of a table: those whose
+/// columns equal fields of the object. Hasura's `relationships` on a custom
+/// type.
+///
+/// The rows are read as the table's own list field reads them for whoever is
+/// asking, so a role is answered what its permissions on the table allow and
+/// no more. A role that may not read the table, or one of the columns joined
+/// on, does not have the field. One query is made for each object.
+///
+/// ```
+/// use postrust_actions::{ObjectType, TableRelationship};
+///
+/// let session = ObjectType::new("Session")
+///     .field("token", "String!")
+///     .field("user_id", "Int!")
+///     .relationship(TableRelationship::object("user", "public", "users").on("user_id", "id"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TableRelationship {
+    pub(crate) name: String,
+    pub(crate) many: bool,
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    /// A field of the object, and the column it equals.
+    pub(crate) on: Vec<(String, String)>,
+}
+
+impl TableRelationship {
+    /// At most one row of `schema.table`, as a field called `name`.
+    pub fn object(
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table: impl Into<String>,
+    ) -> Self {
+        TableRelationship {
+            name: name.into(),
+            many: false,
+            schema: schema.into(),
+            table: table.into(),
+            on: Vec::new(),
+        }
+    }
+
+    /// Every matching row of `schema.table`, as a list field called `name`
+    /// with the arguments the table's own list field takes.
+    pub fn array(
+        name: impl Into<String>,
+        schema: impl Into<String>,
+        table: impl Into<String>,
+    ) -> Self {
+        TableRelationship {
+            many: true,
+            ..Self::object(name, schema, table)
+        }
+    }
+
+    /// Join where the object's `field` equals the table's `column`. At least
+    /// one is needed.
+    pub fn on(mut self, field: impl Into<String>, column: impl Into<String>) -> Self {
+        self.on.push((field.into(), column.into()));
+        self
+    }
 }
 
 impl ObjectType {
@@ -61,6 +127,7 @@ impl ObjectType {
             name: name.into(),
             description: None,
             fields: Vec::new(),
+            relationships: Vec::new(),
         }
     }
 
@@ -68,6 +135,12 @@ impl ObjectType {
     /// enum or another object.
     pub fn field(mut self, name: impl Into<String>, ty: impl Into<String>) -> Self {
         self.fields.push(Written::new(name, ty));
+        self
+    }
+
+    /// Add a field answered with rows of a table.
+    pub fn relationship(mut self, relationship: TableRelationship) -> Self {
+        self.relationships.push(relationship);
         self
     }
 
@@ -265,6 +338,8 @@ pub(crate) enum Kind {
 pub(crate) struct TypeDef {
     pub(crate) kind: Kind,
     pub(crate) description: Option<String>,
+    /// Of an object alone.
+    pub(crate) relationships: Vec<TableRelationship>,
 }
 
 /// Which side of an action a type is used on.
@@ -293,11 +368,45 @@ impl Types {
             if is_built_in(&name) {
                 return Err(refused("GraphQL has a type of that name".to_string()));
             }
+            let mut relationships = Vec::new();
             let (kind, description) = match ty {
-                CustomType::Object(ty) => (
-                    Kind::Object(fields("field", ty.fields).map_err(refused)?),
-                    ty.description,
-                ),
+                CustomType::Object(ty) => {
+                    let fields = fields("field", ty.fields).map_err(refused)?;
+                    for relationship in &ty.relationships {
+                        let wrong = |reason: &str| {
+                            refused(format!(
+                                "the relationship {:?}: {reason}",
+                                relationship.name
+                            ))
+                        };
+                        if !is_declarable(&relationship.name) {
+                            return Err(wrong("it does not have a valid name"));
+                        }
+                        let taken = fields.contains_key(&relationship.name)
+                            || relationships
+                                .iter()
+                                .any(|other: &TableRelationship| other.name == relationship.name);
+                        if taken {
+                            return Err(wrong("the type has a field of that name"));
+                        }
+                        // Joined on nothing, it would be every row.
+                        if relationship.on.is_empty() {
+                            return Err(wrong("it is joined on no field"));
+                        }
+                        if let Some((field, _)) = relationship
+                            .on
+                            .iter()
+                            .find(|(field, _)| !fields.contains_key(field))
+                        {
+                            return Err(refused(format!(
+                                "the relationship {:?}: the type has no field {field:?} to join on",
+                                relationship.name
+                            )));
+                        }
+                        relationships.push(relationship.clone());
+                    }
+                    (Kind::Object(fields), ty.description)
+                }
                 CustomType::Input(ty) => (
                     Kind::Input(fields("field", ty.fields).map_err(refused)?),
                     ty.description,
@@ -321,7 +430,11 @@ impl Types {
             if is_empty {
                 return Err(refused("there is nothing in it".to_string()));
             }
-            let def = TypeDef { kind, description };
+            let def = TypeDef {
+                kind,
+                description,
+                relationships,
+            };
             if types.0.insert(name.clone(), def).is_some() {
                 return Err(ConfigError::DuplicateType(name));
             }
@@ -358,6 +471,7 @@ impl Types {
             let scalar = || TypeDef {
                 kind: Kind::Scalar { of_tables: true },
                 description: None,
+                relationships: Vec::new(),
             };
             let def = self.0.entry(name.to_string()).or_insert_with(scalar);
             if !matches!(def.kind, Kind::Scalar { .. }) {
@@ -396,6 +510,7 @@ impl Types {
         let def = TypeDef {
             kind: Kind::Object(fields),
             description: Some(format!("fields of action: {action:?}")),
+            relationships: Vec::new(),
         };
         match self.0.insert(action.to_string(), def) {
             None => Ok(()),

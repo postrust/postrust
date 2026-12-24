@@ -268,6 +268,34 @@ read what it yields; a stream that outlives a decision about access has to
 make it again at each look. A stream cannot yield null for an object type;
 end it instead.
 
+#### A field answered with a table's rows
+
+`SchemaExtender::rows_field` makes a field for one of the plugin's own object
+types that is answered with rows of a table: those whose columns equal the
+values a closure gives for the object being resolved. It is how an answer
+that came from somewhere else is joined to the database.
+
+```rust
+let key: RowsKey = Arc::new(|ctx| {
+    Ok(ctx.parent_value.try_downcast_ref::<serde_json::Value>().ok()
+        .map(|parent| vec![parent["user_id"].clone()]))
+});
+if let Some(field) =
+    schema.rows_field("public", "users", "user", Rows::One, &["id".to_string()], key)?
+{
+    object = object.field(field);
+}
+```
+
+The rows are read by the table's own list reader as whoever is asking, with
+the join as one more condition: the role's row filter and limit apply, the
+selection may name only what the role may read, and `Rows::Many` takes the
+arguments the table's list field takes. It returns `None` where the schema
+being built has no such rows to give -- a role that may not read the table or
+a column of the join -- and the plugin leaves the field out. A table or column
+that does not exist is an error, and stops the start. A null in the key joins
+to nothing without asking the database. One query is made per object.
+
 #### A field on a table's rows
 
 `SchemaExtender::table_field` adds a field to the type of a table's rows,

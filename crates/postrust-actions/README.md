@@ -77,6 +77,24 @@ mutation { place_order(items: [{sku: "a1", count: 2}]) { id total } }
 
 **A scalar that a column is of** (`uuid`, `timestamptz`, `jsonb`) is in the schema already, so it is declared with `ScalarType::of_tables("uuid")`, which uses the schema's own where it has one and adds the scalar where it has not (a role's schema has it only when a column the role may read is of that type).
 
+### Relationships to tables
+
+An object type can have a field answered with rows of a table, joined where fields of the handler's answer equal columns: Hasura's `relationships` on a custom type.
+
+```rust
+use postrust_actions::{ObjectType, TableRelationship};
+
+let session = ObjectType::new("Session")
+    .field("token", "String!")
+    .field("user_id", "Int!")
+    .relationship(TableRelationship::object("user", "public", "users").on("user_id", "id"))
+    .relationship(TableRelationship::array("orders", "public", "orders").on("user_id", "user_id"));
+```
+
+The rows are read as the table's own list field reads them, for whoever is asking: the role's row filter and limit apply, an array relationship takes `where`, `order_by`, `limit`, `offset` and `distinct_on`, and the table's own relationships can be selected beyond it. A role that may not read the table, or a column joined on, does not have the field and keeps the rest of the type. A null in a field joined on joins to nothing. The fields joined on need not be selected, but the handler has to answer them.
+
+One query is made for each object the field is selected on, so a relationship under an action that answers a long list is that many queries. In a mutation the rows are read outside the mutation's transaction.
+
 ## Asynchronous actions
 
 `Action::asynchronous` is Hasura's `kind: asynchronous`: a mutation that answers with an id at once, while the handler is called in the background, and a query field of the same name for the result.
@@ -203,7 +221,7 @@ Nothing is run in another way than it was in Hasura. **Look at `ignored`**, whic
 |---|---|
 | Read | `name`, `comment`, `type`, `kind`, `handler`, `arguments`, `output_type`, `headers`, `forward_client_headers`, `ignored_client_headers`, `timeout`, `permissions`; `scalars`, `enums`, `input_objects`, `objects` |
 | The action is left out and listed | `request_transform`, `response_transform` |
-| The field is left out and listed | `relationships` on an object type |
+| Refused | A relationship on an object type to a table of a source other than `default` |
 | Read and listed | A type that is not declared, which in Hasura is a column type: it becomes a `ScalarType::of_tables`, with what is said of that [above](#types). An `ignored_client_headers` that leaves out some of Hasura's own list: those are still not sent |
 | Refused | A key that is not known, or a value that cannot be read. Nothing is loaded, and the error names every entry and the key |
 

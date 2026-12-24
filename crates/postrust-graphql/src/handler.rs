@@ -605,6 +605,161 @@ fn leaf_scalar_name(graphql_type: &crate::types::GraphQLType) -> String {
     }
 }
 
+/// What makes an extension's [`rows_field`](crate::extension::SchemaExtender::rows_field):
+/// a field of the table's row type, answered by the table's own list reader
+/// with one more condition on it.
+fn rows_lookup(
+    generated: &GeneratedSchema,
+    max_rows: Option<i64>,
+    names: Arc<crate::names::NameOverrides>,
+    role: Option<&str>,
+) -> crate::extension::RowsLookup {
+    use crate::extension::Rows;
+
+    /// What is known of one table that has rows to give in this schema.
+    struct Readable {
+        spec: Arc<QueryFieldSpec>,
+        /// The row type, and the name its argument types are made from.
+        row_type: String,
+        local_type_name: String,
+        /// The columns this schema lets be read, each with the name it is
+        /// exposed under.
+        readable: HashMap<String, String>,
+    }
+
+    let relationships = Arc::new(generated.relationship_fields.clone());
+    let mut tables: HashMap<(String, String), Readable> = HashMap::new();
+    for field in &generated.query_fields {
+        // The list field is the one read; a table with no row type for this
+        // role has none worth the name.
+        if field.is_by_pk || !field.rows {
+            continue;
+        }
+        let Some(object) = generated.object_types.values().find(|object| {
+            !object.fields.is_empty()
+                && object.table.schema == field.schema_name
+                && object.table.name == field.table_name
+        }) else {
+            continue;
+        };
+        let mut readable = HashMap::new();
+        for column in object.table.columns.keys() {
+            let exposed = names
+                .column(&field.schema_name, &field.table_name, column)
+                .unwrap_or(column);
+            if object.fields.iter().any(|f| f.name == exposed) {
+                readable.insert(column.to_string(), exposed.to_string());
+            }
+        }
+        let spec = Arc::new(QueryFieldSpec {
+            schema_name: field.schema_name.clone(),
+            table_name: field.table_name.clone(),
+            type_name: field.type_name.clone(),
+            is_by_pk: false,
+            pk_columns: field.pk_columns.clone(),
+            max_rows,
+            relationships: Arc::clone(&relationships),
+            names: Arc::clone(&names),
+            call: None,
+        });
+        tables.insert(
+            (field.schema_name.clone(), field.table_name.clone()),
+            Readable {
+                spec,
+                row_type: field
+                    .return_type
+                    .trim_matches(|c| c == '[' || c == ']' || c == '!')
+                    .to_string(),
+                local_type_name: field.local_type_name.clone(),
+                readable,
+            },
+        );
+    }
+    let unrestricted = role.is_none();
+
+    Arc::new(move |schema, table, name, rows, columns, key| {
+        let Some(found) = tables.get(&(schema.to_string(), table.to_string())) else {
+            // Only the unrestricted schema can tell a table nobody may read
+            // from one that is not there; it is always built.
+            return match unrestricted {
+                true => Err(format!(
+                    "the field \"{name}\" reads \"{schema}.{table}\", which this schema has no \
+                     rows of"
+                )),
+                false => Ok(None),
+            };
+        };
+        if columns.is_empty() {
+            return Err(format!(
+                "the field \"{name}\" joins \"{schema}.{table}\" on no column, which is every row"
+            ));
+        }
+        let mut exposed = Vec::with_capacity(columns.len());
+        for column in columns {
+            match found.readable.get(column) {
+                Some(name) => exposed.push(name.clone()),
+                // A role's view of a table has no column the role may not
+                // read, so only the unrestricted schema can call one missing.
+                None if unrestricted => {
+                    return Err(format!(
+                        "the field \"{name}\" joins \"{schema}.{table}\" on \"{column}\", which \
+                         it has no such column to read"
+                    ));
+                }
+                None => return Ok(None),
+            }
+        }
+
+        let many = rows == Rows::Many;
+        let ty = match many {
+            true => TypeRef::named_nn_list_nn(&found.row_type),
+            false => TypeRef::named(&found.row_type),
+        };
+        let spec = Arc::clone(&found.spec);
+        let field = Field::new(name, ty, move |ctx| {
+            let (spec, key, exposed) = (Arc::clone(&spec), Arc::clone(&key), exposed.clone());
+            FieldFuture::new(async move {
+                let nothing = || match many {
+                    true => Some(FieldValue::list(Vec::<FieldValue>::new())),
+                    false => None,
+                };
+                let values = key(&ctx).map_err(async_graphql::Error::new)?;
+                let Some(values) = values else {
+                    return Ok(nothing());
+                };
+                // A null equals nothing, in SQL and in Hasura's joins; and a
+                // key of the wrong length is a mistake that must not become
+                // a wider question than was meant.
+                if values.len() != exposed.len() {
+                    return Err(async_graphql::Error::new(format!(
+                        "a join on {} columns was given {} values",
+                        exposed.len(),
+                        values.len()
+                    )));
+                }
+                if values.iter().any(serde_json::Value::is_null) {
+                    return Ok(nothing());
+                }
+                let conditions: Vec<serde_json::Value> = exposed
+                    .iter()
+                    .zip(values)
+                    .map(|(column, value)| serde_json::json!({ column: { "_eq": value } }))
+                    .collect();
+                let joined = Joined {
+                    predicate: serde_json::json!({ "_and": conditions }),
+                    one: !many,
+                };
+                let rows = query_rows_joined(&ctx, &spec, Some(joined)).await?;
+                Ok(rows_as_field_value(rows, !many))
+            })
+        });
+        Ok(Some(match many {
+            true => with_row_arguments(field, &found.local_type_name),
+            false => field,
+        }))
+    })
+}
+
 /// The root fields and the type names a built schema has, read from its SDL.
 fn taken_names(schema: &Schema, federation: bool) -> Result<crate::extension::Taken, GraphQLError> {
     use async_graphql::parser::types::{TypeKind, TypeSystemDefinition};
@@ -686,7 +841,8 @@ fn build_dynamic_schema(
             &[],
         )?;
         let taken = taken_names(&plain, generated.enable_federation)?;
-        crate::extension::gather(extensions, crate::extension::Scope { role }, taken)
+        let rows = rows_lookup(generated, max_rows, Arc::clone(&names), role);
+        crate::extension::gather(extensions, crate::extension::Scope { role }, taken, rows)
             .map_err(GraphQLError::SchemaGeneration)?
     };
     let (extra_query, extra_mutation, extra_subscription, extra_types, mut extra_tables) =
@@ -4278,6 +4434,26 @@ async fn query_rows(
     ctx: &ResolverContext<'_>,
     spec: &QueryFieldSpec,
 ) -> Result<Vec<serde_json::Value>, async_graphql::Error> {
+    query_rows_joined(ctx, spec, None).await
+}
+
+/// A condition a field puts on the rows it reads, beside what the request
+/// asked for and what the role is allowed: the join of an extension's
+/// [`rows_field`](crate::extension::SchemaExtender::rows_field).
+struct Joined {
+    /// A boolean expression in the table's exposed names.
+    predicate: serde_json::Value,
+    /// Whether at most one row is wanted.
+    one: bool,
+}
+
+/// [`query_rows`], with `joined` narrowing what is read. It can only narrow:
+/// it is one more term of the conjunction the permission is a term of.
+async fn query_rows_joined(
+    ctx: &ResolverContext<'_>,
+    spec: &QueryFieldSpec,
+    joined: Option<Joined>,
+) -> Result<Vec<serde_json::Value>, async_graphql::Error> {
     let schema_name = spec.schema_name.as_str();
     let table_name = spec.table_name.as_str();
     let type_name = spec.type_name.as_str();
@@ -4300,7 +4476,7 @@ async fn query_rows(
     // the configured ceiling is applied as the limit in that case, and as an
     // upper bound when the query asks for more than it. A by-PK query resolves
     // to at most one row.
-    let limit: Option<i64> = if is_by_pk {
+    let limit: Option<i64> = if is_by_pk || joined.as_ref().is_some_and(|joined| joined.one) {
         Some(1)
     } else {
         // The permission's ceiling is one more of the same kind, so it folds
@@ -4401,6 +4577,7 @@ async fn query_rows(
             true => None,
             false => ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v)),
         };
+        let requested = and_predicates(requested, joined.map(|joined| joined.predicate));
         let permission = permission_predicate(
             &gql_ctx.caller(),
             spec.names.as_ref(),

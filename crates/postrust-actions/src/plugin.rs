@@ -3,6 +3,7 @@
 use crate::answer;
 use crate::client::{self, Endpoint, Failure};
 use crate::config::{Action, ActionKind, ConfigError, Resolved};
+use crate::custom::TableRelationship;
 use crate::custom::{CustomType, FieldDef, Kind, Types, RESULT_ID};
 use crate::headers;
 use crate::log;
@@ -23,7 +24,7 @@ use postrust_server::graphql::async_graphql::{
 };
 use postrust_server::graphql::context::GraphQLContext;
 use postrust_server::graphql::{
-    RootField, SchemaExtender, SchemaExtension, Scope, SubscriptionRootField,
+    RootField, Rows, RowsKey, SchemaExtender, SchemaExtension, Scope, SubscriptionRootField,
 };
 use postrust_server::plugin::{BackgroundTask, Init, Plugin, PluginContext};
 use reqwest::header::HeaderMap;
@@ -262,7 +263,8 @@ impl Bindings {
                     matches!(self.types.get(name)?.kind, Kind::Scalar { of_tables: true });
                 match is_of_tables {
                     true => Some(Scalar::new(name).into()),
-                    false => register(&self.types, name),
+                    // Without its relationships: this schema has no tables.
+                    false => register(&self.types, name, &|_| Ok(None)).ok().flatten(),
                 }
             })
             .fold(Schema::build(ROOT, None, None), |builder, ty| {
@@ -289,7 +291,10 @@ impl SchemaExtension for Bindings {
             .filter(|action| action.config.in_scope(scope.role))
             .collect();
         for name in self.reached(&open) {
-            match register(&self.types, name) {
+            let related = |relationship: &TableRelationship| related(schema, relationship);
+            let registered = register(&self.types, name, &related)
+                .map_err(|e| format!("the type {name:?}: {e}"))?;
+            match registered {
                 Some(ty) => {
                     schema.register(ty);
                 }
@@ -436,10 +441,56 @@ fn input_value(name: &str, def: &FieldDef) -> InputValue {
 
 /// The type called `name` as async-graphql has it. `None` for one that the
 /// schema has already.
-fn register(types: &Arc<Types>, name: &str) -> Option<Type> {
-    let def = types.get(name)?;
-    Some(match &def.kind {
-        Kind::Scalar { of_tables: true } => return None,
+/// The field of a relationship to a table, in the schema being built: `None`
+/// where whoever that schema is for may not read the rows.
+fn related(
+    schema: &SchemaExtender,
+    relationship: &TableRelationship,
+) -> Result<Option<Field>, String> {
+    let fields: Vec<String> = relationship
+        .on
+        .iter()
+        .map(|(field, _)| field.clone())
+        .collect();
+    let columns: Vec<String> = relationship
+        .on
+        .iter()
+        .map(|(_, column)| column.clone())
+        .collect();
+    // What the handler answered for the fields joined on, whether or not the
+    // query selected them.
+    let key: RowsKey = Arc::new(move |ctx| {
+        Ok(ctx.parent_value.downcast_ref::<Json>().map(|parent| {
+            fields
+                .iter()
+                .map(|field| parent.get(field).cloned().unwrap_or(Json::Null))
+                .collect()
+        }))
+    });
+    let rows = match relationship.many {
+        true => Rows::Many,
+        false => Rows::One,
+    };
+    schema.rows_field(
+        &relationship.schema,
+        &relationship.table,
+        &relationship.name,
+        rows,
+        &columns,
+        key,
+    )
+}
+
+fn register(
+    types: &Arc<Types>,
+    name: &str,
+    related: &dyn Fn(&TableRelationship) -> Result<Option<Field>, String>,
+) -> Result<Option<Type>, String> {
+    let Some(def) = types.get(name) else {
+        return Ok(None);
+    };
+    Ok(Some(match &def.kind {
+        Kind::Scalar { of_tables: true } => return Ok(None),
         Kind::Scalar { of_tables: false } => described!(Scalar::new(name), &def.description).into(),
         Kind::Enum(values) => values
             .values()
@@ -461,14 +512,19 @@ fn register(types: &Arc<Types>, name: &str) -> Option<Type> {
                 |ty, (name, def)| ty.field(input_value(name, def)),
             )
             .into(),
-        Kind::Object(fields) => fields
-            .iter()
-            .fold(
+        Kind::Object(fields) => {
+            let mut object = fields.iter().fold(
                 described!(Object::new(name), &def.description),
                 |ty, (name, def)| ty.field(object_field(types, name, def)),
-            )
-            .into(),
-    })
+            );
+            for relationship in &def.relationships {
+                if let Some(field) = related(relationship)? {
+                    object = object.field(field);
+                }
+            }
+            object.into()
+        }
+    }))
 }
 
 /// A field below an action's: its value is already in what the handler

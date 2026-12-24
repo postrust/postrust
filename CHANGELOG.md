@@ -58,9 +58,14 @@ releases are described by their tags and the pull requests behind them.
   operator), return its id, and are made by a background worker; the result
   is read through a query field by the session that made the call, or an
   administrator, and followed through a subscription field of the same name. Actions with a
-  request or response transform and relationships on custom types are left
-  out and listed, never run in a changed way. See the crate's README for the
+  request or response transform are left out and listed, never run in a
+  changed way. See the crate's README for the
   differences from Hasura.
+- **Plugins: `SchemaExtender::rows_field`** makes a field of a plugin's own
+  object type that is answered with a table's rows, joined on columns and
+  read under the caller's permissions on the table. Action object types use
+  it for Hasura's `relationships` (`TableRelationship`), read from metadata
+  as well.
 - **Plugins: `SchemaExtender::subscription_field`** adds a field to the
   subscription root, answered by a stream of the plugin's own. Asynchronous
   actions use it for their subscription field.

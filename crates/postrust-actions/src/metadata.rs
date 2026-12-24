@@ -10,14 +10,14 @@
 //! | what is found | what happens |
 //! |---|---|
 //! | `request_transform`, `response_transform` | the action is left out and listed: its handler would be sent, or would answer, something else |
-//! | `relationships` on an object type | the relationship's field is left out and listed |
+//! | `relationships` on an object type, to a table of another source | refused |
 //! | a type that is not declared | taken to be a column type of the tables, and listed |
 //! | a key that is not known | refused: what it would have changed is not known either |
 
 use crate::config::{Action, ActionKind};
 use crate::custom::{
     is_built_in, parse_type, CustomType, EnumType, EnumValue, InputType, ObjectType, ScalarType,
-    Written,
+    TableRelationship, Written,
 };
 use crate::headers::{plain, IGNORED_BY_HASURA};
 use serde_json::{Map, Value};
@@ -192,14 +192,6 @@ impl Action {
                         key,
                         reason,
                     }),
-                }
-                for relationship in relationships(entry) {
-                    read.ignored.push(IgnoredSetting {
-                        entry: label.clone(),
-                        key: format!("the relationship {relationship:?}"),
-                        effect: "it is left out: relationships from an action's answer are not \
-                                 supported",
-                    });
                 }
             }
         }
@@ -463,6 +455,7 @@ fn custom_type(
             name,
             description,
             fields: written(entry, "", "fields", named)?,
+            relationships: relationships(entry)?,
         }),
         Is::Enum => {
             let mut values = Vec::new();
@@ -489,16 +482,58 @@ fn custom_type(
     })
 }
 
-/// The names of the relationships of an object type.
-fn relationships(entry: &Object) -> Vec<&str> {
-    match entry.get("relationships") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(list)) => list
-            .iter()
-            .map(|one| one.get("name").and_then(Value::as_str).unwrap_or(""))
-            .collect(),
-        Some(_) => vec![""],
+/// The relationships of an object type to tables.
+///
+/// `remote_table` is a name in the `public` schema or `{schema, name}`. A
+/// relationship that cannot be read whole is refused: a join on fewer columns
+/// than Hasura's would answer rows Hasura's does not.
+fn relationships(entry: &Object) -> Result<Vec<TableRelationship>, Refusal> {
+    const WITHIN: &str = "relationships.";
+    let mut read = Vec::new();
+    for relationship in list(entry, "", "relationships")? {
+        let relationship = relationship
+            .as_object()
+            .ok_or_else(|| malformed("relationships"))?;
+        only(
+            relationship,
+            WITHIN,
+            &["name", "type", "remote_table", "field_mapping", "source"],
+        )?;
+        // One database is served here, and Hasura's name for its first is
+        // "default". Another source's table is not this one's.
+        if text(relationship, WITHIN, "source")?.is_some_and(|source| source != "default") {
+            return Err(("relationships.source".to_string(), UNKNOWN));
+        }
+        let name = needed(relationship, WITHIN, "name")?;
+        let (schema, table) = match given(relationship, "remote_table") {
+            Some(Value::String(table)) => ("public", table.as_str()),
+            Some(Value::Object(table)) => {
+                const WITHIN: &str = "relationships.remote_table.";
+                only(table, WITHIN, &["schema", "name"])?;
+                (
+                    text(table, WITHIN, "schema")?.unwrap_or("public"),
+                    needed(table, WITHIN, "name")?,
+                )
+            }
+            _ => return Err(malformed("relationships.remote_table")),
+        };
+        let mut found = match needed(relationship, WITHIN, "type")? {
+            "object" => TableRelationship::object(name, schema, table),
+            "array" => TableRelationship::array(name, schema, table),
+            _ => return Err(malformed("relationships.type")),
+        };
+        let mapping = given(relationship, "field_mapping")
+            .and_then(Value::as_object)
+            .ok_or_else(|| malformed("relationships.field_mapping"))?;
+        for (field, column) in mapping {
+            let column = column
+                .as_str()
+                .ok_or_else(|| malformed("relationships.field_mapping"))?;
+            found = found.on(field, column);
+        }
+        read.push(found);
     }
+    Ok(read)
 }
 
 /// A list of arguments or fields: a name, a type and a description each.
@@ -697,14 +732,22 @@ mod tests {
         ], "custom_types": {"objects": [{
             "name": "User",
             "fields": [{"name": "id", "type": "Int!"}],
-            "relationships": [{"name": "orders", "type": "array"}]
+            "relationships": [{"name": "orders", "type": "array",
+                "remote_table": {"schema": "shop", "name": "orders"},
+                "field_mapping": {"id": "user_id"}}]
         }]}}));
+        let Some(CustomType::Object(user)) = read.types.first() else {
+            panic!("{:?}", read.types);
+        };
+        assert_eq!(
+            user.relationships,
+            [TableRelationship::array("orders", "shop", "orders").on("id", "user_id")]
+        );
         let names: Vec<_> = read.actions.iter().map(|action| &action.name).collect();
         assert_eq!(names, ["plain"]);
         let ignored = ignored(&read);
-        assert_eq!(ignored.len(), 4, "{ignored:#?}");
+        assert_eq!(ignored.len(), 3, "{ignored:#?}");
         for (at, start) in [
-            "custom type \"User\": the relationship \"orders\": ",
             "action \"later\": definition.request_transform: ",
             "action \"both\": definition.request_transform: ",
             "action \"both\": definition.response_transform: ",

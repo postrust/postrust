@@ -13,7 +13,7 @@ mod stub;
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
-use postrust_actions::{Action, Actions, CustomType, ObjectType, ScalarType};
+use postrust_actions::{Action, Actions, CustomType, ObjectType, ScalarType, TableRelationship};
 use postrust_core::AppConfig;
 use postrust_server::{Builder, Host};
 use pretty_assertions::assert_eq;
@@ -292,5 +292,78 @@ async fn a_scalar_of_the_tables_is_there_for_a_role_with_no_such_column() {
     assert_eq!(ask(&app, Some("reader"), query).await, answer);
     assert_eq!(ask(&app, Some("blind"), query).await, answer);
     assert_eq!(handler.received().len(), 3);
+    notes.drop().await;
+}
+
+/// An action's answer is joined to a table, as whoever asks may read it. Read
+/// from metadata, as Hasura writes it.
+#[tokio::test]
+#[ignore = "needs DATABASE_URL"]
+async fn an_answer_is_joined_to_the_rows_of_a_table() {
+    let notes = Notes::make().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO public.{NOTES} (id) VALUES (1), (2), (3)"
+    )))
+    .execute(&notes.pool)
+    .await
+    .unwrap();
+    let handler = stub::always(200, json!({"note_id": 2, "none": null})).await;
+    let read = Action::from_hasura_metadata(&json!({
+        "actions": [{"name": "pick", "definition": {
+            "type": "query", "handler": handler.url, "output_type": "Pick"},
+            "permissions": [{"role": "reader"}, {"role": "blind"}]}],
+        "custom_types": {"objects": [{"name": "Pick",
+            "fields": [{"name": "note_id", "type": "Int"}, {"name": "none", "type": "Int"}],
+            "relationships": [
+                {"name": "note", "type": "object", "remote_table": NOTES,
+                 "field_mapping": {"note_id": "id"}},
+                {"name": "notes", "type": "array",
+                 "remote_table": {"schema": "public", "name": NOTES},
+                 "field_mapping": {"note_id": "id"}},
+                {"name": "missing", "type": "object", "remote_table": NOTES,
+                 "field_mapping": {"none": "id"}},
+                {"name": "by_token", "type": "array", "remote_table": NOTES,
+                 "field_mapping": {"none": "token"}}]}]}
+    }))
+    .unwrap();
+    assert!(read.ignored.is_empty(), "{:?}", read.ignored);
+    let app = build(Actions::new(read.actions, read.types).unwrap(), |_| {})
+        .await
+        .unwrap();
+
+    // The fields joined on need not be selected.
+    let query = "{ pick { note { id } notes(where: {id: {_gt: 0}}) { id } missing { id } } }";
+    let joined = json!({"data": {"pick": {
+        "note": {"id": 2}, "notes": [{"id": 2}], "missing": null}}});
+    assert_eq!(ask(&app, None, query).await, joined);
+    assert_eq!(ask(&app, Some("reader"), query).await, joined);
+
+    // A role that may not read a column has the joins that do not need it,
+    // and not the one that does.
+    let answer = ask(&app, Some("reader"), "{ pick { by_token { id } } }").await;
+    assert_eq!(answer, json!({"data": {"pick": {"by_token": []}}}));
+    let answer = ask(&app, Some("blind"), "{ pick { note_id note { id } } }").await;
+    assert_eq!(
+        answer,
+        json!({"data": {"pick": {"note_id": 2, "note": {"id": 2}}}})
+    );
+    let answer = ask(&app, Some("blind"), "{ pick { by_token { id } } }").await;
+    assert_eq!(
+        answer["errors"][0]["extensions"]["code"],
+        json!("validation-failed"),
+        "{answer}"
+    );
+
+    // A relationship nobody could be answered stops the start.
+    let wrong: CustomType = ObjectType::new("Pick")
+        .field("note_id", "Int")
+        .relationship(TableRelationship::object("note", "public", NOTES).on("note_id", "nope"))
+        .into();
+    let actions = Actions::new(
+        [Action::query("pick", &handler.url).returns("Pick")],
+        [wrong],
+    );
+    let refused = build(actions.unwrap(), |_| {}).await.err().unwrap();
+    assert!(format!("{refused:#}").contains("nope"), "{refused:#}");
     notes.drop().await;
 }

@@ -37,7 +37,7 @@ mod tests;
 pub use config::{
     Action, ActionKind, ConfigError, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT, MAX_TIMEOUT,
 };
-pub use custom::{CustomType, EnumType, InputType, ObjectType, ScalarType};
+pub use custom::{CustomType, EnumType, InputType, ObjectType, ScalarType, TableRelationship};
 pub use metadata::{HasuraActions, IgnoredSetting, MetadataError, RefusedEntry};
 pub use plugin::Actions;
 

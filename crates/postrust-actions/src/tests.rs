@@ -837,3 +837,37 @@ fn an_error_is_stored_as_hasura_shows_it() {
                "extensions": {"code": "c", "left": 0}})
     );
 }
+
+#[test]
+fn a_relationship_is_joined_on_fields_the_type_has() {
+    use crate::{Action, Actions, CustomType, ObjectType, TableRelationship};
+    let of = |relationship: TableRelationship| {
+        let ty: CustomType = ObjectType::new("Pick")
+            .field("note_id", "Int")
+            .relationship(relationship)
+            .into();
+        Actions::new(
+            [Action::query("pick", "http://localhost").returns("Pick")],
+            [ty],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
+    let note = || TableRelationship::object("note", "public", "notes");
+    assert_eq!(of(note().on("note_id", "id")), Ok(()));
+    for (wrong, said) in [
+        (note(), "joined on no field"),
+        (note().on("other", "id"), "no field \"other\""),
+        (
+            TableRelationship::array("note_id", "public", "notes").on("note_id", "id"),
+            "a field of that name",
+        ),
+        (
+            TableRelationship::object("__note", "public", "notes").on("note_id", "id"),
+            "valid name",
+        ),
+    ] {
+        let refused = of(wrong).unwrap_err();
+        assert!(refused.contains(said), "{refused}");
+    }
+}
