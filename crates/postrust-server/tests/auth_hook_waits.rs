@@ -312,11 +312,9 @@ async fn a_connection_ends_when_the_hooks_answer_stops_holding() {
 
     // An answer that held until a date, with no `max-age`, ends the same way
     // a second later: a connection with nothing open is closed all the same.
-    let code = loop {
-        match dated.next().await {
-            Frame::Message(message) => panic!("nothing was asked: {message}"),
-            Frame::Closed(code) => break code,
-        }
+    let code = match dated.next().await {
+        Frame::Message(message) => panic!("nothing was asked: {message}"),
+        Frame::Closed(code) => code,
     };
     assert_eq!(code, Some(4401));
     assert!(started.elapsed() >= BRIEF, "ended early");
