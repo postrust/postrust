@@ -253,7 +253,33 @@ jobs:
         # --lib/--bins/--tests keeps doctests out of this pass: `-- --ignored`
         # would otherwise also run doc examples marked `ignore`, which are
         # sketches that don't compile.
-        run: cargo test --workspace --lib --bins --tests -- --ignored
+        #
+        # Without postrust-storage, whose tests need an object store as well
+        # and are run by the step below.
+        run: cargo test --workspace --exclude postrust-storage --lib --bins --tests -- --ignored
+
+      # The storage plugin signs its own requests, so what proves them is a
+      # store that checks signatures. Started here rather than as a service:
+      # a service container cannot be handed the keys' environment before the
+      # job's own. One test at a time, and after the pass above, because
+      # these drop and remake the schema `storage` in the database they share.
+      - name: Integration tests (storage plugin, against an S3-compatible store)
+        env:
+          STORAGE_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          STORAGE_TEST_S3_ACCESS_KEY: testaccesskey
+          STORAGE_TEST_S3_SECRET_KEY: testsecretkey123
+        run: |
+          set -euo pipefail
+          docker run -d --name storage-test-s3 -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY="$STORAGE_TEST_S3_ACCESS_KEY" \
+            -e RUSTFS_SECRET_KEY="$STORAGE_TEST_S3_SECRET_KEY" \
+            rustfs/rustfs:1.0.4
+          for _ in $(seq 1 30); do
+            # Any answer at all, a refusal included, is the store listening.
+            curl -s -o /dev/null "$STORAGE_TEST_S3_ENDPOINT" && break
+            sleep 1
+          done
+          cargo test -p postrust-storage --lib --bins --tests -- --include-ignored --test-threads=1
 
       # `compat-key-order` changes the response byte-for-byte, and had no
       # coverage here at all -- which is how embedded rows came to be built as
