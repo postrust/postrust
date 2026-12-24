@@ -147,6 +147,13 @@ class HasuraNames(unittest.TestCase):
             "no table grants any role anything",
         ])
 
+    def test_the_forms_a_command_comes_in(self):
+        notes = self.assert_expected("forms", "--commands", "commands/4_forms.yaml")
+        self.assert_notes(notes, ["public.memo untrack_table: this command is not applied"])
+
+    def test_an_export_that_withholds_introspection(self):
+        self.assert_expected("introspection", "--file", "export/introspection.json")
+
 
 if __name__ == "__main__":
     unittest.main()

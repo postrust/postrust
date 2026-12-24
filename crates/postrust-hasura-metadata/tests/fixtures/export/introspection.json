@@ -1,0 +1,4 @@
+{"version": 3,
+ "sources": [{"name": "default", "tables": [{"table": {"schema": "public", "name": "memo"},
+   "select_permissions": [{"role": "reader", "permission": {"columns": ["id"], "filter": {}}}]}]}],
+ "graphql_schema_introspection": {"disabled_for_roles": ["reader", "other"]}}

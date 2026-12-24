@@ -80,6 +80,10 @@ releases are described by their tags and the pull requests behind them.
   asynchronous actions. Templates are Kriti, in the new `postrust-kriti`
   crate. A URL template that uses `$base_url` has to stay at the handler's
   host, which is stricter than Hasura.
+- **The Python converter reads what the Rust one does of commands and
+  introspection**: every bulk kind, nested; `track_table` given
+  `{schema, name}`; `graphql_schema_introspection` in an export or a
+  directory; and a note for each command that is not applied.
 - **Metadata converters read the allowlist from commands**
   (`create_query_collection`, `add_query_to_collection`,
   `add_collection_to_allowlist` and those that take away), and the Python

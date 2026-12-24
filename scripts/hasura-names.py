@@ -118,6 +118,8 @@ def sections_from_metadata_dir(directory):
                           ("remote_schemas", "remote_schemas.yaml"),
                           ("query_collections", "query_collections.yaml"),
                           ("allowlist", "allow_list.yaml"),
+                          ("graphql_schema_introspection",
+                           "graphql_schema_introspection.yaml"),
                           ("actions", "actions.yaml")):
         path = os.path.join(directory, filename)
         if os.path.isfile(path):
@@ -172,6 +174,22 @@ def tables_from_document(document):
         functions.extend(metadata.get("functions", []) or [])
 
     return tables, functions
+
+
+# Commands that hold others.
+BULK = ("bulk", "bulk_atomic", "bulk_keep_going", "concurrent_bulk")
+
+# Commands that change what an earlier one said in a way that is not folded.
+NOT_APPLIED = (
+    "clear_metadata",
+    "replace_metadata",
+    "untrack_table",
+    "untrack_function",
+    "drop_relationship",
+    "rename_relationship",
+    "drop_computed_field",
+    "set_table_custom_fields",
+)
 
 
 def tables_from_commands(paths):
@@ -243,19 +261,37 @@ def tables_from_commands(paths):
         if document is None:
             continue
         commands = []
-        for item in document if isinstance(document, list) else [document]:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "bulk":
-                commands += [a for a in (item.get("args") or []) if isinstance(a, dict)]
-            else:
-                commands.append(item)
+
+        def unpack(item):
+            """A command, or those a bulk one holds, however deep."""
+            if isinstance(item, list):
+                for each in item:
+                    unpack(each)
+            elif isinstance(item, dict):
+                if item.get("type") in BULK:
+                    unpack(item.get("args"))
+                else:
+                    commands.append(item)
+
+        unpack(document)
 
         for command in commands:
             # The source-aware spellings mean the same thing here.
             kind = (command.get("type") or "")
             if kind.startswith("pg_"):
                 kind = kind[len("pg_"):]
+            if kind in NOT_APPLIED:
+                given = command.get("args")
+                about_function = kind.endswith("_function")
+                subject = value_of(given, "function" if about_function else "table")
+                if subject is None and (isinstance(given, str) or value_of(given, "name")):
+                    subject = given
+                at = kind
+                if subject is not None:
+                    schema, name = qualified(subject)
+                    at = f"{schema}.{name} {kind}"
+                print(f"note: {at}: this command is not applied, so what it takes "
+                      f"away or replaces is still in the document", file=sys.stderr)
             if collection_command(kind, command.get("args")):
                 continue
             # About roles alone. Adding one that is there replaces it.
@@ -276,6 +312,9 @@ def tables_from_commands(paths):
                 args = {"function" if kind.endswith("_function") else "table": args}
             if not isinstance(args, dict):
                 continue
+            # Or as `{schema, name}`, with nothing around it.
+            if kind == "track_table" and "table" not in args and args.get("name"):
+                args = {"table": args}
             # A tracked function is not about a table, so it is collected
             # before the table entries are.
             if kind == "track_function":
@@ -1322,6 +1361,13 @@ def main():
         check_shape(document)
         tables, functions = tables_from_document(document)
         metadata = sections_from_document(document)
+
+    # An export and a directory have the option as a section; commands set it.
+    introspection_disabled += [
+        role for role in listed(value_of(metadata, "graphql_schema_introspection"),
+                                "disabled_for_roles")
+        if isinstance(role, str)
+    ]
 
     inheritance = read_inheritance(metadata, tables)
     allowlist = convert_allowlist(metadata)

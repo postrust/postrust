@@ -149,6 +149,20 @@ fn commands_applied_in_order() {
 }
 
 #[test]
+fn the_forms_a_command_comes_in() {
+    let commands = source::from_commands(&[fixture("commands/4_forms.yaml")], "public").unwrap();
+    let places: Vec<&str> = commands.warnings.iter().map(|w| w.at.as_str()).collect();
+    assert_eq!(places, ["public.memo untrack_table"]);
+    agrees(&commands.metadata, "forms");
+}
+
+#[test]
+fn an_export_that_withholds_introspection() {
+    let metadata = source::from_export(&fixture("export/introspection.json")).unwrap();
+    agrees(&metadata, "introspection");
+}
+
+#[test]
 fn the_allowlist_from_commands() {
     let commands =
         source::from_commands(&[fixture("commands/3_allowlist.yaml")], "public").unwrap();
@@ -174,6 +188,8 @@ fn the_expected_files_are_what_the_script_prints() {
             "--commands",
             vec!["commands/1_schema.yaml", "commands/2_changes.yaml"],
         ),
+        ("forms", "--commands", vec!["commands/4_forms.yaml"]),
+        ("introspection", "--file", vec!["export/introspection.json"]),
         (
             "allowlist_commands",
             "--commands",
