@@ -89,5 +89,12 @@ By class, of the 346 that differ: 171 `bug`, 101 `noise`, 40 `missing`,
 34 `deliberate`, none `new`. The allowlist's 35 operations: 33 identical, one
 `deliberate`, one `noise`. All 23 roles' schemas differ somewhere.
 
+Run again the same day on the working tree after `96dfc9e`, all 2,208
+operations: 1,904 identical, 101 refused that Hasura answers, 36 answered that
+Hasura refuses, 11 with other data or tables, 152 where a refusal said
+otherwise, 4 on a number's digits. By class: 134 `noise`, 90 `bug`, 40
+`missing`, 34 `deliberate`, and 6 `new` -- `where: null` on a read, refused
+since nulls inside an expression were, and since read as no `where`.
+
 The 123 are the shapes next to what had been fixed, and conditions that are no
 condition: `where: {owner: null}`, which Hasura refuses, was every row.

@@ -1611,6 +1611,15 @@ fn build_dynamic_schema(
                 if !insertable_types.contains(relationship.target_type.as_str()) {
                     continue;
                 }
+                // A relationship that is a function has no key to write the
+                // new row under: what was inserted through one was inserted
+                // attached to nothing.
+                if matches!(
+                    relationship.relationship,
+                    postrust_core::schema_cache::Relationship::Computed { .. }
+                ) {
+                    continue;
+                }
                 if !taken.insert(relationship.name.as_str()) {
                     continue;
                 }
@@ -2980,20 +2989,27 @@ fn write_fields<'a>(
     role: Option<&str>,
     verb: crate::role::Verb,
 ) -> Vec<&'a crate::schema::object::GraphQLField> {
+    let granted =
+        role.and_then(|role| names.permissions(&object.table.schema, &object.table.name, role));
     let allowed = match role {
         None => None,
         // A role without the grant may write no column under it. That is not
         // the same as a grant that names none in particular, and reading it
         // as one listed every column in the `_update_column` of a role with
         // no update permission: each of them refused only when used.
-        Some(role) => match names
-            .permissions(&object.table.schema, &object.table.name, role)
-            .and_then(|granted| granted.write_columns(verb))
-        {
+        Some(_) => match granted.and_then(|granted| granted.write_columns(verb)) {
             None => return Vec::new(),
             some => some,
         },
     };
+    // A column the permission fills in is not one the role is asked for.
+    // Offered, whatever was sent for it was dropped without a word, and a
+    // client that set `owner_id` was told the write went as written.
+    let preset = granted.and_then(|granted| match verb {
+        crate::role::Verb::Insert => granted.insert.as_ref().map(|p| &p.set),
+        crate::role::Verb::Update => granted.update.as_ref().map(|p| &p.set),
+        crate::role::Verb::Select | crate::role::Verb::Delete => None,
+    });
     object
         .writable_fields
         .iter()
@@ -3011,6 +3027,7 @@ fn write_fields<'a>(
                 .get_column(column)
                 .is_some_and(|c| !c.always_generated)
                 && allowed.is_none_or(|set| set.allows(column))
+                && preset.is_none_or(|set| !set.contains_key(column))
                 // And by the database's grant for the same verb, where this
                 // schema is of a role that has one.
                 && names.database_allows(&object.table.schema, &object.table.name, verb, column)
@@ -4485,7 +4502,15 @@ async fn aggregate_values(
         // Counting rows is reading them, so the permission applies here in the
         // same breath as the request's own filter -- otherwise `count` would
         // report a total the same role cannot list.
-        let requested = ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v));
+        // `where: null` on a read is a read with no `where`, as in Hasura.
+        // Only at the top and only of a read: a null *inside* an expression
+        // is refused, and a write's `where` may not be null at all.
+        let requested = ctx
+            .args
+            .try_get("where")
+            .ok()
+            .map(|v| accessor_to_json(&v))
+            .filter(|v| !v.is_null());
         let permission = permission_predicate(
             &gql_ctx.caller(),
             spec.names.as_ref(),
@@ -5135,7 +5160,13 @@ async fn query_rows_joined(
     {
         let requested = match is_by_pk {
             true => None,
-            false => ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v)),
+            // `where: null` is no `where`: see the aggregate's reading of it.
+            false => ctx
+                .args
+                .try_get("where")
+                .ok()
+                .map(|v| accessor_to_json(&v))
+                .filter(|v| !v.is_null()),
         };
         let permission = permission_predicate(
             &gql_ctx.caller(),
@@ -13037,11 +13068,6 @@ mod tests {
                 "recent_posts_aggregate",
                 "query_root",
             ),
-            (
-                "mutation { touch_posts_aggregate { aggregate { count } } }",
-                "touch_posts_aggregate",
-                "mutation_root",
-            ),
         ];
         // The rows, which the same permission does grant.
         const ROWS: &[&str] = &[
@@ -13080,6 +13106,17 @@ mod tests {
                     "{query}"
                 );
             }
+        }
+        // A function that writes has no aggregate for anybody: it would be a
+        // second way to call it, and Hasura has none.
+        for schema in [&withheld, &granted, &admin] {
+            assert_eq!(
+                refusals_from(
+                    schema,
+                    "mutation { touch_posts_aggregate { aggregate { count } } }"
+                ),
+                vec!["field 'touch_posts_aggregate' not found in type: 'mutation_root'"]
+            );
         }
 
         // Nor is there a type left over to say what was withheld. The one

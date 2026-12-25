@@ -647,6 +647,9 @@ pub fn prepare(
             ))
         }
     };
+    if let Some(error) = second_subscription_root(&doc, request.operation_name.as_deref()) {
+        return Err((request, vec![error]));
+    }
     if let Some(schema) = schema {
         if let Some(role) = introspection_disabled_for {
             if let Some(error) = introspection_refusal(&doc, role) {
@@ -673,6 +676,48 @@ pub fn prepare(
     }
     let _ = &mut request;
     Ok(request)
+}
+
+/// The refusal of a subscription that selects more than one root field.
+///
+/// The specification allows a subscription one, and Hasura refuses a second.
+/// Run, the two were two streams answered one at a time under one operation
+/// id, each message holding half of what was asked for.
+///
+/// Counted over the fields written in the operation itself. A fragment spread
+/// at the root is left to run as it did: what it holds is not known without
+/// resolving it, and one root behind a fragment is an ordinary subscription.
+fn second_subscription_root(
+    doc: &async_graphql::parser::types::ExecutableDocument,
+    named: Option<&str>,
+) -> Option<ServerError> {
+    use async_graphql::parser::types::{DocumentOperations, OperationType, Selection};
+
+    let operation = match &doc.operations {
+        DocumentOperations::Single(one) => one,
+        DocumentOperations::Multiple(many) => match named {
+            Some(name) => many.get(name)?,
+            None if many.len() == 1 => many.values().next()?,
+            None => return None,
+        },
+    };
+    if operation.node.ty != OperationType::Subscription {
+        return None;
+    }
+    let mut fields = operation
+        .node
+        .selection_set
+        .node
+        .items
+        .iter()
+        .filter(|item| matches!(item.node, Selection::Field(_)));
+    fields.next()?;
+    let second = fields.next()?;
+    Some(coded(
+        "subscriptions must select one top level field".to_string(),
+        second.pos,
+        "$.selectionSet",
+    ))
 }
 
 /// Whether a document asks the schema about itself, and the refusal if so.
@@ -1930,6 +1975,27 @@ fn coded_as(
 #[cfg(test)]
 mod variable_position_tests {
     use super::*;
+
+    /// A subscription is one root field. A second is refused before anything
+    /// runs; a query or a mutation may have as many as it likes.
+    #[test]
+    fn a_subscription_with_a_second_root_is_refused() {
+        let refusal = |document: &str, named: Option<&str>| {
+            let doc = async_graphql::parser::parse_query(document).expect("parses");
+            second_subscription_root(&doc, named).map(|error| error.message)
+        };
+        assert_eq!(
+            refusal("subscription { a: x { id } b: x { id } }", None).as_deref(),
+            Some("subscriptions must select one top level field")
+        );
+        assert_eq!(refusal("subscription { x { id } }", None), None);
+        assert_eq!(refusal("{ a: x { id } b: x { id } }", None), None);
+        assert_eq!(refusal("mutation { a: x { id } b: x { id } }", None), None);
+        // Of two operations, the one that was asked for.
+        let both = "query q { a b } subscription s { a b }";
+        assert_eq!(refusal(both, Some("q")), None);
+        assert!(refusal(both, Some("s")).is_some());
+    }
     use async_graphql::dynamic::*;
 
     /// A schema with the shapes the rule has to reason about: a scalar

@@ -2372,6 +2372,10 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
         CREATE SCHEMA {schema}_far;
         CREATE FUNCTION {schema}_far.every() RETURNS SETOF {schema}.widgets
             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+        -- A function that writes.
+        CREATE FUNCTION {schema}.restock() RETURNS SETOF {schema}.widgets
+            LANGUAGE sql VOLATILE AS $$
+            UPDATE {schema}.widgets SET stock = stock + 1 WHERE id = 1 RETURNING * $$;
         CREATE FUNCTION {schema}.never_tracked() RETURNS SETOF {schema}.widgets
             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
         CREATE FUNCTION {schema}.vault_widgets(vault_row {schema}.vault)
@@ -2387,12 +2391,14 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
           "tables": {{
             "{schema}.widgets": {{"permissions": {{"listener": {{
                 "select": {{"columns": "*", "filter": {{}}, "allow_aggregations": true,
-                            "computed_fields": ["asked_by"]}}}}}}}},
+                            "computed_fields": ["asked_by"]}},
+                "insert": {{"columns": "*", "check": {{}}, "set": {{"stock": 7}}}}}}}}}},
             "{schema}.vault": {{"computed_fields": {{"vault_widgets": "vault_widgets"}}}}
           }},
           "functions": {{"{schema}.mine": {{"session_argument": "claims"}},
                         "{schema}.asked_by": {{"session_argument": "claims"}},
                         "{schema}.own": {{"session_argument": "claims"}},
+                        "{schema}.restock": {{"roles": ["listener"]}},
                         "{schema}_far.every": {{}}}}
         }}"#
     );
@@ -2481,6 +2487,45 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
     assert!(!ids_of(&data, &field).is_empty());
     let refused = execute_as_err(&state, &pool, &schema, "{ every { id } }").await;
     assert!(refused.contains("every"), "{refused}");
+
+    // A column the permission fills in is not one the role is asked for:
+    // offered, what was sent for it was dropped without a word.
+    let written = r#"name: "n", category: "c", price: 1"#;
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        &format!("mutation {{ insert_widgets_one(object: {{{written}}}) {{ stock }} }}"),
+    )
+    .await;
+    assert_eq!(data["insert_widgets_one"]["stock"], 7);
+    // Nor is a relationship that is a function somewhere to insert a row.
+    for refused_field in ["stock: 1", "own: {data: []}"] {
+        let refused = execute_as_err(
+            &state,
+            &pool,
+            &schema,
+            &format!(
+                "mutation {{ insert_widgets_one(object: {{{written}, {refused_field}}}) {{ id }} }}"
+            ),
+        )
+        .await;
+        let field = refused_field.split(':').next().expect("a name");
+        assert!(refused.contains(field), "{refused}");
+    }
+
+    // A function that writes is called by the mutation that names it and has
+    // no aggregate beside it, which would be a second way to call it.
+    let data = execute_as(&state, &pool, &schema, "mutation { restock { id } }").await;
+    assert_eq!(ids_of(&data, "restock"), vec![1]);
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        "mutation { restock_aggregate { aggregate { count } } }",
+    )
+    .await;
+    assert!(refused.contains("restock_aggregate"), "{refused}");
 
     // To an administrator too, the tracked function and no other.
     let served = state.schema.sdl();
@@ -2680,7 +2725,19 @@ async fn a_delete_whose_condition_is_null_deletes_nothing() {
     .expect("create failed");
     let state = build_state(&pool, &schema, None, false).await;
 
+    // A read whose whole `where` is null is a read with none.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ project(where: null) { id } project_aggregate(where: null) { aggregate { count } } }",
+    )
+    .await;
+    assert_eq!(data["project"].as_array().map(Vec::len), Some(2));
+    assert_eq!(data["project_aggregate"]["aggregate"]["count"], 2);
+
     for condition in [
+        "null",
         "{owner: null}",
         "{_not: null}",
         "{_or: [{id: {_eq: 999}}, {owner: null}]}",
@@ -4075,10 +4132,6 @@ async fn an_aggregate_withheld_is_withheld_by_every_route() {
         (
             "{ all_tracks_aggregate { aggregate { count } } }",
             serde_json::json!({"all_tracks_aggregate": {"aggregate": {"count": 3}}}),
-        ),
-        (
-            "mutation { touch_tracks_aggregate { aggregate { count } } }",
-            serde_json::json!({"touch_tracks_aggregate": {"aggregate": {"count": 3}}}),
         ),
     ];
     let pool = connect().await;

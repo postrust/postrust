@@ -1976,7 +1976,10 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                 }
             }
 
-            let aggregates = may_aggregate(target_schema, target_table);
+            // A function that writes is called once, by the mutation that
+            // names it. An aggregate of one would be a second way to call it,
+            // and Hasura has none.
+            let aggregates = !volatile && may_aggregate(target_schema, target_table);
             function_fields.push(FunctionField {
                 // Named as a table is: bare in the default schema, and after
                 // its schema anywhere else. `crm.find_notes` is

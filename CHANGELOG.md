@@ -17,7 +17,8 @@ releases are described by their tags and the pull requests behind them.
   GraphQL API, up to 4.0.0, and stayed within what the caller's role could
   already write. Each is now a `validation-failed` error, as in Hasura. A
   null *compared with* (`{id: {_eq: null}}`) is unchanged: it matches no
-  row.
+  row. So is a read whose whole `where` is null, which is a read with no
+  `where`.
 - **`_not` over an `_or` with an empty member matches no row.**
   `{_not: {_or: [{}]}}` matched every row, where Hasura matches none; in a
   permission's filter that is the whole table. An `_or` with an empty member
@@ -334,6 +335,23 @@ releases are described by their tags and the pull requests behind them.
 
 ### Changed
 
+- **A column a permission presets is no longer in that role's write
+  inputs.** With `set: {owner_id: "X-Hasura-User-Id"}` on a role's insert or
+  update permission, `owner_id` is not a field of its `_insert_input`,
+  `_set_input` or `_inc_input`, as in Hasura. It was offered and what was
+  sent for it was dropped without a word, so a client that set it was told
+  the write went as written. Such a request is now a `validation-failed`
+  error.
+- **A subscription with two root fields is refused**
+  (`subscriptions must select one top level field`), as the specification
+  and Hasura have it. The two were answered one at a time under one
+  operation id, each message holding half of what was asked for.
+- **A GraphQL function that writes has no `<name>_aggregate`** on the
+  mutation root. Hasura has none, and it was a second way to call the
+  function.
+- **A relationship that is a function is not offered as a nested insert.**
+  It has no key to write the new row under: a row inserted through one was
+  inserted attached to nothing.
 - **A GraphQL function outside the default schema is named after its
   schema**: `crm.find_notes` is the field `crm_find_notes`, as it is in
   Hasura and as a table there already was. It was `find_notes`, which a
