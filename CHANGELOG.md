@@ -3,6 +3,20 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A filter on a column whose name begins with `_` is applied.** It was dropped
+  without an error, so `GET /t?_id=eq.1` returned every row, and `PATCH` and
+  `DELETE` with only such a filter changed or deleted every row. `PUT` refused
+  a key with such a name, and a filter on the rows a function returns was
+  dropped the same way.
+- **A key that begins with `_` is read like any other**, so one whose value holds
+  no operator, such as a cache-busting `?_=1700000000`, is now 400 `PGRST100`,
+  as in PostgREST. It used to be ignored. A function called with `GET` still
+  takes it for an argument.
+
 ## 4.0.0
 
 Four REST answers move to what PostgREST gives -- a `+` in a query string, a
