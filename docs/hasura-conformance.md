@@ -152,9 +152,9 @@ one suppressed item, the cases stay open. A conformance percentage is a
 measurement, not a target to be reached by making the server describe itself
 falsely.
 
-**`_stream` subscriptions.** The cursor-based half of Hasura's subscription
-surface. The live queries beside it are done; this is a second shape with its
-own cursor types.
+**`_stream` subscriptions** are here, with Hasura's arguments and cursor
+types, on one cursor column as there. A custom name given to the root
+(`custom_root_fields.select_stream`) is not read: the root is `<table>_stream`.
 
 **An enum value beginning with `null`, `true` or `false`** was a gap until
 3.4.0. One line of async-graphql's grammar excluded any name that *starts with*
@@ -170,12 +170,6 @@ does not publish a `[patch]`, so the fix belongs upstream. It matters beyond
 conformance: any schema with a constraint or enum member named `nullable_x` or
 `truestore` hit it.
 
-**A `_by_pk` subscription to a row that is not there** is answered with an
-error, "non-null types require a return value", where Hasura answers `null`
-and a query here does too. async-graphql resolves whatever a subscription's
-stream yields as a value that is present, so there is no way to hand it an
-absent row. The subscription works again once the row exists.
-
 **A `numeric` keeps the digits a double can hold.** A number written in a
 document or sent as a JSON variable is read as a 64-bit float before this
 server sees it, and a `numeric` read back is a JSON number that passes through
@@ -185,8 +179,8 @@ is stored exactly; it is still rounded when read.
 
 **Found by running both servers on one database** (see
 [`scripts/hasura-diff`](../scripts/hasura-diff/README.md), from Hasura's own
-export of a schema built around permissions): `_stream` subscriptions and an
-insert through a manual relationship into a view are not here; `float8`, `smallint` and
+export of a schema built around permissions): an insert through a manual
+relationship into a view is not here; `float8`, `smallint` and
 `bpchar` are called `Float`, `Int` and `String` in the schema; a variable
 declared by Hasura's name is accepted.
 

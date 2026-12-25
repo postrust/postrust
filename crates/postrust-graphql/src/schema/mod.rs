@@ -977,6 +977,12 @@ pub struct QueryField {
     /// The description given to that aggregate root, if one was. `Some("")`
     /// means metadata said it has none.
     pub aggregate_description: Option<String>,
+    /// The name of this table's `_stream` subscription root, where it has
+    /// one: a list root this role reads rows of, not left off the
+    /// subscription root by `subscription_root_fields`. Named after the table
+    /// as the schema calls it, not after the `select` root: `Person_stream`
+    /// beside `people`, as in Hasura.
+    pub stream_name: Option<String>,
     /// Whether the aggregate root is built at all.
     ///
     /// The one thing a role's view of the schema cache cannot say. Dropping a
@@ -1040,6 +1046,7 @@ impl QueryField {
             description: Some(format!("fetch data from the table: \"{}\"", table.name)),
             aggregate_name: None,
             aggregate_description: None,
+            stream_name: None,
             aggregates: true,
             rows: true,
             exposed: RootExposure::ALL,
@@ -1090,6 +1097,7 @@ impl QueryField {
             )),
             aggregate_name: None,
             aggregate_description: None,
+            stream_name: None,
             aggregates: true,
             rows: true,
             exposed: RootExposure::ALL,
@@ -1554,6 +1562,9 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // root itself is not there. By key there is nothing to answer with at
         // all.
         list.rows = readable;
+        list.stream_name = (readable
+            && exposed(QueryRootField::Select, SubscriptionRootField::SelectStream).subscription)
+            .then(|| config.root_field_name(&format!("{}_stream", base_name)));
         if readable || list.aggregates {
             query_fields.push(list);
         }

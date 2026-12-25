@@ -340,10 +340,7 @@ pub enum SubscriptionRootField {
     SelectByPk,
     /// Numbers about the rows, live: `article_aggregate`.
     SelectAggregate,
-    /// The rows from a cursor onwards: `article_stream`.
-    ///
-    /// Read because Hasura's metadata may name it. This server generates no
-    /// streaming root, so naming it exposes nothing.
+    /// The rows from a cursor onwards, a batch at a time: `article_stream`.
     SelectStream,
 }
 

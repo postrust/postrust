@@ -33,7 +33,6 @@ KNOWN = [
      "an empty member of _or is dropped rather than true: fewer rows, never more"),
     ("note-insert-array-text", REFUSES, "bug", "an array is not read from PostgreSQL's own text for one"),
     ("big-numbers|bigint-string-set", ".", "bug", "numeric goes through a double"),
-    ("live-(pk(?!@chief)|variables)", REFUSES, "bug", "a subscription by key fails where there is no row"),
     ("blind-", REFUSES, "deliberate", "an empty where is refused where the role reads no column"),
     ("nullish-|update-check-null", REFUSES, "deliberate", "a check that comes to null refuses the row"),
     ("listed-scoped-to-user", ANSWERS, "deliberate",
@@ -42,7 +41,6 @@ KNOWN = [
      "a column only some parents grant is left out of an inherited role"),
 
     # -- not there
-    ("live-stream", REFUSES, "missing", "_stream subscriptions"),
     ("doc-unused-fragment|doc-fragment-wrong-type", REFUSES, "deliberate",
      "the GraphQL specification refuses the document and Hasura does not"),
 

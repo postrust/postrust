@@ -539,7 +539,10 @@ unless Apollo Federation is enabled, where the root types are `Query`,
 `Mutation` and `Subscription`. The subscription root mirrors the query root —
 `author`, `author_by_pk` and `author_aggregate`, with the same arguments — and
 each of its fields is a live query: the answer now, and the answer again
-whenever it changes. See [Realtime](./realtime.md).
+whenever it changes. Functions of the query root are there too. Beside them,
+`author_stream(batch_size: 10, cursor: {initial_value: {id: 0}, ordering:
+ASC}, where: {…})` is not a live query but a stream: the rows past the cursor,
+a batch at a time, each sent once. See [Realtime](./realtime.md).
 
 ### Queries
 

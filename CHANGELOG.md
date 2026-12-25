@@ -88,6 +88,16 @@ releases are described by their tags and the pull requests behind them.
 
 ### Added
 
+- **GraphQL: `<table>_stream` subscriptions.** `subscription {
+  event_stream(batch_size: 10, cursor: {initial_value: {id: 0}}) { id } }`
+  answers with the rows past the cursor, a batch at a time, and each batch
+  moves the cursor to its last row: nothing is sent twice, and a row changed
+  behind the cursor is not sent again. `ordering: DESC` reads downwards and
+  `where` narrows, under the table's select permission and row limit. The
+  arguments and input types are Hasura's; as there, a cursor is on one
+  column. `subscription_root_fields` naming `select_stream` now decides
+  whether a role has it. A custom name for the root is still not read: it is
+  `<table>_stream`.
 - **GraphQL: a function returning one row is a root field.** `RETURNS
   project`, where there was only `RETURNS SETOF project`: the field is that
   row or null, not a list, with `<name>_aggregate` beside it where the role
@@ -411,6 +421,11 @@ releases are described by their tags and the pull requests behind them.
 
 ### Fixed
 
+- **A subscription to a row that is not there answers `null` and goes on.**
+  `subscription { task_by_pk(id: 7) { id title } }` for a row that did not
+  exist, or that the role may not read, failed with `internal: non-null
+  types require a return value` and ended. It is now `{"task_by_pk": null}`,
+  followed by the row if it appears and `null` again if it goes.
 - **A fractional number in a GraphQL variable is accepted for a typed
   column.** `{"x": 0.5}` for `$x: Float!` was refused with `Invalid value
   for argument ..., expected type "Float"`: with the arbitrary-precision

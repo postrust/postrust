@@ -137,6 +137,10 @@ pub struct GraphQLContext {
     /// The headers this request came with, for an input check that asked to
     /// be sent them. Read by nothing else.
     pub client_headers: Arc<Vec<(String, String)>>,
+    /// The key a subscription to one row is answering under, set where the
+    /// row is not there. See `AbsentRow` beside the live queries: a stream
+    /// has no way to yield "no row", so it says so here.
+    pub(crate) absent_row: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl GraphQLContext {
@@ -154,6 +158,7 @@ impl GraphQLContext {
             config: Arc::new(AppConfig::default()),
             validator: None,
             client_headers: Arc::default(),
+            absent_row: Arc::default(),
         }
     }
 

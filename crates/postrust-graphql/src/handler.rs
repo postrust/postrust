@@ -125,6 +125,43 @@ impl Extension for NullableFederationEntity {
     }
 }
 
+/// Answers `null` for a subscription to one row that is not there.
+///
+/// See where a live query is read: the absence is noted on the request's
+/// context, and the response the library made of it -- an error -- is
+/// replaced by the answer it stands for. This is the hook around a whole
+/// response, run once for each, and not the one around every field.
+struct AbsentRow;
+
+impl ExtensionFactory for AbsentRow {
+    fn create(&self) -> Arc<dyn Extension> {
+        Arc::new(Self)
+    }
+}
+
+#[async_graphql::async_trait::async_trait]
+impl Extension for AbsentRow {
+    async fn execute(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        operation_name: Option<&str>,
+        next: async_graphql::extensions::NextExecute<'_>,
+    ) -> async_graphql::Response {
+        let response = next.run(ctx, operation_name).await;
+        let absent = ctx
+            .data_opt::<GraphQLContext>()
+            .and_then(|gql_ctx| gql_ctx.absent_row.lock().ok()?.take());
+        match absent {
+            Some(key) => {
+                let mut data = async_graphql::indexmap::IndexMap::new();
+                data.insert(async_graphql::Name::new(key), Value::Null);
+                async_graphql::Response::new(Value::Object(data))
+            }
+            None => response,
+        }
+    }
+}
+
 /// Build one schema for each role the permission document names.
 ///
 /// Each is built from a cache reduced to what that role may see, so nothing in
@@ -976,9 +1013,9 @@ fn rows_lookup(
                                 one: !many,
                             };
                             match &aggregate {
-                                None => {
-                                    all.extend(query_rows_joined(&ctx, &spec, Some(join)).await?.1)
-                                }
+                                None => all.extend(
+                                    query_rows_joined(&ctx, &spec, Some(join), None).await?.1,
+                                ),
                                 // Kept as the one thing each key has.
                                 Some(aggregate) => {
                                     for value in
@@ -1393,6 +1430,18 @@ fn build_dynamic_schema(
             let state = Arc::clone(&entity_state);
             FieldFuture::new(async move { resolve_entities(&ctx, state.as_ref()).await })
         });
+    }
+
+    // What the stream fields of the subscription root name.
+    if subscription.is_some() {
+        builder = builder.extension(AbsentRow);
+        let (inputs, ordering) = stream_inputs(generated, names.as_ref());
+        for input in inputs {
+            builder = builder.register(input);
+        }
+        if let Some(ordering) = ordering {
+            builder = builder.register(ordering);
+        }
     }
 
     // Register all object types
@@ -3323,6 +3372,56 @@ fn create_subscription_type(
             roots.push((field.name.clone(), gql_field));
         }
 
+        // The same rows as a stream: past a cursor, a batch at a time. Hasura's
+        // `<table>_stream`, with its arguments.
+        if let Some((columns, stream_name)) =
+            stream_columns(generated, field, names.as_ref()).zip(field.stream_name.clone())
+        {
+            let stream_spec = Arc::new(QueryFieldSpec {
+                schema_name: field.schema_name.clone(),
+                table_name: field.table_name.clone(),
+                type_name: field.type_name.clone(),
+                is_by_pk: false,
+                pk_columns: Vec::new(),
+                max_rows,
+                relationships: Arc::clone(&relationships),
+                names: Arc::clone(&names),
+                call: None,
+            });
+            let stream_watched = vec![crate::subscription::table_channel_name(
+                &field.schema_name,
+                &field.table_name,
+            )];
+            let stream_field = SubscriptionField::new(
+                &stream_name,
+                TypeRef::named_nn_list_nn(&field.type_name),
+                move |ctx| {
+                    let spec = Arc::clone(&stream_spec);
+                    let watched = stream_watched.clone();
+                    let columns = columns.clone();
+                    SubscriptionFieldFuture::new(async move {
+                        let cursor = StreamCursor::from_arguments(&ctx, &spec, &columns)?;
+                        let wake = wake_on(&ctx, &watched, refresh).await;
+                        Ok(live(ctx, LiveSource::Stream(spec, cursor), wake))
+                    })
+                },
+            )
+            .argument(InputValue::new("batch_size", TypeRef::named_nn("Int")))
+            .argument(InputValue::new(
+                "cursor",
+                TypeRef::named_list_nn(stream_cursor_input_name(&spec_type_name)),
+            ))
+            .argument(InputValue::new(
+                "where",
+                TypeRef::named(crate::input::bool_exp::bool_exp_type_name(&spec_type_name)),
+            ))
+            .description(format!(
+                "fetch data from the table in a streaming manner: \"{}\"",
+                field.table_name
+            ));
+            roots.push((stream_name, stream_field));
+        }
+
         // A live query mirrors the query root, so an aggregate the role may not
         // ask for once is not one it may ask for continuously either. What is
         // left out of one root's list alone is left out of that root alone.
@@ -3481,6 +3580,96 @@ fn create_subscription_type(
     subscription
 }
 
+/// The name of a table's stream cursor input.
+fn stream_cursor_input_name(local_type_name: &str) -> String {
+    format!("{}_stream_cursor_input", local_type_name)
+}
+
+/// The columns a stream of this field may keep its cursor on, as the schema
+/// names them and as the table does -- or `None` where the field has no
+/// stream (see [`crate::schema::QueryField::stream_name`]) or the table no
+/// column to keep a cursor on.
+fn stream_columns(
+    generated: &GeneratedSchema,
+    field: &crate::schema::QueryField,
+    names: &crate::names::NameOverrides,
+) -> Option<Arc<Vec<(String, String)>>> {
+    field.stream_name.as_ref()?;
+    let object = generated.object_types.get(&field.type_name)?;
+    let mut columns: Vec<(String, String)> = object
+        .table
+        .columns
+        .keys()
+        .filter_map(|column| {
+            let exposed = names
+                .column(&field.schema_name, &field.table_name, column)
+                .unwrap_or(column);
+            object
+                .fields
+                .iter()
+                .any(|shown| shown.name == exposed && shown.arguments.is_empty())
+                .then(|| (exposed.to_string(), column.clone()))
+        })
+        .collect();
+    columns.sort();
+    (!columns.is_empty()).then(|| Arc::new(columns))
+}
+
+/// The input types the stream fields name: a cursor per table, the values it
+/// may start from, and the one enum saying which way it runs.
+fn stream_inputs(
+    generated: &GeneratedSchema,
+    names: &crate::names::NameOverrides,
+) -> (Vec<InputObject>, Option<Enum>) {
+    let mut inputs = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for field in &generated.query_fields {
+        let Some(columns) = stream_columns(generated, field, names) else {
+            continue;
+        };
+        if !seen.insert(field.local_type_name.clone()) {
+            continue;
+        }
+        let Some(object) = generated.object_types.get(&field.type_name) else {
+            continue;
+        };
+        let value_name = format!("{}_stream_cursor_value_input", field.local_type_name);
+        let mut value = InputObject::new(&value_name)
+            .description("Initial value of the column from where the streaming should start");
+        for (exposed, _) in columns.iter() {
+            if let Some(shown) = object.fields.iter().find(|shown| &shown.name == exposed) {
+                value = value.field(InputValue::new(
+                    exposed,
+                    write_type_ref(&shown.graphql_type),
+                ));
+            }
+        }
+        inputs.push(value);
+        inputs.push(
+            InputObject::new(stream_cursor_input_name(&field.local_type_name))
+                .description(format!(
+                    "Streaming cursor of the table \"{}\"",
+                    field.table_name
+                ))
+                .field(
+                    InputValue::new("initial_value", TypeRef::named_nn(&value_name))
+                        .description("Stream column input with initial value"),
+                )
+                .field(
+                    InputValue::new("ordering", TypeRef::named("cursor_ordering"))
+                        .description("cursor ordering"),
+                ),
+        );
+    }
+    let ordering = (!inputs.is_empty()).then(|| {
+        Enum::new("cursor_ordering")
+            .description("ordering argument of a cursor")
+            .item(EnumItem::new("ASC").description("ascending ordering of the cursor"))
+            .item(EnumItem::new("DESC").description("descending ordering of the cursor"))
+    });
+    (inputs, ordering)
+}
+
 /// What tells a live query its answer may have changed.
 ///
 /// Every notification on the tables it reads, and a slow tick beside them.
@@ -3536,6 +3725,8 @@ async fn wake_on(
 enum LiveSource {
     Rows(Arc<QueryFieldSpec>),
     Aggregate(Arc<AggregateSpec>),
+    /// Not a live query: see [`StreamCursor`].
+    Stream(Arc<QueryFieldSpec>, StreamCursor),
 }
 
 /// Read one answer, and the value to compare it against the last one by.
@@ -3555,6 +3746,13 @@ async fn read_live<'a>(
             let value = aggregate_value(ctx, spec).await?;
             let seen = serde_json::to_value(&value).unwrap_or_default();
             Ok((seen, Some(FieldValue::value(value))))
+        }
+        LiveSource::Stream(spec, cursor) => {
+            let rows = query_rows_joined(ctx, spec, None, Some(cursor)).await?.0;
+            Ok((
+                serde_json::Value::Array(rows.clone()),
+                rows_as_field_value(rows, false),
+            ))
         }
     }
 }
@@ -3581,6 +3779,9 @@ fn live<'a>(
         started: bool,
         /// An error has been sent, and the subscription ends after it.
         failed: bool,
+        /// A stream's last batch was full, so there may be more to read now
+        /// rather than at the next wake.
+        more: bool,
         /// Counts this subscription as open for as long as its stream lives.
         _active: crate::subscription::ActiveSubscription,
     }
@@ -3593,6 +3794,7 @@ fn live<'a>(
             sent: None,
             started: false,
             failed: false,
+            more: false,
             _active: crate::subscription::ActiveSubscription::open(),
         },
         |mut live: Live<'a>| async move {
@@ -3600,11 +3802,11 @@ fn live<'a>(
                 return None;
             }
             loop {
-                if live.started {
+                if live.started && !live.more {
                     live.wake.next().await?;
-                } else {
-                    live.started = true;
                 }
+                live.started = true;
+                live.more = false;
                 let read = read_live(&live.ctx, &live.source).await;
                 match read {
                     // An error ends the subscription: the client asked
@@ -3619,15 +3821,53 @@ fn live<'a>(
                         return Some((Err(e), live));
                     }
                     Ok((seen, value)) => {
+                        // A stream sends what is past its cursor and moves
+                        // the cursor there; with nothing past it, there is
+                        // nothing to send.
+                        if let LiveSource::Stream(_, cursor) = &mut live.source {
+                            let rows = seen.as_array().map(Vec::as_slice).unwrap_or_default();
+                            let Some(last) = rows.last() else {
+                                continue;
+                            };
+                            live.more = rows.len() as i64 >= cursor.batch;
+                            match last.get(&cursor.field) {
+                                Some(value) if !value.is_null() => cursor.after = value.clone(),
+                                // A null sorts past every value: nothing can
+                                // come after it, and reading on from the same
+                                // place would send this batch again.
+                                _ => {
+                                    live.failed = true;
+                                }
+                            }
+                            let value = value.unwrap_or_else(|| FieldValue::value(Value::Null));
+                            return Some((Ok(value), live));
+                        }
                         if live.sent.as_ref() == Some(&seen) {
                             continue;
                         }
                         live.sent = Some(seen);
-                        // An absent row is answered "non-null types require a
-                        // return value" where a field of it is non-null: the
+                        // An absent row cannot be yielded as one: the
                         // library resolves what a stream yields as a value
-                        // that is there, and has no way to be told otherwise.
-                        let value = value.unwrap_or_else(|| FieldValue::value(Value::Null));
+                        // that is there, and a null resolved as a row is
+                        // "non-null types require a return value" at its
+                        // first non-null field -- an error, which also ends
+                        // the subscription. So the absence is noted where
+                        // [`AbsentRow`] finds it, and the answer that goes
+                        // out is the `{"task_by_pk": null}` it stands for.
+                        // The subscription goes on: the row may yet be there.
+                        let value = match value {
+                            Some(value) => value,
+                            None => {
+                                let field = live.ctx.field();
+                                let key = field.alias().unwrap_or_else(|| field.name());
+                                if let Ok(gql_ctx) = live.ctx.data::<GraphQLContext>() {
+                                    if let Ok(mut absent) = gql_ctx.absent_row.lock() {
+                                        *absent = Some(key.to_string());
+                                    }
+                                }
+                                FieldValue::value(Value::Null)
+                            }
+                        };
                         return Some((Ok(value), live));
                     }
                 }
@@ -5099,7 +5339,93 @@ async fn query_rows(
     ctx: &ResolverContext<'_>,
     spec: &QueryFieldSpec,
 ) -> Result<Vec<serde_json::Value>, async_graphql::Error> {
-    Ok(query_rows_joined(ctx, spec, None).await?.0)
+    Ok(query_rows_joined(ctx, spec, None, None).await?.0)
+}
+
+/// Where a `_stream` subscription has read to, and how it reads on.
+///
+/// A stream is not a live query: it answers with the rows past a cursor, a
+/// batch at a time, and each batch moves the cursor to its last row. What has
+/// been sent is never sent again, and a row changed behind the cursor is not
+/// news.
+#[derive(Clone)]
+struct StreamCursor {
+    /// The column, as the schema names it and as the table does.
+    field: String,
+    column: String,
+    descending: bool,
+    /// The value the next batch comes after.
+    after: serde_json::Value,
+    batch: i64,
+}
+
+impl StreamCursor {
+    /// Read from a stream field's arguments.
+    fn from_arguments(
+        ctx: &ResolverContext<'_>,
+        spec: &QueryFieldSpec,
+        columns: &[(String, String)],
+    ) -> Result<Self, async_graphql::Error> {
+        let batch = ctx
+            .args
+            .try_get("batch_size")
+            .ok()
+            .and_then(|v| v.i64().ok())
+            .filter(|batch| *batch > 0)
+            .ok_or_else(|| validation_error("batch_size takes a number above zero"))?;
+        let cursor = ctx
+            .args
+            .try_get("cursor")
+            .ok()
+            .map(|v| accessor_to_json(&v))
+            .unwrap_or_default();
+        // A list, of which one object is one item; and nulls in it are none.
+        let cursors: Vec<&serde_json::Value> = match &cursor {
+            serde_json::Value::Array(items) => items.iter().filter(|c| !c.is_null()).collect(),
+            serde_json::Value::Null => Vec::new(),
+            one => vec![one],
+        };
+        let [cursor] = cursors.as_slice() else {
+            return Err(validation_error(match cursors.len() {
+                0 => "a stream needs a cursor to start from",
+                _ => "multiple column cursors are not supported yet",
+            }));
+        };
+        let initial: Vec<(&String, &serde_json::Value)> = cursor
+            .get("initial_value")
+            .and_then(serde_json::Value::as_object)
+            .map(|initial| initial.iter().filter(|(_, v)| !v.is_null()).collect())
+            .unwrap_or_default();
+        let [(field, after)] = initial.as_slice() else {
+            return Err(validation_error(match initial.len() {
+                0 => "a cursor's initial_value names the column to start from, and its value",
+                _ => "multiple column cursors are not supported yet",
+            }));
+        };
+        let column = columns
+            .iter()
+            .find(|(exposed, _)| exposed == *field)
+            .map(|(_, column)| column.clone())
+            .ok_or_else(|| {
+                validation_error(format!(
+                    "\"{}\" is not a column of \"{}\" a cursor can be on",
+                    field, spec.table_name
+                ))
+            })?;
+        Ok(Self {
+            field: (*field).clone(),
+            column,
+            descending: cursor.get("ordering").and_then(serde_json::Value::as_str) == Some("DESC"),
+            after: (*after).clone(),
+            batch,
+        })
+    }
+
+    /// The condition that is "past the cursor", as a client would write it.
+    fn past(&self) -> serde_json::Value {
+        let comparison = if self.descending { "_lt" } else { "_gt" };
+        serde_json::json!({ self.field.as_str(): { comparison: self.after } })
+    }
 }
 
 /// How many keys one statement reads the rows of.
@@ -5137,6 +5463,7 @@ async fn query_rows_joined(
     ctx: &ResolverContext<'_>,
     spec: &QueryFieldSpec,
     joined: Option<Joined<'_>>,
+    stream: Option<&StreamCursor>,
 ) -> Result<(Vec<serde_json::Value>, Vec<Vec<serde_json::Value>>), async_graphql::Error> {
     let schema_name = spec.schema_name.as_str();
     let table_name = spec.table_name.as_str();
@@ -5153,7 +5480,12 @@ async fn query_rows_joined(
     debug!("Resolving query for table: {}", table_name);
 
     // Extract pagination arguments
-    let requested_limit: Option<i64> = ctx.args.try_get("limit").ok().and_then(|v| v.i64().ok());
+    // A stream's batch is its limit: what is asked for, under the same
+    // ceilings.
+    let requested_limit: Option<i64> = match stream {
+        Some(stream) => Some(stream.batch),
+        None => ctx.args.try_get("limit").ok().and_then(|v| v.i64().ok()),
+    };
 
     let offset: Option<i64> = ctx.args.try_get("offset").ok().and_then(|v| v.i64().ok());
 
@@ -5293,6 +5625,14 @@ async fn query_rows_joined(
                 .map(|v| accessor_to_json(&v))
                 .filter(|v| !v.is_null()),
         };
+        // Past the cursor, and whatever else was asked.
+        let requested = match (stream, requested) {
+            (None, requested) => requested,
+            (Some(stream), None) => Some(stream.past()),
+            (Some(stream), Some(requested)) => {
+                Some(serde_json::json!({"_and": [requested, stream.past()]}))
+            }
+        };
         let permission = permission_predicate(
             &gql_ctx.caller(),
             spec.names.as_ref(),
@@ -5360,6 +5700,18 @@ async fn query_rows_joined(
     // has anything to do.
     let (order_sql, distinct_on) = if is_by_pk {
         (String::new(), Vec::new())
+    } else if let Some(stream) = stream {
+        // In the cursor's order and no other: the last row of a batch is
+        // where the next one starts.
+        (
+            format!(
+                " ORDER BY {}.{} {}",
+                source_ref,
+                postrust_sql::escape_ident(&stream.column),
+                if stream.descending { "DESC" } else { "ASC" }
+            ),
+            Vec::new(),
+        )
     } else {
         (
             build_order_by_clause(
@@ -13128,28 +13480,31 @@ mod tests {
         const ROWS: &str = "posts";
         const BY_PK: &str = "posts_by_pk";
         const COUNT: &str = "posts_aggregate";
+        const STREAM: &str = "posts_stream";
         let all: &[&str] = &[ROWS, COUNT, BY_PK];
+        // The subscription root has the stream beside them.
+        let live: &[&str] = &[ROWS, COUNT, BY_PK, STREAM];
 
         let cases: &[(&str, &[&str], &[&str])] = &[
-            ("", all, all),
+            ("", all, live),
             (
                 r#", "query_root_fields": null, "subscription_root_fields": null"#,
                 all,
-                all,
+                live,
             ),
-            (r#", "query_root_fields": []"#, &[], all),
+            (r#", "query_root_fields": []"#, &[], live),
             (r#", "subscription_root_fields": []"#, all, &[]),
             (
                 r#", "query_root_fields": [], "subscription_root_fields": []"#,
                 &[],
                 &[],
             ),
-            (r#", "query_root_fields": ["select"]"#, &[ROWS], all),
-            (r#", "query_root_fields": ["select_by_pk"]"#, &[BY_PK], all),
+            (r#", "query_root_fields": ["select"]"#, &[ROWS], live),
+            (r#", "query_root_fields": ["select_by_pk"]"#, &[BY_PK], live),
             (
                 r#", "query_root_fields": ["select_aggregate"]"#,
                 &[COUNT],
-                all,
+                live,
             ),
             (r#", "subscription_root_fields": ["select"]"#, all, &[ROWS]),
             (
@@ -13162,17 +13517,16 @@ mod tests {
                 all,
                 &[COUNT],
             ),
-            // There is no streaming root here, so this lists nothing.
             (
                 r#", "subscription_root_fields": ["select_stream"]"#,
                 all,
-                &[],
+                &[STREAM],
             ),
             (
                 r#", "query_root_fields": ["select_by_pk", "select"],
                      "subscription_root_fields": ["select_aggregate", "select_stream"]"#,
                 &[ROWS, BY_PK],
-                &[COUNT],
+                &[COUNT, STREAM],
             ),
         ];
         for (keys, query, subscription) in cases {

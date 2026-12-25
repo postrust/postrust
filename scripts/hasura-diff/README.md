@@ -112,5 +112,9 @@ Then with functions returning one row, subscriptions to functions and
 `@cached` read: 1,956 identical; 169 `noise`, 43 `deliberate`, 36 `bug`,
 4 `missing` (`_stream`), none `new`.
 
+Then with `_stream` subscriptions and a subscription to an absent row
+answered `null`: 1,971 identical; 169 `noise`, 43 `deliberate`, 25 `bug`,
+nothing `missing`, none `new`.
+
 The 123 are the shapes next to what had been fixed, and conditions that are no
 condition: `where: {owner: null}`, which Hasura refuses, was every row.

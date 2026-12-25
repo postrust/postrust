@@ -3711,6 +3711,153 @@ async fn a_function_of_one_row_is_a_row_and_a_function_is_subscribed_to() {
     drop_schema(&pool, &schema).await;
 }
 
+/// A stream answers with the rows past its cursor, a batch at a time, and a
+/// subscription to a row that is not there answers null and goes on.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_stream_reads_on_from_its_cursor_and_an_absent_row_is_null() {
+    use futures::StreamExt;
+
+    let pool = connect().await;
+    let schema = unique_schema_name("stream");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.event (id int PRIMARY KEY, kind text NOT NULL);
+         INSERT INTO {schema}.event VALUES (1, 'a'), (2, 'b'), (3, 'a');"
+    )))
+    .await
+    .expect("create failed");
+    let schemas = vec![schema.clone()];
+    let cache = SchemaCache::load(&pool, &schemas)
+        .await
+        .expect("failed to load schema cache");
+    let mut config = SchemaConfig::default();
+    config.exposed_schemas = schemas.clone();
+    config.enable_mutations = true;
+    config.enable_subscriptions = true;
+    config.subscription_refresh_seconds = 1;
+    let state = Arc::new(
+        GraphQLState::new(pool.clone(), Arc::new(cache), config)
+            .expect("failed to build GraphQL schema"),
+    );
+    let subscribe = |query: &'static str| {
+        let state = Arc::clone(&state);
+        let pool = pool.clone();
+        let schemas = schemas.clone();
+        async move {
+            let cache = SchemaCache::load(&pool, &schemas)
+                .await
+                .expect("failed to load schema cache");
+            let ctx = GraphQLContext::new(
+                pool.clone(),
+                SchemaCacheRef::from_static(cache),
+                AuthResult {
+                    role: TEST_ROLE.to_string(),
+                    claims: HashMap::new(),
+                },
+            );
+            async_graphql::Executor::execute_stream(
+                &state.schema,
+                Request::new(query).data(ctx).data(pool.clone()),
+                None,
+            )
+        }
+    };
+    async fn next(
+        stream: &mut (impl futures::Stream<Item = async_graphql::Response> + Unpin),
+    ) -> serde_json::Value {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("no answer arrived")
+            .expect("the stream ended");
+        postrust_graphql::hasura::envelope(response)
+    }
+
+    let mut stream = Box::pin(
+        subscribe(
+            "subscription { event_stream(batch_size: 2, cursor: {initial_value: {id: 0}}) { id } }",
+        )
+        .await,
+    );
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 1}, {"id": 2}]}})
+    );
+    // A full batch is followed at once by what is left, and nothing is sent
+    // twice.
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 3}]}})
+    );
+    // A row changed behind the cursor is not news; one past it is.
+    pool.execute(AssertSqlSafe(format!(
+        "UPDATE {schema}.event SET kind = 'z' WHERE id = 1;
+         INSERT INTO {schema}.event VALUES (4, 'a')"
+    )))
+    .await
+    .expect("write failed");
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 4}]}})
+    );
+    drop(stream);
+
+    // Downwards, and narrowed.
+    let mut stream = Box::pin(
+        subscribe(
+            "subscription { event_stream(batch_size: 10, where: {kind: {_eq: \"a\"}},
+                 cursor: [{initial_value: {id: 4}, ordering: DESC}]) { id kind } }",
+        )
+        .await,
+    );
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 3, "kind": "a"}]}})
+    );
+    drop(stream);
+
+    for refused in [
+        "subscription { event_stream(batch_size: 0, cursor: {initial_value: {id: 0}}) { id } }",
+        "subscription { event_stream(batch_size: 1, cursor: {initial_value: {id: 0, kind: \"a\"}}) { id } }",
+        "subscription { event_stream(batch_size: 1, cursor: {initial_value: {}}) { id } }",
+        "subscription { event_stream(batch_size: 1, cursor: []) { id } }",
+    ] {
+        let mut stream = Box::pin(subscribe(refused).await);
+        let answer = next(&mut stream).await;
+        assert!(answer.get("errors").is_some(), "{refused}: {answer}");
+    }
+
+    // A row that is not there yet: null now, and the row when it is.
+    let mut stream =
+        Box::pin(subscribe("subscription { soon: event_by_pk(id: 9) { id kind } }").await);
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"soon": null}})
+    );
+    pool.execute(AssertSqlSafe(format!(
+        "INSERT INTO {schema}.event VALUES (9, 'late')"
+    )))
+    .await
+    .expect("insert failed");
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"soon": {"id": 9, "kind": "late"}}})
+    );
+    // And null again once it is gone.
+    pool.execute(AssertSqlSafe(format!(
+        "DELETE FROM {schema}.event WHERE id = 9"
+    )))
+    .await
+    .expect("delete failed");
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"soon": null}})
+    );
+    drop(stream);
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// A live query answers now, and answers again when what it answered stops
 /// being true. This drives the refresh rather than the notifications, because
 /// the test schema carries no trigger -- which is exactly the case the refresh
