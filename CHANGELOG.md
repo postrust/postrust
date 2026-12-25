@@ -16,8 +16,7 @@ releases are described by their tags and the pull requests behind them.
   {owner: null})` deleted them all. It affected every release with the
   GraphQL API, up to 4.0.0, and stayed within what the caller's role could
   already write. Each is now a `validation-failed` error, as in Hasura. A
-  null *compared with* (`{id: {_eq: null}}`) is unchanged: it matches no
-  row. So is a read whose whole `where` is null, which is a read with no
+  A read whose whole `where` is null is unchanged: it is a read with no
   `where`.
 - **`_not` over an `_or` with an empty member matches no row.**
   `{_not: {_or: [{}]}}` matched every row, where Hasura matches none; in a
@@ -335,6 +334,13 @@ releases are described by their tags and the pull requests behind them.
 
 ### Changed
 
+- **A null compared with a column is refused** in a GraphQL `where`:
+  `{id: {_eq: null}}`, `{title: null}`, and `{id: {_eq: $id}}` with `$id`
+  never set are `validation-failed` errors, as in Hasura. They matched no
+  row, so a query answered nothing and a delete removed nothing, and neither
+  said that a variable had been forgotten. `_is_null` is how null is asked
+  about. Only what a client writes is checked: a permission's filter is
+  read as it was.
 - **A column a permission presets is no longer in that role's write
   inputs.** With `set: {owner_id: "X-Hasura-User-Id"}` on a role's insert or
   update permission, `owner_id` is not a field of its `_insert_input`,
@@ -379,6 +385,9 @@ releases are described by their tags and the pull requests behind them.
 
 ### Fixed
 
+- **One expression where `_and` or `_or` takes a list is a list of one**,
+  the coercion GraphQL gives a list input: `where: {_or: {id: {_eq: 1}}}`
+  was refused.
 - **`insert_x(objects: [])` writes nothing and answers `affected_rows: 0`**,
   as Hasura does. It was an error, which a client that builds the list from
   what it has to save met whenever it had nothing.

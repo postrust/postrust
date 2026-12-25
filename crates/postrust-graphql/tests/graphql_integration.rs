@@ -2736,8 +2736,44 @@ async fn a_delete_whose_condition_is_null_deletes_nothing() {
     assert_eq!(data["project"].as_array().map(Vec::len), Some(2));
     assert_eq!(data["project_aggregate"]["aggregate"]["count"], 2);
 
+    // One expression where `_or` takes a list is a list of one.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ project(where: {_or: {id: {_eq: 10}}}) { id } }",
+    )
+    .await;
+    assert_eq!(data["project"], serde_json::json!([{"id": 10}]));
+    // A null compared with is refused in a read too, rather than matching
+    // nothing and not saying why.
+    for condition in [
+        "{id: {_eq: null}}",
+        "{id: null}",
+        "{owner: {name: {_neq: null}}}",
+    ] {
+        let refused = execute_err(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ project(where: {condition}) {{ id }} }}"),
+        )
+        .await;
+        assert!(refused.contains("null"), "{condition}: {refused}");
+    }
+    let refused = execute_err(
+        &state,
+        &pool,
+        &schema,
+        "query ($id: Int) { project(where: {id: {_eq: $id}}) { id } }",
+    )
+    .await;
+    assert!(refused.contains("null"), "{refused}");
+
     for condition in [
         "null",
+        "{id: {_eq: null}}",
+        "{id: null}",
         "{owner: null}",
         "{_not: null}",
         "{_or: [{id: {_eq: 999}}, {owner: null}]}",

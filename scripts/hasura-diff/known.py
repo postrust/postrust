@@ -19,8 +19,8 @@ REFUSES = "postrust-refuses-what-hasura-answers"
 KNOWN = [
     # -- Postrust serves what Hasura does not
     ("agg-view-pk", ANSWERS, "bug", "a view gets a _by_pk root from a key worked out for it"),
-    ("^(unset-|null-text-column|null-delete-column|doc-variable-unset)", f"{ANSWERS}|error-code", "bug",
-     "null, or a variable left out, is compared with instead of refused"),
+    ("^unset-(set|insert)", "error-code", "bug",
+     "a null written to a column that takes none is refused by the database, not before it"),
     ("doc-variable-extra", ANSWERS, "noise", "a variable nothing declares is ignored"),
     ("where-enum-gt", ANSWERS, "noise", "an enum table's column can be compared for order"),
     ("rel-computed-table-aggregate", ANSWERS, "noise",
@@ -34,7 +34,6 @@ KNOWN = [
     ("delete-cascade", "data", "bug", "what a delete cascades to is still in `returning`"),
     ("live-(pk(?!@chief)|variables)", REFUSES, "bug", "a subscription by key fails where there is no row"),
     ("variable-of-type", REFUSES, "bug", "float8, smallint and bpchar go by other names"),
-    ("where-or-single", REFUSES, "bug", "one expression is not read as a list of one"),
     ("blind-", REFUSES, "deliberate", "an empty where is refused where the role reads no column"),
     ("nullish-|update-check-null", REFUSES, "deliberate", "a check that comes to null refuses the row"),
     ("listed-scoped-to-user", ANSWERS, "deliberate",

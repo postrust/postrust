@@ -4517,7 +4517,7 @@ async fn aggregate_values(
             &spec.schema_name,
             &spec.table_name,
         )?;
-        if let Some(predicate) = and_predicates(requested, permission) {
+        if let Some(predicate) = and_predicates(requested, permission)? {
             let guard = gql_ctx
                 .schema_cache
                 .get()
@@ -5175,7 +5175,7 @@ async fn query_rows_joined(
             table_name,
         )?;
 
-        if let Some(predicate) = and_predicates(requested, permission) {
+        if let Some(predicate) = and_predicates(requested, permission)? {
             let guard = gql_ctx
                 .schema_cache
                 .get()
@@ -5628,7 +5628,7 @@ async fn resolve_mutation<'a>(
                         table_name,
                         crate::role::Verb::Update,
                     )?,
-                ),
+                )?,
                 relationships.as_ref(),
                 names.as_ref(),
             )
@@ -5802,7 +5802,7 @@ async fn resolve_mutation<'a>(
                     table_name,
                     crate::role::Verb::Update,
                 )?,
-            );
+            )?;
 
             execute_update(
                 pool,
@@ -5857,7 +5857,7 @@ async fn resolve_mutation<'a>(
                     table_name,
                     crate::role::Verb::Delete,
                 )?,
-            );
+            )?;
 
             execute_delete(
                 pool,
@@ -6736,7 +6736,7 @@ fn insert_row<'life>(
                         crate::role::Verb::Update,
                     )?;
                     let requested = spec.get("where").filter(|f| !f.is_null()).cloned();
-                    let condition = match and_predicates(requested, granted) {
+                    let condition = match and_predicates(requested, granted)? {
                         Some(filter) => {
                             let filter = &filter;
                             let type_name = context
@@ -7986,17 +7986,76 @@ fn permission_limit(
 /// downstream -- parameter numbering, relationship resolution, the `EXISTS`
 /// that a relationship predicate becomes -- happens once, in one place, for
 /// both halves.
+///
+/// And where the request's half is checked for what only a request can get
+/// wrong: see [`no_null_compared`]. Here because this is the last place the
+/// two are apart -- a permission is written by whoever runs the server, and is
+/// read as it always was.
 fn and_predicates(
     request: Option<serde_json::Value>,
     permission: Option<serde_json::Value>,
-) -> Option<serde_json::Value> {
-    match (request, permission) {
+) -> Result<Option<serde_json::Value>, async_graphql::Error> {
+    if let Some(request) = &request {
+        no_null_compared(request)?;
+    }
+    Ok(match (request, permission) {
         (None, None) => None,
         (Some(only), None) | (None, Some(only)) => Some(only),
         (Some(request), Some(permission)) => {
             Some(serde_json::json!({ "_and": [request, permission] }))
         }
+    })
+}
+
+/// Refuse a null where a comparison, or what it compares with, belongs.
+///
+/// `where: {id: {_eq: $id}}` with `$id` never set is a comparison with null,
+/// which is true of no row: the query answered nothing and the delete removed
+/// nothing, and neither said why. Hasura refuses both -- "unexpected null
+/// value" -- and so does this, since a client that forgot a variable is
+/// better told than answered. `{title: null}` is the same mistake one level
+/// up. `_is_null` is how null is asked about.
+///
+/// What is walked is a `<table>_bool_exp` as a client wrote it: a column over
+/// its comparisons, a relationship over another expression, an aggregate over
+/// its predicate. An object with an operator in it is a comparison and
+/// anything else is walked into, which reaches all three without knowing
+/// which is which.
+fn no_null_compared(expression: &serde_json::Value) -> Result<(), async_graphql::Error> {
+    let serde_json::Value::Object(fields) = expression else {
+        return Ok(());
+    };
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("_and" | "_or", serde_json::Value::Array(members)) => {
+                members.iter().try_for_each(no_null_compared)?
+            }
+            ("_and" | "_or" | "_not", _) => no_null_compared(value)?,
+            (_, serde_json::Value::Null) => {
+                return Err(validation_error(format!(
+                    "expected an object for the comparison on \"{}\", but found null",
+                    key
+                )))
+            }
+            (_, serde_json::Value::Object(inner)) => {
+                let compares = inner
+                    .keys()
+                    .any(|k| k.starts_with('_') && !matches!(k.as_str(), "_and" | "_or" | "_not"));
+                if !compares {
+                    no_null_compared(value)?;
+                    continue;
+                }
+                if let Some((operator, _)) = inner.iter().find(|(_, operand)| operand.is_null()) {
+                    return Err(validation_error(format!(
+                        "unexpected null value for \"{}\" on \"{}\"",
+                        operator, key
+                    )));
+                }
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// Build a WHERE clause from a boolean expression.
@@ -8531,9 +8590,22 @@ fn build_condition(
             // row in Hasura. So there it is read as Hasura reads it, and
             // either way no more rows match than Hasura would give.
             "_and" | "_or" => {
-                let members = val.as_array().ok_or_else(|| {
-                    async_graphql::Error::new(format!("\"{}\" takes a list of expressions", key))
-                })?;
+                // One expression where a list belongs is a list of one: the
+                // coercion GraphQL gives every list input, and Hasura with it.
+                let one;
+                let members = match val {
+                    serde_json::Value::Array(members) => members,
+                    serde_json::Value::Object(_) => {
+                        one = vec![val.clone()];
+                        &one
+                    }
+                    _ => {
+                        return Err(async_graphql::Error::new(format!(
+                            "\"{}\" takes a list of expressions",
+                            key
+                        )))
+                    }
+                };
                 let mut parts = Vec::new();
                 let mut unconstrained = false;
                 for member in members {
@@ -10802,7 +10874,7 @@ fn embed_narrowing(
     let permission =
         permission_predicate(caller, names, &plan.foreign_schema, &plan.foreign_table)?;
     let requested = arguments.get("where").filter(|v| !v.is_null()).cloned();
-    let child_where = match and_predicates(requested, permission) {
+    let child_where = match and_predicates(requested, permission)? {
         Some(expression) => {
             let child_scope = WhereScope::for_alias(
                 &plan.foreign_schema,
@@ -12512,6 +12584,45 @@ mod tests {
     /// A null where a condition belongs was no condition, and no condition
     /// is every row: `delete_project(where: {owner: null})` deleted every
     /// project the role could. Each is refused, as Hasura refuses it.
+    /// A null a client compares with is refused; one it asks about, and a
+    /// value that is not null, are not.
+    #[test]
+    fn a_null_compared_with_is_refused_in_what_a_client_wrote() {
+        use serde_json::json;
+        for refused in [
+            json!({"id": {"_eq": null}}),
+            json!({"id": {"_gt": 1, "_lt": null}}),
+            json!({"title": null}),
+            json!({"_not": {"id": {"_neq": null}}}),
+            json!({"_or": [{"id": {"_eq": 2}}, {"id": {"_in": null}}]}),
+            json!({"_and": {"id": {"_eq": null}}}),
+            json!({"author": {"name": {"_eq": null}}}),
+            json!({"posts_aggregate": {"count": {"predicate": {"_gt": null}}}}),
+            json!({"posts_aggregate": {"count": {"predicate": {"_gt": 0},
+                   "filter": {"id": {"_eq": null}}}}}),
+        ] {
+            assert!(no_null_compared(&refused).is_err(), "{refused}");
+            assert!(
+                and_predicates(Some(refused.clone()), None).is_err(),
+                "{refused}"
+            );
+        }
+        for read in [
+            json!({}),
+            json!({"id": {"_eq": 1}}),
+            json!({"id": {"_is_null": true}}),
+            json!({"id": 1}),
+            json!({"_or": [{"id": {"_in": [1, 2]}}, {"author": {"name": {"_eq": "a"}}}]}),
+            json!({"posts_aggregate": {"count": {"predicate": {"_gt": 0}, "distinct": true}}}),
+            json!({"meta": {"_contains": {"kind": null}}}),
+        ] {
+            assert!(no_null_compared(&read).is_ok(), "{read}");
+        }
+        // A permission is read as it was: only the request's half is checked.
+        let permission = json!({"deleted_at": {"_eq": null}});
+        assert!(and_predicates(None, Some(permission)).is_ok());
+    }
+
     #[test]
     fn what_is_not_an_expression_is_refused_where_one_belongs() {
         let cache = create_test_schema_cache();
