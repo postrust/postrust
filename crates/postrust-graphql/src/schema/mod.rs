@@ -837,6 +837,24 @@ pub(crate) fn with_session_arguments(
                 }
             }
         }
+        // A computed column keeps its own note of the argument, taken from
+        // the catalogue, which knows only the usual name. Without this the
+        // argument was withheld from the client and filled by nobody:
+        // "function account_relation(record) does not exist".
+        let marked_one = marked.routines.get(&key).is_some_and(|overloads| {
+            overloads
+                .iter()
+                .any(|routine| routine.params.iter().any(|param| param.session))
+        });
+        if marked_one {
+            for table in marked.tables.values_mut() {
+                for computed in table.computed_columns.values_mut() {
+                    if computed.function == key && computed.session_argument.is_none() {
+                        computed.session_argument = Some(argument.to_string());
+                    }
+                }
+            }
+        }
         if !found && marked.routines.contains_key(&key) {
             tracing::warn!(
                 "GraphQL: {schema}.{function} is given \"{argument}\" as its session argument \

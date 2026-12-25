@@ -38,6 +38,11 @@ use async_graphql::{Response, ServerError};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+/// What an error PostgreSQL raised carries as its source, so that it is not
+/// taken for anything else.
+#[derive(Debug)]
+pub(crate) struct FromDatabase;
+
 /// Hasura's `extensions.code` for a server error.
 ///
 /// The code is inferred from the error's own extensions where the resolver
@@ -106,7 +111,7 @@ fn code_for(error: &ServerError) -> &'static str {
         || message.starts_with("variable \"")
     {
         "validation-failed"
-    } else if error.path.is_empty() {
+    } else if error.path.is_empty() && error.source::<FromDatabase>().is_none() {
         // Refused before any field was resolved: the document was checked
         // against the schema and found wanting -- a required argument left
         // out, a selection with no fields, two answers under one name, a
@@ -553,6 +558,15 @@ mod tests {
         let mut resolving = ServerError::new("division by zero", None);
         resolving.path = vec![async_graphql::PathSegment::Field("widgets".to_string())];
         assert_eq!(code_for(&resolving), "postgres-error");
+        // And what the database said is the database's, wherever it is
+        // reported from.
+        let raised = async_graphql::Error {
+            message: "operator does not exist: jsonb = text".to_string(),
+            source: Some(std::sync::Arc::new(FromDatabase)),
+            extensions: None,
+        }
+        .into_server_error(async_graphql::Pos::default());
+        assert_eq!(code_for(&raised), "postgres-error");
     }
 
     #[test]

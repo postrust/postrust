@@ -629,6 +629,76 @@ read("variable-of-type-jsonb", "user", "query ($x: jsonb!) { project(where: {met
 write("variable-of-type-array", "user", "mutation ($x: [String!]) { update_project(where: {id: {_eq: 1}}, _set: {tags: $x, budget: 1}) { returning { tags } } }", {"x": ["a"]})
 read("doc-order-variable-enum", "user", "query ($d: order_by!) { project(order_by: {id: $d}) { id } }", {"d": "desc"})
 
+# -- what the run of 2026-12-25 asked besides: the shapes near each fix, and
+# conditions that are no condition.
+
+# A null, or a variable left out, where an expression belongs. Each of these is
+# refused by Hasura; one read as no condition at all writes to every row.
+for name, where in {
+    "not": "{_not: null}", "relation": "{owner: null}", "relation-list": "{tasks: null}",
+    "relation-nested": "{owner: {tenant: null}}", "or-relation": "{_or: [{id: {_eq: 1}}, {owner: null}]}",
+    "aggregate": "{tasks_aggregate: null}", "aggregate-count": "{tasks_aggregate: {count: null}}",
+}.items():
+    write(f"no-condition-delete-{name}", "tenant_admin", "mutation { delete_project(where: %s) { affected_rows } }" % where)
+    write(f"no-condition-update-{name}", "tenant_admin", "mutation { update_project(where: %s, _set: {budget: 1}) { affected_rows } }" % where)
+    read(f"no-condition-read-{name}", "tenant_admin", "{ project(where: %s, order_by: {id: asc}) { id } }" % where)
+write("no-condition-delete-aggregate-empty", "tenant_admin", "mutation { delete_project(where: {tasks_aggregate: {}}) { affected_rows } }")
+write("no-condition-delete-unset-not", "tenant_admin", "mutation ($x: project_bool_exp) { delete_project(where: {_not: $x}) { affected_rows } }")
+write("no-condition-delete-unset-relation", "tenant_admin", "mutation ($x: Person_bool_exp) { delete_project(where: {owner: $x}) { affected_rows } }")
+write("no-condition-delete-unset-is-null", "tenant_admin", "mutation ($x: Boolean) { delete_project(where: {id: {_is_null: $x}}) { affected_rows } }")
+write("no-condition-upsert", "tenant_admin", 'mutation { insert_project(objects: [{title: "Apollo", tenant_id: 1, owner_id: 1, budget: 9}], on_conflict: {constraint: project_tenant_id_title_key, update_columns: [budget], where: {owner: null}}) { affected_rows } }')
+
+# An empty expression is true, also as a member of a list.
+for name, where in {
+    "or": "{_or: [{}]}", "or-more": "{_or: [{id: {_eq: 1}}, {}]}", "or-column": "{_or: [{id: {}}]}",
+    "not-or": "{_not: {_or: [{}]}}", "not-or-more": "{_not: {_or: [{id: {_eq: 1}}, {}]}}",
+    "not": "{_not: {}}", "not-relation": "{_not: {tasks: {}}}",
+}.items():
+    read(f"empty-member-{name}", "tenant_admin", "{ project(where: %s, order_by: {id: asc}) { id } }" % where)
+    write(f"empty-member-delete-{name}", "tenant_admin", "mutation { delete_project(where: %s) { affected_rows } }" % where)
+
+# The session under another name, and what is not to be a root field.
+read("fn-session-named-aggregate", "user", "{ claimed_tasks_aggregate { aggregate { count } nodes { id } } }")
+read("fn-session-named-aggregate-spoof", "user", '{ claimed_tasks_aggregate(args: {claims: "{}"}) { aggregate { count } } }')
+read("computed-session-named-where", "user", '{ people(where: {relation: {_eq: "self"}}) { id } }')
+read("computed-session-named-order", "user", "{ people(order_by: [{relation: desc}, {id: asc}]) { id } }")
+read("computed-session-named-nested", "user", "{ project(order_by: {id: asc}) { id owner { relation } } }")
+read("fn-untracked-aggregate", "admin user viewer", "{ untracked_projects_aggregate { aggregate { count } } }")
+read("fn-of-computed-field-aggregate", "admin user auditor", "{ account_open_tasks_aggregate { aggregate { count } } }")
+read("fn-other-schema-bare", "admin", '{ find_notes(args: {needle: "s"}, order_by: {body: asc}) { body } }')
+for name, query in {
+    "update-pk": 'mutation { update_tenant_by_pk(pk_columns: {id: 3}, _set: {plan: "x"}) { id plan } }',
+    "update-many": 'mutation { update_tenant_many(updates: [{where: {id: {_eq: 3}}, _set: {plan: "x"}}]) { affected_rows } }',
+    "delete-pk": "mutation { delete_tenant_by_pk(id: 3) { id } }",
+}.items():
+    write(f"backend-{name}", "backend backend_quiet", query)
+    write(f"backend-{name}-header", "backend backend_quiet", query, headers=BACKEND)
+
+# A function's aggregate, in an order.
+for name, rows in {
+    "order": "order_by: {id: desc}, limit: 1",
+    "distinct": "distinct_on: owner_id, order_by: [{owner_id: asc}, {id: asc}]",
+}.items():
+    read(f"fn-aggregate-{name}", "tenant_admin", '{ search_projects_aggregate(args: {search: "o"}, %s) { aggregate { count } nodes { id } } }' % rows)
+
+# Rows read again by a uuid key, and a parent the role may not see, in writes.
+NOTE_1 = '"00000000-0000-0000-0000-000000000001"'
+write("note-update-pk", "admin", 'mutation { update_crm_note_by_pk(pk_columns: {id: %s}, _set: {body: "z"}) { id body project { title } } }' % NOTE_1)
+write("note-delete-pk", "admin", "mutation { delete_crm_note_by_pk(id: %s) { body project { title } } }" % NOTE_1)
+write("note-upsert", "admin", 'mutation { insert_crm_note_one(object: {id: %s, body: "b"}, on_conflict: {constraint: note_pkey, update_columns: [body]}) { body project { title } } }' % NOTE_1)
+write("hidden-parent-update", "user", "mutation { update_project(where: {id: {_eq: 2}}, _set: {budget: 4}) { returning { id owner { name } tenant { name } } } }", session=person(2, 2))
+write("hidden-parent-insert", "user", 'mutation { insert_project_one(object: {title: "q", owner_id: 2}) { id owner { name } tenant { name } } }', session=person(2, 2))
+for name, where in {"eq-list": "{_eq: [1, 2]}", "neq": '{_neq: {kind: "b"}}', "in": '{_in: [{kind: "b"}]}'}.items():
+    read(f"where-json-{name}-object", "admin", "{ project(where: {meta: %s}, order_by: {id: asc}) { id } }" % where)
+# One statement with an integer and then with a fraction.
+for n, value in enumerate([1, 1.5, 3, 0.1]):
+    write(f"numeric-in-turn-{n}", "tenant_admin", "mutation ($x: numeric) { update_project(where: {id: {_eq: 2}}, _set: {budget: $x}) { returning { budget } } }", {"x": value})
+
+# In the schema of a role here and not there.
+read("where-enum-gt", "tenant_admin", "{ project(where: {status: {_gt: draft}}, order_by: {id: asc}) { id } }")
+read("rel-computed-table-aggregate", "user", "{ people(order_by: {id: asc}) { id openTasks_aggregate { aggregate { count } } } }")
+write("insert-computed-table", "tenant_admin", 'mutation { addPerson(object: {name: "n", emailAddress: "e", openTasks: {data: [{title: "t", project_id: 1}]}}) { id } }')
+
 # -- subscriptions: the first answer of each, over a WebSocket. A subscription
 # is asked of a role's schema by another road, so what the queries above found
 # says little about it.

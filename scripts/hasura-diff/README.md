@@ -70,3 +70,24 @@ After changing `setup.py` or `schema.sql`, replace the fixture's
 
 The order of keys in an object is not compared. Hasura keeps the order they
 were asked in and Postrust sorts them.
+
+## The last run
+
+2026-12-25, `hasura/graphql-engine:v2.48.1`, Postrust at `486c954` with
+`PGRST_GRAPHQL_TRACKED_ONLY=true` and the export read at start-up:
+
+| | Before the fixes, at `a712833` (2,085 operations) | The same 2,085 | With the 123 added |
+|---|---|---|---|
+| Identical | 1,758 | 1,812 | 1,862 |
+| Postrust answers what Hasura refuses | 75 | 50 | 91 |
+| Postrust refuses what Hasura answers | 126 | 105 | 121 |
+| Other data, or other tables afterwards | 4 | 2 | 17 |
+| A refusal said otherwise | 118 | 112 | 113 |
+| The last digits of a number | 4 | 4 | 4 |
+
+By class, of the 346 that differ: 171 `bug`, 101 `noise`, 40 `missing`,
+34 `deliberate`, none `new`. The allowlist's 35 operations: 33 identical, one
+`deliberate`, one `noise`. All 23 roles' schemas differ somewhere.
+
+The 123 are the shapes next to what had been fixed, and conditions that are no
+condition: `where: {owner: null}`, which Hasura refuses, was every row.

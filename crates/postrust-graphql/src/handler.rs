@@ -2334,7 +2334,14 @@ fn database_error(error: sqlx::Error) -> async_graphql::Error {
         // be a difference rather than a match.
         _ => "",
     };
-    let error = async_graphql::Error::new(format!("{}{}", described, db.message()));
+    // Marked as the database's own, for `code_for`: an error with no code
+    // and no place in the answer is otherwise taken for a document refused
+    // before anything ran, and `operator does not exist` is not that.
+    let error = async_graphql::Error {
+        message: format!("{}{}", described, db.message()),
+        source: Some(Arc::new(crate::hasura::FromDatabase)),
+        extensions: None,
+    };
     // And the code, where the SQLSTATE says which one. Only the codes Hasura's
     // corpus pins are set: everything else is left for `code_for` to classify,
     // which is a guess from the message text and says so. Replacing that guess
@@ -4584,11 +4591,17 @@ async fn aggregate_values(
         &spec.table_name,
         &spec.type_name,
         spec.relationships.as_ref(),
-        &format!(
-            "{}.{}",
-            postrust_sql::escape_ident(&spec.schema_name),
-            postrust_sql::escape_ident(&spec.table_name)
-        ),
+        // A function's rows are read under the table's name as an alias, as
+        // the predicate above knows; ordered by the table's qualified name
+        // they were an "invalid reference to FROM-clause entry".
+        &match &spec.call {
+            None => format!(
+                "{}.{}",
+                postrust_sql::escape_ident(&spec.schema_name),
+                postrust_sql::escape_ident(&spec.table_name)
+            ),
+            Some(_) => postrust_sql::escape_ident(&spec.table_name),
+        },
         spec.names.as_ref(),
         gql_ctx.caller(),
         &mut bound_values,
@@ -8029,6 +8042,10 @@ pub struct WhereScope<'a> {
     /// every path that has no caller to hand -- the mutation ones -- behaving
     /// as it did.
     caller: Option<crate::role::Caller<'a>>,
+    /// Whether what is written here is under an odd number of `_not`s, where
+    /// matching more rows lets fewer through. See the `_or` of
+    /// [`build_condition`].
+    negated: bool,
 }
 
 /// What a scope needs to follow a relationship.
@@ -8063,6 +8080,7 @@ impl<'a> WhereScope<'a> {
             names,
             resolution: None,
             caller: None,
+            negated: false,
         }
     }
 
@@ -8121,6 +8139,7 @@ impl<'a> WhereScope<'a> {
                 relationships,
             }),
             caller: None,
+            negated: false,
         }
     }
 
@@ -8155,6 +8174,7 @@ impl<'a> WhereScope<'a> {
             // the way into an EXISTS, and the far side has its own permission
             // to be narrowed by.
             caller: from.caller,
+            negated: from.negated,
         }
     }
 
@@ -8186,6 +8206,26 @@ impl<'a> WhereScope<'a> {
                 relationships: r.relationships,
             }),
             caller: None,
+            negated: self.negated,
+        }
+    }
+
+    /// The same scope on the other side of a `_not`.
+    fn negation(&self) -> WhereScope<'a> {
+        WhereScope {
+            qualified: self.qualified.clone(),
+            sql_ref: self.sql_ref.clone(),
+            row_ref: self.row_ref.clone(),
+            type_name: self.type_name.clone(),
+            root_ref: self.root_ref.clone(),
+            root_qualified: self.root_qualified.clone(),
+            names: self.names,
+            resolution: self.resolution.as_ref().map(|r| WhereResolution {
+                cache: r.cache,
+                relationships: r.relationships,
+            }),
+            caller: self.caller,
+            negated: !self.negated,
         }
     }
 
@@ -8409,6 +8449,27 @@ fn column_comparison(op: &str) -> Option<&'static str> {
 }
 
 /// One boolean expression, as SQL. `None` where it constrains nothing.
+/// Refuse what is not an expression where one belongs.
+///
+/// A null there -- written, or a variable nobody set -- was read as no
+/// condition at all, and no condition is every row: `delete_project(where:
+/// {owner: null})` deleted every project the role could. Hasura refuses it
+/// ("expected an object ... but found null"), and a filter that is not there
+/// is not one to guess at.
+fn expression(value: &serde_json::Value, under: &str) -> Result<(), async_graphql::Error> {
+    match value {
+        serde_json::Value::Object(_) => Ok(()),
+        other => Err(validation_error(format!(
+            "expected an object for the expression under \"{}\", but found {}",
+            under,
+            match other {
+                serde_json::Value::Null => "null".to_string(),
+                other => other.to_string(),
+            }
+        ))),
+    }
+}
+
 fn build_condition(
     value: &serde_json::Value,
     scope: &WhereScope<'_>,
@@ -8427,17 +8488,30 @@ fn build_condition(
             // An empty `_and` is true and an empty `_or` is false, which is
             // what SQL's own identities give: nothing to AND constrains
             // nothing, nothing to OR matches nothing.
+            //
+            // A member that constrains nothing, `{}`, is true of every row,
+            // and so is an `_or` it is in: that is how Hasura reads it. Here
+            // it is left out of an `_or`, which lets fewer rows through --
+            // except under a `_not`, where the fewer the `_or` matches the
+            // more get through: `_not: {_or: [{}]}` was every row, and is no
+            // row in Hasura. So there it is read as Hasura reads it, and
+            // either way no more rows match than Hasura would give.
             "_and" | "_or" => {
                 let members = val.as_array().ok_or_else(|| {
                     async_graphql::Error::new(format!("\"{}\" takes a list of expressions", key))
                 })?;
                 let mut parts = Vec::new();
+                let mut unconstrained = false;
                 for member in members {
-                    if let Some(sql) =
-                        build_condition(member, scope, param_idx, values, alias_counter)?
-                    {
-                        parts.push(sql);
+                    expression(member, key)?;
+                    match build_condition(member, scope, param_idx, values, alias_counter)? {
+                        Some(sql) => parts.push(sql),
+                        None => unconstrained = true,
                     }
+                }
+                if key == "_or" && unconstrained && scope.negated {
+                    conditions.push("true".to_string());
+                    continue;
                 }
                 if parts.is_empty() {
                     if key == "_or" {
@@ -8449,16 +8523,15 @@ fn build_condition(
                 conditions.push(format!("({})", parts.join(joiner)));
             }
             "_not" => {
-                match build_condition(val, scope, param_idx, values, alias_counter)? {
+                expression(val, key)?;
+                match build_condition(val, &scope.negation(), param_idx, values, alias_counter)? {
                     Some(sql) => conditions.push(format!("NOT ({})", sql)),
                     // An expression that constrains nothing is true of every
                     // row, and its negation is true of none. Leaving it out,
                     // as for the others, would read `{"_not": {}}` as every
                     // row where Hasura reads it as no row -- and in a
-                    // permission's filter that is the whole table. A null is
-                    // not an expression and is still left out.
-                    None if val.is_object() => conditions.push("false".to_string()),
-                    None => {}
+                    // permission's filter that is the whole table.
+                    None => conditions.push("false".to_string()),
                 }
             }
             // A permission's own predicate, which is the server's rather
@@ -8488,6 +8561,7 @@ fn build_condition(
             // parent row, which is also what it means for a to-one
             // relationship, where the subquery simply cannot match twice.
             name if scope.relationship(name).is_some() => {
+                expression(val, key)?;
                 let relationship = scope.relationship(name).expect("just checked");
                 conditions.push(exists_sql(
                     &relationship,
@@ -8512,6 +8586,7 @@ fn build_condition(
                     .strip_suffix("_aggregate")
                     .and_then(|rel| scope.relationship(rel))
                     .expect("just checked");
+                expression(val, key)?;
                 conditions.push(aggregate_predicate_sql(
                     &relationship,
                     val,
@@ -8840,12 +8915,20 @@ fn aggregate_predicate_sql(
     }
 
     let mut conditions: Vec<String> = Vec::new();
+    // A question about the set that asks nothing, or asks it of a null, was
+    // "true" of every row: see `expression`.
+    if over.is_empty() {
+        return Err(validation_error(format!(
+            "\"{}_aggregate\" needs something to ask of the rows, such as \"count\"",
+            relationship.name
+        )));
+    }
     for (function, spec) in over {
-        if spec.is_null() {
-            continue;
-        }
         let serde_json::Value::Object(spec) = spec else {
-            continue;
+            return Err(validation_error(format!(
+                "\"{}\" over \"{}\" takes an object with a predicate",
+                function, relationship.name
+            )));
         };
         let Some(predicate) = spec.get("predicate").filter(|p| !p.is_null()) else {
             return Err(validation_error(format!(
@@ -9347,11 +9430,20 @@ fn comparison_sql(
     }
 
     match op {
-        "_is_null" => Ok(if operand.as_bool().unwrap_or(false) {
-            format!("{} IS NULL", quoted)
-        } else {
-            format!("{} IS NOT NULL", quoted)
-        }),
+        // A null here is not "no": it read as `IS NOT NULL`, a condition
+        // nobody wrote.
+        "_is_null" => Ok(
+            if operand.as_bool().ok_or_else(|| {
+                validation_error(format!(
+                    "the \"_is_null\" comparison on \"{}\" takes true or false",
+                    column
+                ))
+            })? {
+                format!("{} IS NULL", quoted)
+            } else {
+                format!("{} IS NOT NULL", quoted)
+            },
+        ),
         "_in" | "_nin" => {
             let items = operand.as_array().ok_or_else(|| {
                 async_graphql::Error::new(format!(
@@ -12378,8 +12470,63 @@ mod tests {
             sql(serde_json::json!({"_not": {"_or": []}})).as_deref(),
             Some("NOT (false)")
         );
-        assert_eq!(sql(serde_json::json!({"_not": null})), None);
         assert_eq!(sql(serde_json::json!({"_and": []})), None);
+    }
+
+    /// A null where a condition belongs was no condition, and no condition
+    /// is every row: `delete_project(where: {owner: null})` deleted every
+    /// project the role could. Each is refused, as Hasura refuses it.
+    #[test]
+    fn what_is_not_an_expression_is_refused_where_one_belongs() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        for refused in [
+            serde_json::json!({"_not": null}),
+            serde_json::json!({"_and": [null]}),
+            serde_json::json!({"_or": [{"id": {"_eq": 1}}, null]}),
+            serde_json::json!({"_not": 3}),
+            serde_json::json!({"id": {"_is_null": null}}),
+        ] {
+            let error = build_condition(&refused, &scope, &mut 1, &mut Vec::new(), &mut 0)
+                .expect_err(&refused.to_string());
+            assert!(
+                format!("{:?}", error.extensions).contains("validation-failed"),
+                "{refused}: {error:?}"
+            );
+        }
+    }
+
+    /// An `_or` with a member that constrains nothing matches every row in
+    /// Hasura. Here the member is left out, so fewer match -- which under a
+    /// `_not` is more: `_not: {_or: [{}]}` was every row. Whichever side of
+    /// a `_not` it is on, it is now read so that no more rows match than
+    /// Hasura gives.
+    #[test]
+    fn an_or_with_an_empty_member_never_matches_more_than_it_does_in_hasura() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        let sql = |expression: serde_json::Value| {
+            build_condition(&expression, &scope, &mut 1, &mut Vec::new(), &mut 0)
+                .expect("compiles")
+                .expect("a condition")
+        };
+        assert_eq!(sql(serde_json::json!({"_or": [{}]})), "false");
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_or": [{}]}})),
+            "NOT (true)"
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_not": {"_or": [{}]}}})),
+            "NOT (NOT (false))"
+        );
+        let with_one = sql(serde_json::json!({"_not": {"_or": [{}, {"id": {"_eq": 1}}]}}));
+        assert_eq!(with_one, "NOT (true)");
     }
 
     /// A `_table` nobody has is refused rather than written into the query.

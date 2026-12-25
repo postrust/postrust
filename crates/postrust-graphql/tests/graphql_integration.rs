@@ -2358,6 +2358,9 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
             LANGUAGE sql STABLE AS $$
             SELECT * FROM {schema}.widgets
             WHERE id = (claims ->> 'x-hasura-artist-id')::int $$;
+        CREATE FUNCTION {schema}.asked_by(widget_row {schema}.widgets, claims json)
+            RETURNS text LANGUAGE sql STABLE AS $$
+            SELECT claims ->> 'x-hasura-artist-id' $$;
         CREATE FUNCTION {schema}.never_tracked() RETURNS SETOF {schema}.widgets
             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
         CREATE FUNCTION {schema}.vault_widgets(vault_row {schema}.vault)
@@ -2372,10 +2375,12 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
         r#"{{
           "tables": {{
             "{schema}.widgets": {{"permissions": {{"listener": {{
-                "select": {{"columns": "*", "filter": {{}}}}}}}}}},
+                "select": {{"columns": "*", "filter": {{}}, "allow_aggregations": true,
+                            "computed_fields": ["asked_by"]}}}}}}}},
             "{schema}.vault": {{"computed_fields": {{"vault_widgets": "vault_widgets"}}}}
           }},
-          "functions": {{"{schema}.mine": {{"session_argument": "claims"}}}}
+          "functions": {{"{schema}.mine": {{"session_argument": "claims"}},
+                        "{schema}.asked_by": {{"session_argument": "claims"}}}}
         }}"#
     );
     let schemas = vec![schema.to_string()];
@@ -2399,6 +2404,18 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
     .await;
     assert!(refused.contains("args"), "{refused}");
 
+    // The same of a computed field's function: filled, and not offered.
+    let data = execute_as(&state, &pool, &schema, "{ widgets(limit: 1) { asked_by } }").await;
+    assert_eq!(data["widgets"][0]["asked_by"], "1");
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        r#"{ widgets { asked_by(args: {claims: "{}"}) } }"#,
+    )
+    .await;
+    assert!(refused.contains("args"), "{refused}");
+
     // A function the metadata does not name is not a field because the role
     // can read what it returns.
     let refused = execute_as_err(&state, &pool, &schema, "{ never_tracked { id } }").await;
@@ -2413,6 +2430,18 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
     )
     .await;
     assert!(refused.contains("vault_widgets"), "{refused}");
+
+    // A function's aggregate, in an order: its rows are read under an
+    // alias, and were ordered by a table that was not in the statement.
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ mine_aggregate(order_by: {id: desc}, limit: 1) { aggregate { count } nodes { id } } }",
+    )
+    .await;
+    assert_eq!(data["mine_aggregate"]["aggregate"]["count"], 1);
+    assert_eq!(data["mine_aggregate"]["nodes"][0]["id"], 1);
 
     // To an administrator too, the tracked function and no other.
     let served = state.schema.sdl();
@@ -2578,6 +2607,61 @@ async fn an_aggregate_counts_the_distinct_rows_it_was_asked_for() {
         data["widgets_aggregate"]["aggregate"]["max"]["price"].as_f64(),
         Some(40.75)
     );
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A null where a condition belongs is not "no condition". It was, and no
+/// condition on a delete is every row.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_delete_whose_condition_is_null_deletes_nothing() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nullwhere");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.owner (id int PRIMARY KEY, name text NOT NULL);
+         CREATE TABLE {schema}.project (id int PRIMARY KEY,
+             owner_id int NOT NULL REFERENCES {schema}.owner);
+         INSERT INTO {schema}.owner VALUES (1, 'one'), (2, 'two');
+         INSERT INTO {schema}.project VALUES (10, 1), (20, 2);"
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    for condition in [
+        "{owner: null}",
+        "{_not: null}",
+        "{_or: [{id: {_eq: 999}}, {owner: null}]}",
+        "{owner: {projects_aggregate: null}}",
+        "{id: {_is_null: null}}",
+    ] {
+        let refused = execute_err(
+            &state,
+            &pool,
+            &schema,
+            &format!("mutation {{ delete_project(where: {condition}) {{ affected_rows }} }}"),
+        )
+        .await;
+        assert!(!refused.is_empty(), "{condition}");
+    }
+    // And a variable nobody set is a null.
+    let refused = execute_err(
+        &state,
+        &pool,
+        &schema,
+        "mutation ($x: owner_bool_exp) { delete_project(where: {owner: $x}) { affected_rows } }",
+    )
+    .await;
+    assert!(!refused.is_empty());
+    let left: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.project"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 2);
 
     drop_schema(&pool, &schema).await;
 }
@@ -3469,9 +3553,10 @@ async fn execute_as_response(
     schema: &str,
     query: &str,
 ) -> async_graphql::Response {
-    let cache = SchemaCache::load(pool, &[schema.to_string()])
-        .await
-        .expect("failed to load schema cache");
+    // The cache the state was built with, as the server hands a request:
+    // it carries what the metadata said of it, which a fresh load does not.
+    let _ = schema;
+    let cache = (*state.schema_cache).clone();
     let mut session = HashMap::new();
     session.insert("artist_id".to_string(), "1".to_string());
     let ctx = GraphQLContext::new(

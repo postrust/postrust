@@ -7,6 +7,22 @@ releases are described by their tags and the pull requests behind them.
 
 ### Security
 
+- **A null where a filter condition belongs is refused.** In a GraphQL
+  `where`, a null in place of an expression -- `where: {owner: null}`,
+  `{_not: null}`, a member of `_and` or `_or`, `{tasks_aggregate: null}`, or
+  a variable nobody set in any of those places -- was read as no condition,
+  and `{_is_null: null}` as `IS NOT NULL`. On an update or a delete, no
+  condition is every row the caller may write: `delete_project(where:
+  {owner: null})` deleted them all. It affected every release with the
+  GraphQL API, up to 4.0.0, and stayed within what the caller's role could
+  already write. Each is now a `validation-failed` error, as in Hasura. A
+  null *compared with* (`{id: {_eq: null}}`) is unchanged: it matches no
+  row.
+- **`_not` over an `_or` with an empty member matches no row.**
+  `{_not: {_or: [{}]}}` matched every row, where Hasura matches none; in a
+  permission's filter that is the whole table. An `_or` with an empty member
+  is still read more strictly than Hasura outside a `_not`.
+
 - **A function's session argument is the server's, whatever it is called.**
   Hasura's `session_argument` may name any `json` argument. Only one called
   `hasura_session` was filled from the caller's session; any other was an
@@ -338,6 +354,9 @@ releases are described by their tags and the pull requests behind them.
   conflict is governed by the update permission.
 
 ### Fixed
+
+- **A function's aggregate can be ordered.** `search_aggregate(order_by:
+  {id: desc})` answered `invalid reference to FROM-clause entry`.
 
 - **A root aggregate reads `distinct_on`.** `project_aggregate(distinct_on:
   status)` counted every project, and listed every one under `nodes`; the
