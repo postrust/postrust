@@ -88,6 +88,19 @@ releases are described by their tags and the pull requests behind them.
 
 ### Added
 
+- **GraphQL: a function returning one row is a root field.** `RETURNS
+  project`, where there was only `RETURNS SETOF project`: the field is that
+  row or null, not a list, with `<name>_aggregate` beside it where the role
+  may aggregate. A function that returns no row answers null rather than a
+  row of nulls, and the returned table's permissions apply as they do to a
+  set.
+- **GraphQL: a function of the query root can be subscribed to.**
+  `subscription { search_projects(args: {search: "o"}) { id } }`, and its
+  aggregate, as in Hasura. It is woken by writes to the table its rows are
+  of and by the refresh interval, which is what catches a function reading
+  anything else.
+- **GraphQL: `@cached` on a query is accepted and ignored**, as Hasura's
+  community edition does, rather than refused as an unknown directive.
 - **GraphQL: array columns are compared with arrays.** `tags: {_contains:
   ["red"]}`, `_contained_in`, `_eq`/`_neq` and the ordering comparisons
   against a list, and `_in`/`_nin` against a list of lists, on any array

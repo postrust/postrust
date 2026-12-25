@@ -860,6 +860,33 @@ fn rewrite_document(
         }
     }
 
+    let mut edited = false;
+
+    // `query @cached(ttl: 60) { ... }` asks Hasura's paid edition to answer
+    // from a cache. The edition anyone runs for nothing accepts the directive
+    // and answers as it would have; so does this, rather than refusing a
+    // document for a hint it has no use for. Only on a query, where it means
+    // something: anywhere else it is still a directive nobody declared.
+    {
+        let mut uncache = |operation: &mut async_graphql::Positioned<
+            async_graphql::parser::types::OperationDefinition,
+        >| {
+            if operation.node.ty != async_graphql::parser::types::OperationType::Query {
+                return;
+            }
+            let before = operation.node.directives.len();
+            operation
+                .node
+                .directives
+                .retain(|directive| directive.node.name.node != "cached");
+            edited |= operation.node.directives.len() != before;
+        };
+        match &mut doc.operations {
+            DocumentOperations::Single(operation) => uncache(operation),
+            DocumentOperations::Multiple(operations) => operations.values_mut().for_each(uncache),
+        }
+    }
+
     // Every variable named anywhere in the document, rather than per operation.
     // Over-counting only keeps a declaration that would have been kept before,
     // and a variable declared by one operation and used by another is exactly
@@ -877,7 +904,6 @@ fn rewrite_document(
         from_selection_set(&fragment.node.selection_set.node, &mut used);
     }
 
-    let mut edited = false;
     {
         let mut prune = |operation: &mut async_graphql::Positioned<
             async_graphql::parser::types::OperationDefinition,
@@ -2096,6 +2122,25 @@ mod variable_position_tests {
             request.variables.get("x"),
             Some(async_graphql::Value::Number(_))
         ));
+    }
+
+    /// `@cached` on a query is a hint this has no use for, and is dropped;
+    /// anywhere else it is left to be refused.
+    #[test]
+    fn a_query_asked_to_be_cached_is_a_query() {
+        let directives = |query: &str| {
+            let mut request = allow_unused_variables(async_graphql::Request::new(query));
+            request
+                .parsed_query()
+                .expect("parses")
+                .operations
+                .iter()
+                .map(|(_, operation)| operation.node.directives.len())
+                .sum::<usize>()
+        };
+        assert_eq!(directives("query @cached(ttl: 60) { a }"), 0);
+        assert_eq!(directives("query @cached @other { a }"), 1);
+        assert_eq!(directives("mutation @cached { a }"), 1);
     }
 
     /// A variable of a type Hasura names after PostgreSQL is one of the type

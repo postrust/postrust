@@ -447,6 +447,10 @@ pub struct FunctionField {
     /// The rows are the returned table's, so whether they may be counted is
     /// that table's select permission to say, by `allow_aggregations`.
     pub aggregates: bool,
+    /// Whether the function answers with one row rather than a set of them:
+    /// `RETURNS project`, not `RETURNS SETOF project`. The field is then that
+    /// row or null, not a list.
+    pub one: bool,
     /// Description from the function's comment.
     pub description: Option<String>,
 }
@@ -1893,8 +1897,16 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             {
                 continue;
             }
-            let postrust_core::schema_cache::RetType::SetOf(returned) = &routine.return_type else {
-                continue;
+            // Rows of a table, or one row of one: `RETURNS project` is a
+            // function Hasura tracks too, and answers with that row or null.
+            let (returned, one) = match &routine.return_type {
+                postrust_core::schema_cache::RetType::SetOf(returned) => (returned, false),
+                postrust_core::schema_cache::RetType::Single(returned)
+                    if routine.returns_composite =>
+                {
+                    (returned, true)
+                }
+                _ => continue,
             };
             // A function taking a table's row is that table's computed field,
             // not a root field: `fetch_articles(author_row author)` is asked
@@ -2008,6 +2020,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                     .map(|param| param.name.clone()),
                 volatile,
                 aggregates,
+                one,
                 description: routine.description.clone(),
             });
         }

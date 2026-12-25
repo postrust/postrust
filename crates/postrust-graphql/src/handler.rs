@@ -3373,6 +3373,91 @@ fn create_subscription_type(
         roots.push((agg_name, agg_field));
     }
 
+    // A function of the query root is one of this root too, as in Hasura:
+    // the rows it answers with, sent again when they change. What it is woken
+    // by is the table those rows are of -- a function may read anything, and
+    // the refresh beside the trigger is what catches the rest.
+    for function in &generated.function_fields {
+        if function.volatile || roots.iter().any(|(name, _)| name == &function.name) {
+            continue;
+        }
+        let watched = vec![crate::subscription::table_channel_name(
+            &function.returns_table.0,
+            &function.returns_table.1,
+        )];
+        let spec = Arc::new(QueryFieldSpec {
+            schema_name: function.returns_table.0.clone(),
+            table_name: function.returns_table.1.clone(),
+            type_name: function.returns.clone(),
+            is_by_pk: false,
+            pk_columns: Vec::new(),
+            max_rows,
+            relationships: Arc::clone(&relationships),
+            names: Arc::clone(&names),
+            call: Some(FunctionCall::of(function)),
+        });
+        let rows_watched = watched.clone();
+        let mut field = SubscriptionField::new(
+            &function.name,
+            match function.one {
+                true => TypeRef::named(&function.returns),
+                false => TypeRef::named_nn_list_nn(&function.returns),
+            },
+            move |ctx| {
+                let spec = Arc::clone(&spec);
+                let watched = rows_watched.clone();
+                SubscriptionFieldFuture::new(async move {
+                    let wake = wake_on(&ctx, &watched, refresh).await;
+                    Ok(live(ctx, LiveSource::Rows(spec), wake))
+                })
+            },
+        );
+        if !function.arguments.is_empty() {
+            field = field.argument(InputValue::new("args", function_args_type(function)));
+        }
+        field = with_row_arguments(field, &function.local_returns);
+        if let Some(description) = &function.description {
+            field = field.description(description);
+        }
+        roots.push((function.name.clone(), field));
+
+        let agg_name = format!("{}_aggregate", function.name);
+        if !function.aggregates || roots.iter().any(|(name, _)| name == &agg_name) {
+            continue;
+        }
+        let agg_spec = Arc::new(AggregateSpec {
+            schema_name: function.returns_table.0.clone(),
+            table_name: function.returns_table.1.clone(),
+            type_name: function.returns.clone(),
+            max_rows,
+            relationships: Arc::clone(&relationships),
+            names: Arc::clone(&names),
+            call: Some(FunctionCall::of(function)),
+        });
+        let mut aggregate = SubscriptionField::new(
+            agg_name.clone(),
+            TypeRef::named_nn(crate::schema::aggregate::aggregate_type_name(
+                &function.local_returns,
+            )),
+            move |ctx| {
+                let agg_spec = Arc::clone(&agg_spec);
+                let watched = watched.clone();
+                SubscriptionFieldFuture::new(async move {
+                    let wake = wake_on(&ctx, &watched, refresh).await;
+                    Ok(live(ctx, LiveSource::Aggregate(agg_spec), wake))
+                })
+            },
+        );
+        if !function.arguments.is_empty() {
+            aggregate = aggregate.argument(InputValue::new("args", function_args_type(function)));
+        }
+        aggregate = with_row_arguments(aggregate, &function.local_returns).description(format!(
+            "fetch aggregated fields from the table: \"{}\"",
+            function.returns_table.1
+        ));
+        roots.push((agg_name, aggregate));
+    }
+
     roots.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut subscription = Subscription::new(root_name);
     // A GraphQL object may not have no fields, and a schema that exposes no
@@ -3463,7 +3548,7 @@ async fn read_live<'a>(
             let rows = query_rows(ctx, spec).await?;
             Ok((
                 serde_json::Value::Array(rows.clone()),
-                rows_as_field_value(rows, spec.is_by_pk),
+                rows_as_field_value(rows, spec.one_row()),
             ))
         }
         LiveSource::Aggregate(spec) => {
@@ -3564,6 +3649,14 @@ struct QueryFieldSpec {
     /// Set where the rows come from a function rather than from the table
     /// itself. Everything else about reading them is the same.
     call: Option<Arc<FunctionCall>>,
+}
+
+impl QueryFieldSpec {
+    /// Whether the field is one row or null rather than a list: a row asked
+    /// for by its key, or what a function returning one row returns.
+    fn one_row(&self) -> bool {
+        self.is_by_pk || self.call.as_ref().is_some_and(|call| call.one)
+    }
 }
 
 /// Everything `_entities` needs to resolve a representation to a table row.
@@ -4227,17 +4320,15 @@ fn add_function_fields(
             max_rows,
             relationships: Arc::clone(&relationships),
             names: Arc::clone(&names),
-            call: Some(Arc::new(FunctionCall {
-                schema: function.schema_name.clone(),
-                name: function.function_name.clone(),
-                arguments: function.arguments.clone(),
-                session_argument: function.session_argument.clone(),
-            })),
+            call: Some(FunctionCall::of(function)),
         });
 
         let mut field = Field::new(
             &function.name,
-            TypeRef::named_nn_list_nn(&function.returns),
+            match function.one {
+                true => TypeRef::named(&function.returns),
+                false => TypeRef::named_nn_list_nn(&function.returns),
+            },
             move |ctx| {
                 let spec = Arc::clone(&spec);
                 FieldFuture::new(async move { resolve_query(&ctx, &spec).await })
@@ -4289,12 +4380,7 @@ fn add_function_fields(
             max_rows,
             relationships: Arc::clone(&relationships),
             names: Arc::clone(&names),
-            call: Some(Arc::new(FunctionCall {
-                schema: function.schema_name.clone(),
-                name: function.function_name.clone(),
-                arguments: function.arguments.clone(),
-                session_argument: function.session_argument.clone(),
-            })),
+            call: Some(FunctionCall::of(function)),
         });
         let mut aggregate = Field::new(
             format!("{}_aggregate", function.name),
@@ -4411,6 +4497,28 @@ struct FunctionCall {
     /// The parameter filled from the caller's session rather than from the
     /// request. See [`crate::schema::FunctionField::session_argument`].
     session_argument: Option<String>,
+    /// Whether it answers with one row: see [`crate::schema::FunctionField::one`].
+    one: bool,
+}
+
+impl FunctionCall {
+    fn of(function: &crate::schema::FunctionField) -> Arc<Self> {
+        Arc::new(Self {
+            schema: function.schema_name.clone(),
+            name: function.function_name.clone(),
+            arguments: function.arguments.clone(),
+            session_argument: function.session_argument.clone(),
+            one: function.one,
+        })
+    }
+
+    /// The condition that leaves out the row of nulls a function returning
+    /// one row answers with where it has none to return. `SELECT * FROM f()`
+    /// is always a row for such a function, and one of nothing but nulls is
+    /// how PostgreSQL spells "no row" there.
+    fn has_a_row(&self, source_ref: &str) -> Option<String> {
+        self.one.then(|| format!("NOT ({} IS NULL)", source_ref))
+    }
 }
 
 /// Everything an aggregate field's resolver needs.
@@ -4565,6 +4673,16 @@ async fn aggregate_values(
                 bound_values.extend(values);
             }
         }
+    }
+    if let Some(has_a_row) = spec
+        .call
+        .as_ref()
+        .and_then(|call| call.has_a_row(&postrust_sql::escape_ident(&spec.table_name)))
+    {
+        where_sql = match where_sql.is_empty() {
+            true => format!(" WHERE {}", has_a_row),
+            false => format!("{} AND {}", where_sql, has_a_row),
+        };
     }
     // One more term of the conjunction: it can only narrow.
     if let Some(join_sql) = &join_sql {
@@ -4968,7 +5086,7 @@ async fn resolve_query<'a>(
 ) -> Result<Option<FieldValue<'a>>, async_graphql::Error> {
     Ok(rows_as_field_value(
         query_rows(ctx, spec).await?,
-        spec.is_by_pk,
+        spec.one_row(),
     ))
 }
 
@@ -5225,6 +5343,17 @@ async fn query_rows_joined(
                 bound_values.extend(filter_values);
             }
         }
+    }
+
+    if let Some(has_a_row) = spec
+        .call
+        .as_ref()
+        .and_then(|call| call.has_a_row(&source_ref))
+    {
+        where_sql = match where_sql.is_empty() {
+            true => format!(" WHERE {}", has_a_row),
+            false => format!("{} AND {}", where_sql, has_a_row),
+        };
     }
 
     // A by-key query resolves to one row, so neither ordering nor distinct

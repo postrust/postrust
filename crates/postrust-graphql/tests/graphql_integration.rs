@@ -3589,6 +3589,128 @@ async fn a_ceiling_bounds_the_page_and_not_the_count() {
     drop_schema(&pool, &schema).await;
 }
 
+/// A function returning one row is a field that is that row or null, and a
+/// function of the query root is one a subscription can be to.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_function_of_one_row_is_a_row_and_a_function_is_subscribed_to() {
+    use futures::StreamExt;
+
+    let pool = connect().await;
+    let schema = unique_schema_name("onerow");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.project (id int PRIMARY KEY, title text NOT NULL, note text);
+         INSERT INTO {schema}.project VALUES (1, 'one', NULL), (2, 'two', 'n');
+         CREATE FUNCTION {schema}.latest() RETURNS {schema}.project LANGUAGE sql STABLE AS $$
+             SELECT * FROM {schema}.project ORDER BY id DESC LIMIT 1 $$;
+         CREATE FUNCTION {schema}.numbered(n int) RETURNS {schema}.project
+             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.project WHERE id = n $$;
+         CREATE FUNCTION {schema}.titled(part text) RETURNS SETOF {schema}.project
+             LANGUAGE sql STABLE AS $$
+             SELECT * FROM {schema}.project WHERE title LIKE '%' || part || '%' $$;"
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, true).await;
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ latest { id title }
+           one: numbered(args: {n: 1}) { id note }
+           none: numbered(args: {n: 9}) { id }
+           filtered: latest(where: {id: {_eq: 1}}) { id }
+           latest_aggregate { aggregate { count } }
+           gone: numbered_aggregate(args: {n: 9}) { aggregate { count } }
+           query: __type(name: \"query_root\") { fields { name type { kind name } } } }",
+    )
+    .await;
+    assert_eq!(data["latest"], serde_json::json!({"id": 2, "title": "two"}));
+    assert_eq!(data["one"], serde_json::json!({"id": 1, "note": null}));
+    assert_eq!(data["none"], serde_json::Value::Null);
+    assert_eq!(data["filtered"], serde_json::Value::Null);
+    assert_eq!(data["latest_aggregate"]["aggregate"]["count"], 1);
+    assert_eq!(data["gone"]["aggregate"]["count"], 0);
+    let latest = data["query"]["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .find(|field| field["name"] == "latest")
+        .expect("the field");
+    assert_eq!(
+        latest["type"],
+        serde_json::json!({"kind": "OBJECT", "name": "project"})
+    );
+
+    // The subscription root has what the query root has.
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    let ctx = GraphQLContext::new(
+        pool.clone(),
+        SchemaCacheRef::from_static(cache),
+        AuthResult {
+            role: TEST_ROLE.to_string(),
+            claims: HashMap::new(),
+        },
+    );
+    let request =
+        Request::new("subscription { titled(args: {part: \"o\"}, order_by: {id: asc}) { id } }")
+            .data(ctx)
+            .data(pool.clone());
+    let mut stream = state.schema.execute_stream(request);
+    let rows = |response: async_graphql::Response| {
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        serde_json::to_value(&response.data).expect("serialisable")["titled"].clone()
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        .await
+        .expect("the first answer did not arrive")
+        .expect("the stream ended");
+    assert_eq!(rows(first), serde_json::json!([{"id": 1}, {"id": 2}]));
+    pool.execute(AssertSqlSafe(format!(
+        "INSERT INTO {schema}.project VALUES (3, 'four', NULL)"
+    )))
+    .await
+    .expect("insert failed");
+    let next = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        .await
+        .expect("the changed answer did not arrive")
+        .expect("the stream ended");
+    assert_eq!(
+        rows(next),
+        serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}])
+    );
+    drop(stream);
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ live: __type(name: \"subscription_root\") { fields { name } } }",
+    )
+    .await;
+    let live: Vec<&str> = data["live"]["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .filter_map(|field| field["name"].as_str())
+        .collect();
+    for name in [
+        "latest",
+        "latest_aggregate",
+        "numbered",
+        "titled",
+        "titled_aggregate",
+    ] {
+        assert!(live.contains(&name), "{name}: {live:?}");
+    }
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// A live query answers now, and answers again when what it answered stops
 /// being true. This drives the refresh rather than the notifications, because
 /// the test schema carries no trigger -- which is exactly the case the refresh

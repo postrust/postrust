@@ -108,5 +108,9 @@ Then with array columns compared with arrays and a delete's `returning` read
 after the delete: 1,940 identical; 169 `noise`, 43 `deliberate`, 36 `bug`,
 20 `missing`, none `new`.
 
+Then with functions returning one row, subscriptions to functions and
+`@cached` read: 1,956 identical; 169 `noise`, 43 `deliberate`, 36 `bug`,
+4 `missing` (`_stream`), none `new`.
+
 The 123 are the shapes next to what had been fixed, and conditions that are no
 condition: `where: {owner: null}`, which Hasura refuses, was every row.

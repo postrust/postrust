@@ -42,10 +42,7 @@ KNOWN = [
      "a column only some parents grant is left out of an inherited role"),
 
     # -- not there
-    ("fn-one-row", REFUSES, "missing", "a function returning one row"),
-    ("live-function", REFUSES, "missing", "subscribing to a function"),
     ("live-stream", REFUSES, "missing", "_stream subscriptions"),
-    ("doc-cached", REFUSES, "missing", "@cached"),
     ("doc-unused-fragment|doc-fragment-wrong-type", REFUSES, "deliberate",
      "the GraphQL specification refuses the document and Hasura does not"),
 
