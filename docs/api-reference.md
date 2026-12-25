@@ -598,6 +598,7 @@ by validation rather than by the database.
 | Group | Operators |
 |---|---|
 | Any column | `_eq` `_neq` `_gt` `_gte` `_lt` `_lte` `_in` `_nin` `_is_null` |
+| Array columns | `_eq` `_neq` `_gt` `_gte` `_lt` `_lte` `_contains` `_contained_in`, each against a list; `_in` `_nin` against a list of lists; `_is_null` |
 | Text | `_like` `_nlike` `_ilike` `_nilike` `_similar` `_nsimilar` `_regex` `_iregex` `_nregex` `_niregex` |
 | `json`/`jsonb` | `_contains` `_contained_in` `_has_key` `_has_keys_any` `_has_keys_all` `_jsonb_path_exists` `_jsonb_path_match` `_cast: { String: … }` |
 | `ltree` | `_ancestor` `_descendant` `_matches` `_matches_fulltext` and their `_any` forms |

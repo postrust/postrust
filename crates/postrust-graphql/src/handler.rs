@@ -7819,7 +7819,7 @@ async fn execute_delete(
         .under_alias(WRITTEN_ROW)
         .with_resolution(cache, relationships)
         .for_caller(gql_ctx.caller());
-    let (where_sql, mut values) = build_where_clause(where_clause.as_ref(), 1, &scope)?;
+    let (where_sql, values) = build_where_clause(where_clause.as_ref(), 1, &scope)?;
 
     // An absent or unrecognised `where` argument yields an empty clause, which
     // would delete every row in the table. Refuse instead.
@@ -7832,16 +7832,21 @@ async fn execute_delete(
     }
 
     // A relationship or computed field asked for in `returning` cannot be read
-    // afterwards -- the rows are gone by then, which is why this used to answer
-    // the plain columns and then fail on a non-null list. Inside one statement
-    // the deleted rows are still a table: the delete goes in a CTE and the
-    // projection reads from it, while the rows it points at are still there.
+    // from the table afterwards -- the rows are gone by then. Nor may it be
+    // read in the statement that deletes them, which is what this did: one
+    // statement sees the database as it was before it ran, so the rows the
+    // delete cascaded to were still listed under the row that took them with
+    // it. So the delete answers its rows first, and what hangs off them is
+    // then read with those rows as the table, in the same transaction: what
+    // is gone is gone, and what a trigger changed has changed. It is what an
+    // update's `returning` shows too, read again after the write.
     let mut projection = String::new();
+    let mut read_values: Vec<serde_json::Value> = Vec::new();
     let renamed = cache
         .get_table(&qi)
         .and_then(|table| rename_projection(table, "src", names));
     if let Some(returning) = returning {
-        let mut param_idx = values.len() + 1;
+        let mut param_idx = 1usize;
         let mut alias_counter = 0usize;
         let embeds = build_embed_expressions(
             &gql_ctx.caller(),
@@ -7853,7 +7858,7 @@ async fn execute_delete(
             max_rows,
             &mut alias_counter,
             &mut param_idx,
-            &mut values,
+            &mut read_values,
             names,
         )?;
         let computed = match cache.get_table(&qi) {
@@ -7864,7 +7869,7 @@ async fn execute_delete(
                 names,
                 cache,
                 &mut param_idx,
-                &mut values,
+                &mut read_values,
             )?,
             None => Vec::new(),
         };
@@ -7881,45 +7886,84 @@ async fn execute_delete(
     }
 
     let written = postrust_sql::escape_ident(WRITTEN_ROW);
-    let sql = if projection.is_empty() && renamed.is_none() {
-        format!(
-            "DELETE FROM {}.{} AS {} {} RETURNING {}",
-            postrust_sql::escape_ident(schema_name),
-            postrust_sql::escape_ident(table_name),
-            written,
-            where_sql,
-            written_row_json(names, schema_name, table_name, &written, &column_types)
-        )
-    } else {
-        format!(
-            "WITH pgrst_deleted AS (DELETE FROM {}.{} AS {} {} RETURNING {}) \
-             SELECT {} FROM (SELECT {}{} FROM pgrst_deleted AS src) AS pgrst_r",
-            postrust_sql::escape_ident(schema_name),
-            postrust_sql::escape_ident(table_name),
-            written,
-            where_sql,
-            names.row_columns(schema_name, table_name, Some(WRITTEN_ROW)),
-            row_json("pgrst_r", &column_types),
-            renamed.unwrap_or_else(|| "src.*".to_string()),
-            projection
-        )
-    };
-
-    trace!("Executing DELETE SQL: {}", sql);
-
-    let query = statement(sql, &values);
-
+    let table_sql = format!(
+        "{}.{}",
+        postrust_sql::escape_ident(schema_name),
+        postrust_sql::escape_ident(table_name)
+    );
     let mut guard = write_tx(gql_ctx, pool).await?;
     let conn = guard.as_mut().expect("write_tx opens one");
-    let rows = query.fetch_all(&mut **conn).await.map_err(database_error)?;
 
-    let deleted: Vec<Value> = rows
-        .iter()
-        .filter_map(|row| row.try_get::<serde_json::Value, _>(0).ok())
-        .map(json_to_value)
-        .collect();
+    if projection.is_empty() {
+        let sql = match &renamed {
+            None => format!(
+                "DELETE FROM {} AS {} {} RETURNING {}",
+                table_sql,
+                written,
+                where_sql,
+                written_row_json(names, schema_name, table_name, &written, &column_types)
+            ),
+            Some(renamed) => format!(
+                "WITH pgrst_deleted AS (DELETE FROM {} AS {} {} RETURNING {}) \
+                 SELECT {} FROM (SELECT {} FROM pgrst_deleted AS src) AS pgrst_r",
+                table_sql,
+                written,
+                where_sql,
+                names.row_columns(schema_name, table_name, Some(WRITTEN_ROW)),
+                row_json("pgrst_r", &column_types),
+                renamed
+            ),
+        };
+        trace!("Executing DELETE SQL: {}", sql);
+        let rows = statement(sql, &values)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(database_error)?;
+        return Ok(rows
+            .iter()
+            .filter_map(|row| row.try_get::<serde_json::Value, _>(0).ok())
+            .map(json_to_value)
+            .collect());
+    }
 
-    Ok(deleted)
+    // The rows as one document, in the order they were deleted.
+    let sql = format!(
+        "WITH pgrst_deleted AS (DELETE FROM {} AS {} {} RETURNING {}) \
+         SELECT coalesce(json_agg(row_to_json(pgrst_deleted)), '[]'::json) FROM pgrst_deleted",
+        table_sql,
+        written,
+        where_sql,
+        names.row_columns(schema_name, table_name, Some(WRITTEN_ROW)),
+    );
+    trace!("Executing DELETE SQL: {}", sql);
+    let gone = statement(sql, &values)
+        .fetch_one(&mut **conn)
+        .await
+        .map_err(database_error)?
+        .try_get::<serde_json::Value, _>(0)
+        .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+    if gone.as_array().is_none_or(|rows| rows.is_empty()) {
+        return Ok(Vec::new());
+    }
+
+    // And read as the table they were rows of: a column the document does not
+    // have -- one this role may not read -- is null and is not selected.
+    read_values.push(gone);
+    let sql = format!(
+        "SELECT {} FROM (SELECT {}{} FROM (SELECT {} FROM \
+         json_populate_recordset(NULL::{}, ${}::json)) AS src) AS pgrst_r",
+        row_json("pgrst_r", &column_types),
+        renamed.unwrap_or_else(|| "src.*".to_string()),
+        projection,
+        names.row_columns(schema_name, table_name, None),
+        table_sql,
+        read_values.len(),
+    );
+    trace!("Reading what was deleted: {}", sql);
+    let deleted = execute_query_on(conn, &sql, &read_values).await?;
+    drop(guard);
+
+    Ok(deleted.into_iter().map(json_to_value).collect())
 }
 
 /// The predicate a role's permission adds to every read of one table.
@@ -9434,6 +9478,66 @@ fn comparison_sql(
             "{}({}, {}::jsonpath)",
             function, quoted, placeholder
         ));
+    }
+
+    // An array column is compared with an array: in order, as PostgreSQL
+    // orders arrays, or by what it contains. The array goes over as one
+    // parameter in PostgreSQL's own text for one, cast to the column's type --
+    // what a write of the same column binds, so an element is read as what the
+    // column holds. Text that is not a list is that text already: how a
+    // permission written for Hasura spells an array, and what a session
+    // variable holding one is.
+    if let Some(array_type) = column_type.filter(|pg_type| is_array_type(pg_type)) {
+        let mut array = |operand: &serde_json::Value| {
+            let text = match operand {
+                serde_json::Value::Array(_) => array_literal(operand),
+                serde_json::Value::String(text) => text.clone(),
+                _ => {
+                    return Err(validation_error(format!(
+                        "the \"{}\" comparison on \"{}\" takes a list: the column is an array",
+                        op, column
+                    )))
+                }
+            };
+            values.push(serde_json::Value::String(text));
+            *param_idx += 1;
+            Ok(format!("${}::{}", *param_idx - 1, array_type))
+        };
+        let operator = match op {
+            "_eq" => Some("="),
+            "_neq" => Some("<>"),
+            "_gt" => Some(">"),
+            "_gte" => Some(">="),
+            "_lt" => Some("<"),
+            "_lte" => Some("<="),
+            "_contains" => Some("@>"),
+            "_contained_in" => Some("<@"),
+            _ => None,
+        };
+        if let Some(operator) = operator {
+            return Ok(format!("{} {} {}", quoted, operator, array(operand)?));
+        }
+        if matches!(op, "_in" | "_nin") {
+            let arrays = operand.as_array().ok_or_else(|| {
+                validation_error(format!(
+                    "the \"{}\" comparison on \"{}\" takes a list of lists",
+                    op, column
+                ))
+            })?;
+            if arrays.is_empty() {
+                return Ok(if op == "_in" { "false" } else { "true" }.to_string());
+            }
+            let written = arrays
+                .iter()
+                .map(&mut array)
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!(
+                "{} {} ({})",
+                quoted,
+                if op == "_in" { "IN" } else { "NOT IN" },
+                written.join(", ")
+            ));
+        }
     }
 
     // Comparisons binding exactly one parameter, by the SQL they become.

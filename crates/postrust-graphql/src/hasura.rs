@@ -986,16 +986,10 @@ fn number_variables(value: &mut async_graphql::Value) {
         Value::List(items) => items.iter_mut().for_each(number_variables),
         Value::Object(fields) => {
             let number = match (fields.len(), fields.get(NUMBER_AS_TEXT)) {
-                (1, Some(Value::String(text))) => text
-                    .parse::<i64>()
-                    .ok()
-                    .map(async_graphql::Number::from)
-                    .or_else(|| text.parse::<u64>().ok().map(async_graphql::Number::from))
-                    .or_else(|| {
-                        text.parse::<f64>()
-                            .ok()
-                            .and_then(async_graphql::Number::from_f64)
-                    }),
+                // Parsed as a number, not through a float: the digits are kept
+                // as written, which is what a `numeric` and a forwarded
+                // document both need.
+                (1, Some(Value::String(text))) => text.parse::<async_graphql::Number>().ok(),
                 _ => None,
             };
             match number {
@@ -2089,7 +2083,10 @@ mod variable_position_tests {
     /// request is validated, wherever in the variable it sits.
     #[test]
     fn a_fractional_variable_is_a_number() {
-        let variables = serde_json::json!({"x": 0.5, "o": {"a": [1.25, 2], "s": "0.5"}});
+        // Out of text, so that a trailing zero is there to be kept.
+        let variables: serde_json::Value =
+            serde_json::from_str(r#"{"x": 0.5, "o": {"a": [1.250, 2], "s": "0.5"}}"#)
+                .expect("parses");
         let request = async_graphql::Request::new("query ($x: Float, $o: jsonb) { a }")
             .variables(async_graphql::Variables::from_json(variables.clone()));
         let request = allow_unused_variables(request);

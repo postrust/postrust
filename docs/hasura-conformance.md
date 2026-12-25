@@ -185,8 +185,7 @@ is stored exactly; it is still rounded when read.
 
 **Found by running both servers on one database** (see
 [`scripts/hasura-diff`](../scripts/hasura-diff/README.md), from Hasura's own
-export of a schema built around permissions): comparisons on array columns,
-functions that return one row, subscriptions to functions, and an insert
+export of a schema built around permissions): functions that return one row, subscriptions to functions, and an insert
 through a manual relationship into a view are not here; `float8`, `smallint` and
 `bpchar` are called `Float`, `Int` and `String` in the schema; a variable
 declared by Hasura's name is accepted.

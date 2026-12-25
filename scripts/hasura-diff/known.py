@@ -33,7 +33,6 @@ KNOWN = [
      "an empty member of _or is dropped rather than true: fewer rows, never more"),
     ("note-insert-array-text", REFUSES, "bug", "an array is not read from PostgreSQL's own text for one"),
     ("big-numbers|bigint-string-set", ".", "bug", "numeric goes through a double"),
-    ("delete-cascade", "data", "bug", "what a delete cascades to is still in `returning`"),
     ("live-(pk(?!@chief)|variables)", REFUSES, "bug", "a subscription by key fails where there is no row"),
     ("blind-", REFUSES, "deliberate", "an empty where is refused where the role reads no column"),
     ("nullish-|update-check-null", REFUSES, "deliberate", "a check that comes to null refuses the row"),
@@ -43,7 +42,6 @@ KNOWN = [
      "a column only some parents grant is left out of an inherited role"),
 
     # -- not there
-    ("array-(eq|contains|contained)|int-array|array-text", REFUSES, "missing", "comparing arrays"),
     ("fn-one-row", REFUSES, "missing", "a function returning one row"),
     ("live-function", REFUSES, "missing", "subscribing to a function"),
     ("live-stream", REFUSES, "missing", "_stream subscriptions"),

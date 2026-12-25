@@ -88,6 +88,13 @@ releases are described by their tags and the pull requests behind them.
 
 ### Added
 
+- **GraphQL: array columns are compared with arrays.** `tags: {_contains:
+  ["red"]}`, `_contained_in`, `_eq`/`_neq` and the ordering comparisons
+  against a list, and `_in`/`_nin` against a list of lists, on any array
+  column (`text[]`, `int[]`, `uuid[]`, ...). The input is Hasura's
+  `String_array_comparison_exp`, one per element type. In a permission's
+  filter too.
+
 - **GraphQL: allowlist.** `PGRST_GRAPHQL_ENABLE_ALLOWLIST` (alias
   `HASURA_GRAPHQL_ENABLE_ALLOWLIST`) holds every role but `admin` to the
   operations in the metadata's new `allowlist` section; anything else is
@@ -334,6 +341,12 @@ releases are described by their tags and the pull requests behind them.
 
 ### Changed
 
+- **An array column is filtered with `<type>_array_comparison_exp`, not its
+  element's comparisons.** `tags text[]` was given `String_comparison_exp`:
+  a client naming that type in a variable for an array column names
+  `String_array_comparison_exp` now, and `_like` and the other text patterns
+  are no longer offered where they could never run. Text where the list goes
+  (`tags: {_eq: "{a,b}"}`) is still read as PostgreSQL's text for an array.
 - **A null compared with a column is refused** in a GraphQL `where`:
   `{id: {_eq: null}}`, `{title: null}`, and `{id: {_eq: $id}}` with `$id`
   never set are `validation-failed` errors, as in Hasura. They matched no
@@ -391,6 +404,15 @@ releases are described by their tags and the pull requests behind them.
   JSON this server reads, a fractional number reached validation as an
   object holding its digits. Whole numbers, numbers written in the document,
   and `json`/`jsonb` variables were unaffected, which is how it went unseen.
+  The number keeps the digits it was written with, `1.50` included.
+- **A delete's `returning` no longer lists what the delete cascaded to.**
+  `delete_project(...) { returning { id tasks { id } } }` answered the tasks
+  that `ON DELETE CASCADE` had just removed with their project: the
+  relationships were read in the statement that deleted the rows, which sees
+  the database as it was before it ran. They are now read after the delete,
+  in the same transaction, as an update's `returning` already was. A delete
+  that asks for no relationship or computed field is one statement, as
+  before.
 - **A variable declared `float8`, `smallint` or `bpchar` is accepted.**
   Those are Hasura's names for types this schema calls `Float`, `Int` and
   `String`, and what a client written against Hasura declares:

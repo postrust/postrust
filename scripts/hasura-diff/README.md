@@ -104,5 +104,9 @@ Then with Hasura's names for types read in a variable, fractional numbers in
 variables and `args` optional where nothing is required: 1,919 identical;
 169 `noise`, 43 `deliberate`, 40 `missing`, 37 `bug`, none `new`.
 
+Then with array columns compared with arrays and a delete's `returning` read
+after the delete: 1,940 identical; 169 `noise`, 43 `deliberate`, 36 `bug`,
+20 `missing`, none `new`.
+
 The 123 are the shapes next to what had been fixed, and conditions that are no
 condition: `where: {owner: null}`, which Hasura refuses, was every row.

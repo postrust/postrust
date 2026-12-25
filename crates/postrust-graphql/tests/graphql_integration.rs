@@ -2726,6 +2726,216 @@ async fn an_aggregate_counts_the_distinct_rows_it_was_asked_for() {
     drop_schema(&pool, &schema).await;
 }
 
+/// An array column is compared with an array.
+///
+/// It was given its element's comparisons: no `_contains`, and an `_eq` that
+/// took one element where PostgreSQL compares with an array.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_array_column_is_compared_with_an_array() {
+    let pool = connect().await;
+    let schema = unique_schema_name("arraycmp");
+    pool.execute(AssertSqlSafe(format!(
+        r#"DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.item (id int PRIMARY KEY, tags text[], nums int[],
+             ids uuid[], amounts numeric[]);
+         INSERT INTO {schema}.item VALUES
+             (1, '{{red,blue}}', '{{1,2}}', '{{00000000-0000-0000-0000-000000000001}}', '{{1.5}}'),
+             (2, '{{red}}', '{{1}}', '{{}}', '{{2}}'),
+             (3, '{{}}', '{{3,4}}', NULL, NULL),
+             (4, NULL, NULL, NULL, NULL),
+             (5, '{{"b c","q\"q","x,y",NULL}}', '{{2,1}}', NULL, NULL);"#
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    for (condition, ids) in [
+        (r#"{tags: {_contains: ["red"]}}"#, vec![1, 2]),
+        (r#"{tags: {_contains: ["red", "blue"]}}"#, vec![1]),
+        (r#"{tags: {_contains: []}}"#, vec![1, 2, 3, 5]),
+        (r#"{tags: {_contained_in: ["red", "blue"]}}"#, vec![1, 2, 3]),
+        (r#"{tags: {_eq: ["red", "blue"]}}"#, vec![1]),
+        (r#"{tags: {_eq: ["blue", "red"]}}"#, vec![]),
+        (r#"{tags: {_eq: []}}"#, vec![3]),
+        (r#"{tags: {_neq: ["red"]}}"#, vec![1, 3, 5]),
+        (r#"{tags: {_in: [["red"], []]}}"#, vec![2, 3]),
+        (r#"{tags: {_nin: [["red"], []]}}"#, vec![1, 5]),
+        (r#"{tags: {_in: []}}"#, vec![]),
+        (r#"{tags: {_is_null: true}}"#, vec![4]),
+        // What an element is made of is not what an array is written with.
+        (r#"{tags: {_contains: ["b c", "q\"q", "x,y"]}}"#, vec![5]),
+        // Text where a list goes is PostgreSQL's own text for an array, as
+        // it is where one is written.
+        (r#"{tags: {_contains: "{blue}"}}"#, vec![1]),
+        (r#"{nums: {_contains: [1]}}"#, vec![1, 2, 5]),
+        (r#"{nums: {_eq: [1, 2]}}"#, vec![1]),
+        (r#"{nums: {_gt: [1, 2]}}"#, vec![3, 5]),
+        (r#"{nums: {_lte: [1, 2]}}"#, vec![1, 2]),
+        (r#"{nums: {_in: [[1], [3, 4]]}}"#, vec![2, 3]),
+        (
+            r#"{ids: {_contains: ["00000000-0000-0000-0000-000000000001"]}}"#,
+            vec![1],
+        ),
+        (r#"{amounts: {_contains: [1.5]}}"#, vec![1]),
+        (r#"{amounts: {_eq: [2]}}"#, vec![2]),
+        (
+            r#"{_and: [{tags: {_contains: ["red"]}}, {_not: {nums: {_contains: [2]}}}]}"#,
+            vec![2],
+        ),
+    ] {
+        let data = execute_ok(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ item(where: {condition}, order_by: {{id: asc}}) {{ id }} }}"),
+        )
+        .await;
+        let found: Vec<i64> = data["item"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["id"].as_i64().expect("id"))
+            .collect();
+        assert_eq!(found, ids, "{condition}");
+    }
+
+    // By a variable, declared as the list it is.
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    let auth = AuthResult {
+        role: TEST_ROLE.to_string(),
+        claims: HashMap::new(),
+    };
+    let context = GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth);
+    let request = Request::new(
+        "query ($tags: [String!], $any: [[Int!]!]) {
+             item(where: {tags: {_contains: $tags}, nums: {_in: $any}}, order_by: {id: asc}) { id } }",
+    )
+    .variables(async_graphql::Variables::from_json(
+        serde_json::json!({"tags": ["red"], "any": [[1], [1, 2]]}),
+    ))
+    .data(context)
+    .data(pool.clone());
+    let response = state.schema.execute(request).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().expect("json")["item"],
+        serde_json::json!([{"id": 1}, {"id": 2}])
+    );
+
+    // And what an array cannot be asked is refused before the database is.
+    for condition in [
+        r#"{tags: {_like: "r%"}}"#,
+        r#"{nums: {_eq: ["one"]}}"#,
+        r#"{tags: {_contains: [null]}}"#,
+        r#"{tags: {_in: ["red"]}}"#,
+    ] {
+        execute_err(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ item(where: {condition}) {{ id }} }}"),
+        )
+        .await;
+    }
+}
+
+/// What a delete took with it is not listed under the row it deleted.
+///
+/// The rows were read in the statement that deleted them, and a statement
+/// sees the database as it was before it ran: a project deleted with its
+/// owner was still among the owner's projects in `returning`.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn what_a_delete_cascades_to_is_not_in_returning() {
+    let pool = connect().await;
+    let schema = unique_schema_name("delcascade");
+    pool.execute(AssertSqlSafe(format!(
+        r#"DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.owner (id int PRIMARY KEY, name text NOT NULL,
+             tags text[], at timestamptz, doc jsonb, raw bytea, score numeric);
+         CREATE TABLE {schema}.project (id int PRIMARY KEY,
+             owner_id int NOT NULL REFERENCES {schema}.owner ON DELETE CASCADE);
+         INSERT INTO {schema}.owner VALUES
+             (1, 'one', '{{a,"b c"}}', '2024-02-03 04:05:06.789+00', '{{"k": [1, 2.50]}}', '\x00ff', 1.50),
+             (2, 'one', '{{a,"b c"}}', '2024-02-03 04:05:06.789+00', '{{"k": [1, 2.50]}}', '\x00ff', 1.50),
+             (3, 'three', NULL, NULL, NULL, NULL, NULL);
+         INSERT INTO {schema}.project VALUES (10, 1), (11, 1), (20, 2), (30, 3);"#
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    let columns = "name tags at doc raw score";
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        &format!(
+            "mutation {{ delete_owner(where: {{id: {{_eq: 1}}}}) {{ affected_rows returning {{
+                 id {columns} projects {{ id }}
+                 projects_aggregate {{ aggregate {{ count }} }} }} }} }}"
+        ),
+    )
+    .await;
+    let nested = &data["delete_owner"];
+    assert_eq!(nested["affected_rows"], 1, "{data}");
+    assert_eq!(nested["returning"][0]["id"], 1, "{data}");
+    assert_eq!(nested["returning"][0]["projects"], serde_json::json!([]));
+    assert_eq!(
+        nested["returning"][0]["projects_aggregate"]["aggregate"]["count"],
+        0
+    );
+
+    // The row itself reads as it does where nothing hangs off it.
+    let plain = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        &format!(
+            "mutation {{ delete_owner(where: {{id: {{_eq: 2}}}}) {{ returning {{ {columns} }} }} }}"
+        ),
+    )
+    .await;
+    let plain = &plain["delete_owner"]["returning"][0];
+    for column in columns.split(' ') {
+        assert_eq!(
+            nested["returning"][0][column].to_string(),
+            plain[column].to_string(),
+            "{column}"
+        );
+    }
+
+    // What a deleted row points at is still there, and still read.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "mutation { delete_project(where: {id: {_eq: 30}}) { returning { id owner { name } } }
+                    none: delete_owner(where: {id: {_eq: 99}}) {
+                        affected_rows returning { id projects { id } } } }",
+    )
+    .await;
+    assert_eq!(
+        data["delete_project"]["returning"],
+        serde_json::json!([{"id": 30, "owner": {"name": "three"}}])
+    );
+    assert_eq!(
+        data["none"],
+        serde_json::json!({"affected_rows": 0, "returning": []})
+    );
+
+    let left: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.project"
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(left, 0);
+}
+
 /// A null where a condition belongs is not "no condition". It was, and no
 /// condition on a delete is every row.
 #[tokio::test]
