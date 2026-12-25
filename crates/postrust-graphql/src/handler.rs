@@ -7286,8 +7286,11 @@ async fn execute_insert(
         }
     };
 
+    // `insert_x(objects: [])` writes nothing and says so. A client that
+    // builds the list from what it has to save sends an empty one when it has
+    // nothing, and Hasura answers `affected_rows: 0` rather than an error.
     if objects_array.is_empty() {
-        return Err(async_graphql::Error::new("objects cannot be empty"));
+        return Ok((Vec::new(), 0));
     }
 
     let mut guard = write_tx(gql_ctx, pool).await?;
@@ -8695,12 +8698,7 @@ fn exists_sql(
     // the parent row -- where a key relationship is correlated by columns.
     let (source, mut correlation) = match &plan.function {
         Some(function) => (
-            format!(
-                "{}.{}({})",
-                postrust_sql::escape_ident(&function.schema),
-                postrust_sql::escape_ident(&function.name),
-                scope.row_ref
-            ),
+            computed_relationship_call(cache, &plan, function, &scope.row_ref),
             Vec::new(),
         ),
         None => {
@@ -8951,12 +8949,7 @@ fn aggregate_predicate_sql(
         // the key, or by handing the parent row to the function.
         let (source, mut correlation) = match &plan.function {
             Some(routine) => (
-                format!(
-                    "{}.{}({})",
-                    postrust_sql::escape_ident(&routine.schema),
-                    postrust_sql::escape_ident(&routine.name),
-                    scope.row_ref
-                ),
+                computed_relationship_call(cache, &plan, routine, &scope.row_ref),
                 Vec::new(),
             ),
             None => {
@@ -9844,31 +9837,10 @@ fn aggregate_order_terms(
     // A computed relationship is correlated by argument -- the function takes
     // the parent row -- where a key relationship is correlated by columns.
     let (source, correlation) = match &plan.function {
-        Some(function) => {
-            let session = plan.row_argument.as_ref().and_then(|row_argument| {
-                computed_session_argument(cache, function, row_argument)
-                    .map(|session| (row_argument.clone(), session))
-            });
-            let call = match session {
-                Some((row_argument, session)) => format!(
-                    "{} => {}, {} => {}",
-                    postrust_sql::escape_ident(&row_argument),
-                    reference,
-                    postrust_sql::escape_ident(&session),
-                    SESSION_ARGUMENT
-                ),
-                None => reference.to_string(),
-            };
-            (
-                format!(
-                    "{}.{}({})",
-                    postrust_sql::escape_ident(&function.schema),
-                    postrust_sql::escape_ident(&function.name),
-                    call
-                ),
-                "true".to_string(),
-            )
-        }
+        Some(function) => (
+            computed_relationship_call(cache, &plan, function, reference),
+            "true".to_string(),
+        ),
         None => (
             format!(
                 "{}.{}",
@@ -10623,13 +10595,46 @@ fn child_holds_the_key(relationship: &postrust_core::schema_cache::Relationship)
     }
 }
 
+/// A computed relationship's function, called on a parent row with nothing
+/// from the client: what a `where`, an aggregate predicate and an ordering all
+/// read.
+///
+/// The session is handed over wherever the function asks for one, as it is
+/// when the relationship is selected. Left out, a function whose session
+/// parameter has no default cannot be called at all, and one that has a
+/// default would answer for nobody in particular.
+fn computed_relationship_call(
+    cache: &SchemaCache,
+    plan: &postrust_core::embed::EmbedPlan,
+    function: &postrust_core::api_request::QualifiedIdentifier,
+    row: &str,
+) -> String {
+    let session = plan.row_argument.as_ref().and_then(|row_argument| {
+        computed_session_argument(cache, function).map(|session| (row_argument, session))
+    });
+    let arguments = match session {
+        Some((row_argument, session)) => format!(
+            "{} => {}, {} => {}",
+            postrust_sql::escape_ident(row_argument),
+            row,
+            postrust_sql::escape_ident(&session),
+            SESSION_ARGUMENT
+        ),
+        None => row.to_string(),
+    };
+    format!(
+        "{}.{}({})",
+        postrust_sql::escape_ident(&function.schema),
+        postrust_sql::escape_ident(&function.name),
+        arguments
+    )
+}
+
 /// The name of a function's session parameter, if it has one.
 fn computed_session_argument(
     cache: &SchemaCache,
     function: &postrust_core::api_request::QualifiedIdentifier,
-    row_argument: &str,
 ) -> Option<String> {
-    let _ = row_argument;
     cache
         .routines
         .get(function)

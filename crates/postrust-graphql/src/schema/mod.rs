@@ -1978,7 +1978,14 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
 
             let aggregates = may_aggregate(target_schema, target_table);
             function_fields.push(FunctionField {
-                name: config.root_field_name(&routine.name),
+                // Named as a table is: bare in the default schema, and after
+                // its schema anywhere else. `crm.find_notes` is
+                // `crm_find_notes` in Hasura, and under its bare name it took
+                // the field of a `public.find_notes` beside it.
+                name: config.root_field_name(&match routine.schema == config.default_schema() {
+                    true => routine.name.clone(),
+                    false => format!("{}_{}", routine.schema, routine.name),
+                }),
                 schema_name: routine.schema.clone(),
                 function_name: routine.name.clone(),
                 returns: return_type.clone(),

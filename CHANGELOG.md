@@ -334,6 +334,12 @@ releases are described by their tags and the pull requests behind them.
 
 ### Changed
 
+- **A GraphQL function outside the default schema is named after its
+  schema**: `crm.find_notes` is the field `crm_find_notes`, as it is in
+  Hasura and as a table there already was. It was `find_notes`, which a
+  `public.find_notes` beside it also wanted, and only one of the two was
+  served. A client calling such a function by its bare name has to use the
+  new one.
 - **A plugin's GraphQL field that cannot be added stops start-up.** A name
   clash in the unrestricted schema used to be logged and leave the server
   running without GraphQL.
@@ -355,6 +361,13 @@ releases are described by their tags and the pull requests behind them.
 
 ### Fixed
 
+- **`insert_x(objects: [])` writes nothing and answers `affected_rows: 0`**,
+  as Hasura does. It was an error, which a client that builds the list from
+  what it has to save met whenever it had nothing.
+- **A relationship that is a function is handed the session in a filter.**
+  With a session argument of its own name, `where: {own: {...}}`, an
+  aggregate condition over it and an ordering by it called the function
+  without the session and failed; selecting it already worked.
 - **A function's aggregate can be ordered.** `search_aggregate(order_by:
   {id: desc})` answered `invalid reference to FROM-clause entry`.
 

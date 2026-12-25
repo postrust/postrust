@@ -2361,6 +2361,17 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
         CREATE FUNCTION {schema}.asked_by(widget_row {schema}.widgets, claims json)
             RETURNS text LANGUAGE sql STABLE AS $$
             SELECT claims ->> 'x-hasura-artist-id' $$;
+        -- A relationship that is a function, and asks who is asking.
+        CREATE FUNCTION {schema}.own(widget_row {schema}.widgets, claims json)
+            RETURNS SETOF {schema}.widgets LANGUAGE sql STABLE AS $$
+            SELECT w.* FROM {schema}.widgets w
+            WHERE w.id = widget_row.id
+              AND w.id = (claims ->> 'x-hasura-artist-id')::int $$;
+        -- A function that lives somewhere other than the default schema.
+        DROP SCHEMA IF EXISTS {schema}_far CASCADE;
+        CREATE SCHEMA {schema}_far;
+        CREATE FUNCTION {schema}_far.every() RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
         CREATE FUNCTION {schema}.never_tracked() RETURNS SETOF {schema}.widgets
             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
         CREATE FUNCTION {schema}.vault_widgets(vault_row {schema}.vault)
@@ -2380,10 +2391,12 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
             "{schema}.vault": {{"computed_fields": {{"vault_widgets": "vault_widgets"}}}}
           }},
           "functions": {{"{schema}.mine": {{"session_argument": "claims"}},
-                        "{schema}.asked_by": {{"session_argument": "claims"}}}}
+                        "{schema}.asked_by": {{"session_argument": "claims"}},
+                        "{schema}.own": {{"session_argument": "claims"}},
+                        "{schema}_far.every": {{}}}}
         }}"#
     );
-    let schemas = vec![schema.to_string()];
+    let schemas = vec![schema.to_string(), format!("{schema}_far")];
     let cache = SchemaCache::load(&pool, &schemas).await.expect("load");
     let mut config = SchemaConfig::default();
     config.exposed_schemas = schemas;
@@ -2443,12 +2456,39 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
     assert_eq!(data["mine_aggregate"]["aggregate"]["count"], 1);
     assert_eq!(data["mine_aggregate"]["nodes"][0]["id"], 1);
 
+    // A relationship that is a function is handed the session wherever it is
+    // read, and a `where`, an aggregate in one and an ordering read it too.
+    for asked in [
+        "{ widgets(where: {own: {}}) { id } }",
+        "{ widgets(where: {own_aggregate: {count: {predicate: {_gt: 0}}}}) { id } }",
+    ] {
+        let data = execute_as(&state, &pool, &schema, asked).await;
+        assert_eq!(ids_of(&data, "widgets"), vec![1], "{asked}");
+    }
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ widgets(order_by: [{own_aggregate: {count: desc}}, {id: asc}], limit: 1) { id } }",
+    )
+    .await;
+    assert_eq!(ids_of(&data, "widgets"), vec![1]);
+
+    // A function outside the default schema is named after its schema, as a
+    // table there is.
+    let field = format!("{schema}_far_every");
+    let data = execute_as(&state, &pool, &schema, &format!("{{ {field} {{ id }} }}")).await;
+    assert!(!ids_of(&data, &field).is_empty());
+    let refused = execute_as_err(&state, &pool, &schema, "{ every { id } }").await;
+    assert!(refused.contains("every"), "{refused}");
+
     // To an administrator too, the tracked function and no other.
     let served = state.schema.sdl();
     assert!(served.contains("mine("), "{served}");
     assert!(!served.contains("never_tracked"), "{served}");
     assert!(!served.contains("claims"), "{served}");
 
+    drop_schema(&pool, &format!("{schema}_far")).await;
     drop_schema(&pool, &schema).await;
 }
 
@@ -2483,6 +2523,16 @@ async fn a_key_and_a_document_are_compared_as_their_own_types() {
     )
     .await;
     assert_eq!(data["insert_notes_one"]["content"], "b");
+    // Nothing to write is nothing written, and not an error.
+    let nothing = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "mutation { insert_notes(objects: []) { affected_rows returning { id } } }",
+    )
+    .await;
+    assert_eq!(nothing["insert_notes"]["affected_rows"], 0);
+    assert_eq!(nothing["insert_notes"]["returning"], serde_json::json!([]));
     let id = data["insert_notes_one"]["id"]
         .as_str()
         .expect("an id")

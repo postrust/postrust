@@ -187,8 +187,7 @@ is stored exactly; it is still rounded when read.
 [`scripts/hasura-diff`](../scripts/hasura-diff/README.md), from Hasura's own
 export of a schema built around permissions): comparisons on array columns,
 functions that return one row, subscriptions to functions, and an insert
-through a manual relationship into a view are not here; a function outside the
-default schema is named without its schema's prefix; `float8`, `smallint` and
+through a manual relationship into a view are not here; `float8`, `smallint` and
 `bpchar` are called `Float`, `Int` and `String`, so a variable declared
 `float8!` is refused.
 
