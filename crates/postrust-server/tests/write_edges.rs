@@ -1,7 +1,8 @@
 //! Edges of the write path where Postrust once differed from PostgREST: an
-//! empty form body, the status of an upsert that created nothing (on views and
-//! partitioned tables, where `xmax` is unavailable), `Range` on a non-GET, and
-//! `max-affected` with `handling=strict` on a function returning one value.
+//! empty form body, quoted names in `columns` and `on_conflict`, the status of
+//! an upsert that created nothing (on views and partitioned tables, where
+//! `xmax` is unavailable), `Range` on a non-GET, and `max-affected` with
+//! `handling=strict` on a function returning one value.
 //!
 //! `DATABASE_URL` must name a superuser on a database with
 //! `scripts/init-db.sql` loaded (for `web_anon`). Run with:
@@ -53,6 +54,7 @@ async fn setup(pool: &PgPool, test: &str) {
         "CREATE TABLE {schema}.parts (id int, y int, v text, PRIMARY KEY (id, y)) PARTITION BY RANGE (y)",
         "CREATE TABLE {schema}.parts_1 PARTITION OF {schema}.parts FOR VALUES FROM (0) TO (10)",
         "CREATE TABLE {schema}.parts_2 PARTITION OF {schema}.parts FOR VALUES FROM (10) TO (20)",
+        r#"CREATE TABLE {schema}.odd (id int PRIMARY KEY, "odd Name" text, "a,b" text, c text DEFAULT 'c')"#,
         "CREATE TABLE {schema}.defaults (id serial PRIMARY KEY, note text DEFAULT 'x')",
         "CREATE FUNCTION {schema}.nothing() RETURNS void LANGUAGE sql AS $$ SELECT $$",
         "CREATE FUNCTION {schema}.numbers() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1, 3) $$",
@@ -188,6 +190,49 @@ async fn post_merge_duplicates_status_follows_what_was_created() {
         assert_eq!(both.status, StatusCode::CREATED, "{name}: {}", both.body);
         let none = send(&app, "POST", &uri, MERGE, empty).await;
         assert_eq!(none.status, StatusCode::OK, "{name}: {}", none.body);
+    }
+}
+
+/// supabase-js sends a bulk insert's keys as `columns="id","odd Name"`, which
+/// was read as columns whose names contain the quotes.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn quoted_names_in_columns_and_on_conflict() {
+    let pool = pool().await;
+    setup(&pool, "quoted").await;
+    let app = app(pool.clone(), "quoted").await;
+    let all = r#"[{"id":1,"odd Name":"x","a,b":"y","c":"unlisted"},{"id":2}]"#;
+
+    // Whatever `columns` leaves out is not written, though the body has it.
+    let columns = "columns=%22id%22,%22odd%20Name%22,%22a%2Cb%22";
+    let uri = format!("/api/odd?{columns}");
+    let created = send(&app, "POST", &uri, &[], all).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let rows = send(&app, "GET", "/api/odd?order=id", &[], "").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rows.body).unwrap(),
+        serde_json::json!([
+            { "id": 1, "odd Name": "x", "a,b": "y", "c": "c" },
+            { "id": 2, "odd Name": null, "a,b": null, "c": "c" },
+        ])
+    );
+
+    let merge = [("Prefer", "resolution=merge-duplicates")];
+    let uri = "/api/odd?on_conflict=%22id%22";
+    let merged = send(&app, "POST", uri, &merge, r#"{"id":1,"c":"new"}"#).await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.body);
+
+    // Names nobody has, and lists that do not read.
+    for (query, code, said) in [
+        ("columns=%22nope%22", "PGRST204", "'nope' column"),
+        ("columns=%22id", "PGRST100", "columns parameter"),
+        ("on_conflict=id,", "PGRST100", "on_conflict parameter"),
+    ] {
+        let uri = format!("/api/odd?{query}");
+        let refused = send(&app, "POST", &uri, &merge, r#"{"id":3}"#).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert!(refused.body.contains(code), "{query}: {}", refused.body);
+        assert!(refused.body.contains(said), "{query}: {}", refused.body);
     }
 }
 

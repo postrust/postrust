@@ -3,6 +3,17 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **`columns` and `on_conflict` accept quoted names**, as `select` does.
+  `columns="id","name"` looked for columns whose names contain the quotes and
+  answered `PGRST204`, which made every bulk insert from supabase-js fail: it
+  quotes each name it puts there. A name that holds a comma can now be given in
+  either. A missing name in `on_conflict` is 400 `PGRST100`, as in `columns` and
+  in PostgREST.
+
 ## 4.0.0
 
 Four REST answers move to what PostgREST gives -- a `+` in a query string, a
