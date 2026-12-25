@@ -3,6 +3,17 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A CSV response quotes every field that needs it.** Column names, arrays and
+  objects were written as they are, so a comma inside one split the field and
+  shifted the rest of the row, and a lone carriage return ended the row. An
+  empty string is now `""`, as in PostgREST, and the text `NULL` is `"NULL"`: a
+  `text/csv` request body reads either as null when it is not quoted. PostgREST
+  leaves column names and `NULL` bare; see `docs/postgrest-conformance.md`.
+
 ## 4.0.0
 
 Four REST answers move to what PostgREST gives -- a `+` in a query string, a
