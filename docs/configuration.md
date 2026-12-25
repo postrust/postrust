@@ -489,20 +489,37 @@ RUST_LOG="postrust=debug,sqlx=info"
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PGRST_OPENAPI_MODE` | `disabled`, `follow-privileges` or `ignore-privileges` | `follow-privileges` |
-| `PGRST_OPENAPI_SERVER_PROXY_URI` | Address to advertise in the specification's `servers`, for when the server sits behind a reverse proxy and its own address is not the one clients use | (none) |
+| `PGRST_OPENAPI_SERVER_PROXY_URI` | Address to advertise, for when the server sits behind a reverse proxy and its own address is not the one clients use | (none) |
+| `PGRST_OPENAPI_SECURITY_ACTIVE` | Say in the document at the root that the API takes a JWT, so that generated clients and Swagger UI ask for one | `false` |
 
-The specification is served at `/admin/openapi.json` and requires the
-`admin-ui` feature.
+There are two documents, and these settings apply to both, except for
+`PGRST_OPENAPI_SECURITY_ACTIVE`, which is about the first.
 
-`disabled` answers that path with 404 — there is no specification to serve, not
-an empty one. The other two both list a path per exposed table:
-`follow-privileges` gives each table only the operations it permits, which is
-what `information_schema.table_privileges` said when the schema cache was
-loaded; `ignore-privileges` lists all of them regardless, documenting the API
-rather than the caller.
+**At the root of the REST API**: the document PostgREST serves there, Swagger
+2.0, describing every exposed relation and function. Tools written against
+PostgREST read this one. In [compatibility mode](compat-mode.md) it is the
+answer to `GET /`. By default, ask for it by its media type:
 
-Those privileges are the connecting role's, read once at load. They are not
-re-evaluated per request against the role in a JWT.
+```bash
+curl http://localhost:3000/api -H "Accept: application/openapi+json"
+```
+
+`follow-privileges` lists what the role of the request may use, so two callers
+may get two documents; `ignore-privileges` lists what the API serves to any role
+it can switch to, whoever asks; `disabled` answers with 404 and `PGRST126`. Comments on the schema, relations, columns and
+functions become its titles, summaries and descriptions, as in
+[PostgREST](https://postgrest.org/en/stable/references/api/openapi.html).
+
+It is made from the catalogue on every request. A relation or function appears
+once the schema cache has it, so reload the cache after a migration.
+
+**At `/admin/openapi.json`**, with the `admin-ui` feature: OpenAPI 3.0, for the
+server as a whole. `disabled` answers that path with 404 too. The other two both
+list a path per exposed table: `follow-privileges` gives each table only the
+operations it permits, which is what `information_schema.table_privileges` said
+when the schema cache was loaded; `ignore-privileges` lists all of them
+regardless. Those privileges are the connecting role's, read once at load, and
+not the role's in a JWT.
 
 PostgREST also has a `security-definer` mode, where the specification comes from
 a user-supplied `SECURITY DEFINER` function. There is no configuration here for

@@ -202,16 +202,8 @@ export default component$(() => {
           {/* Gaps */}
           <section class="mb-12">
             <h2 class="text-2xl font-bold text-neutral-900 mb-4">Known gaps</h2>
-            <p class="text-neutral-600 mb-4">
-              The largest is the OpenAPI document. PostgREST serves a 638 KB Swagger 2.0 document
-              at <code class="font-mono">/</code> — 428 paths, 273 definitions, 1035 parameters.
-              Postrust serves OpenAPI 3.0 for its own surface under{" "}
-              <code class="font-mono">/admin</code> and does not yet generate PostgREST&rsquo;s.
-              Bodies compare as exact JSON, so this is all-or-nothing rather than something to land
-              incrementally.
-            </p>
             <p class="text-neutral-600">
-              Parse errors are the other: <code class="font-mono">?or=()</code> and some JSON-path
+              Parse errors are the largest: <code class="font-mono">?or=()</code> and some JSON-path
               failures answer generically where PostgREST names the offending character.{" "}
               <code class="font-mono">Prefer: tx=rollback</code> is not implemented, and is no
               longer reported as applied.

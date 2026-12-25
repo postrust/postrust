@@ -3,6 +3,23 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Added
+
+- **The OpenAPI document PostgREST serves at its root.** Swagger 2.0, one path
+  per relation and function the caller's role may use, equal to PostgREST 16.1's
+  as JSON on its own fixture schema. In compatibility mode it is the answer to
+  `GET /`, which used to be a few words about this server. In default mode
+  `GET /api` still answers with those, and with the document when `Accept` names
+  `application/openapi+json`. The Worker serves it too.
+- **`PGRST_OPENAPI_MODE` applies to it.** `disabled` is 404 `PGRST126` where the
+  document would have been, so a compatibility-mode server that has it set now
+  answers `GET /` with that. `ignore-privileges` lists what other roles may use
+  as well.
+- **`PGRST_OPENAPI_SECURITY_ACTIVE`** adds the JWT to the document's
+  `securityDefinitions`.
+
 ## 4.0.0
 
 Four REST answers move to what PostgREST gives -- a `+` in a query string, a

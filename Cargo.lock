@@ -2789,6 +2789,7 @@ dependencies = [
  "postrust-core",
  "postrust-response",
  "postrust-sql",
+ "serde",
  "serde_json",
  "tracing",
  "web-time",

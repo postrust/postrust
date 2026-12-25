@@ -13,6 +13,7 @@ keywords = ["postgres", "rest", "api", "postgrest", "engine"]
 
 [dependencies]
 # Serialization
+serde.workspace = true
 serde_json.workspace = true
 
 # HTTP, with no server attached

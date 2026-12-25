@@ -16,6 +16,7 @@
 
 mod handler;
 pub mod observe;
+mod openapi;
 mod state;
 
 pub use handler::{

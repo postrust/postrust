@@ -43,6 +43,10 @@ JWT_SECRET=reallyreallyreallyreallyverysafe
 # is here because ExtraSearchPathSpec puts it there.
 EXTRA_SEARCH_PATH='public, extensions, EXTRA "@/\#~_-'
 
+# An OpenAPI document names the address it is served from, and the two servers
+# have one each. Behind a proxy it names the proxy's, so both are told of one.
+PROXY_URI=https://example.com/
+
 
 mkdir -p "$WORK"
 say() { printf '\n==> %s\n' "$*"; }
@@ -188,6 +192,7 @@ else
         -e PGRST_DB_SCHEMAS="$SCHEMA" -e PGRST_DB_ANON_ROLE="$ANON_ROLE" \
         -e PGRST_DB_EXTRA_SEARCH_PATH="$EXTRA_SEARCH_PATH" \
         -e PGRST_JWT_SECRET="$JWT_SECRET" -e PGRST_SERVER_PORT=3000 \
+        -e PGRST_OPENAPI_SERVER_PROXY_URI="$PROXY_URI" \
         "postgrest/postgrest:$PGRST_VERSION" >/dev/null
     sleep 9
     python3 "$HERE/run.py" "$WORK/cases.json" "http://localhost:$REF_PORT" \
@@ -206,9 +211,9 @@ if [ -n "${CONFORMANCE_WORKER_BUILD:-}" ]; then
     WK=pgrst-conf-worker
     docker rm -f "$WK" >/dev/null 2>&1 || true
     rm -rf "$WORK/worker" && mkdir -p "$WORK/worker" && cp -r "$CONFORMANCE_WORKER_BUILD" "$WORK/worker/build"
-    python3 - "$WORK/worker" "$DB" "$SCHEMA" "$ANON_ROLE" "$EXTRA_SEARCH_PATH" "$JWT_SECRET" <<'TOML'
+    python3 - "$WORK/worker" "$DB" "$SCHEMA" "$ANON_ROLE" "$EXTRA_SEARCH_PATH" "$JWT_SECRET" "$PROXY_URI" <<'TOML'
 import json, sys
-out, db, schema, anon, extra, secret = sys.argv[1:]
+out, db, schema, anon, extra, secret, proxy = sys.argv[1:]
 s = lambda v: json.dumps(v)  # a JSON string is a valid TOML basic string
 open(out + "/wrangler.toml", "w").write(f"""name = "postrust-conformance"
 main = "build/worker/shim.mjs"
@@ -225,6 +230,7 @@ PGRST_DB_ANON_ROLE = {s(anon)}
 PGRST_DB_EXTRA_SEARCH_PATH = {s(extra)}
 PGRST_DB_MAX_ROWS = "unlimited"
 PGRST_COMPAT_MODE = "true"
+PGRST_OPENAPI_SERVER_PROXY_URI = {s(proxy)}
 PGRST_WORKER_SCHEMA_TTL = "86400"
 """)
 open(out + "/.dev.vars", "w").write(f"PGRST_JWT_SECRET={secret}\n")
@@ -241,6 +247,7 @@ else
 DATABASE_URL="postgres://postgres:postgres@localhost:$DB_PORT/pgrst_conf" \
 PGRST_DB_SCHEMAS="$SCHEMA" PGRST_DB_ANON_ROLE="$ANON_ROLE" PGRST_JWT_SECRET="$JWT_SECRET" \
 PGRST_DB_EXTRA_SEARCH_PATH="$EXTRA_SEARCH_PATH" \
+PGRST_OPENAPI_SERVER_PROXY_URI="$PROXY_URI" \
 PGRST_SERVER_PORT="$CAND_PORT" PGRST_SERVER_HOST=127.0.0.1 \
 PGRST_COMPAT_MODE=true PGRST_LOG_LEVEL=warn \
     "$REPO_ROOT/target/release/postrust" >"$WORK/postrust.log" 2>&1 &
