@@ -385,6 +385,19 @@ releases are described by their tags and the pull requests behind them.
 
 ### Fixed
 
+- **A fractional number in a GraphQL variable is accepted for a typed
+  column.** `{"x": 0.5}` for `$x: Float!` was refused with `Invalid value
+  for argument ..., expected type "Float"`: with the arbitrary-precision
+  JSON this server reads, a fractional number reached validation as an
+  object holding its digits. Whole numbers, numbers written in the document,
+  and `json`/`jsonb` variables were unaffected, which is how it went unseen.
+- **A variable declared `float8`, `smallint` or `bpchar` is accepted.**
+  Those are Hasura's names for types this schema calls `Float`, `Int` and
+  `String`, and what a client written against Hasura declares:
+  `query ($x: float8!)` named a type that did not exist.
+- **A function whose every argument has a default is called without
+  `args`.** `args` was required wherever the function took anything, so
+  `{ my_tasks { id } }` was refused.
 - **One expression where `_and` or `_or` takes a list is a list of one**,
   the coercion GraphQL gives a list input: `where: {_or: {id: {_eq: 1}}}`
   was refused.

@@ -624,6 +624,9 @@ pub fn prepare(
     introspection_disabled_for: Option<&str>,
 ) -> Result<async_graphql::Request, (async_graphql::Request, Vec<ServerError>)> {
     let mut request = rewrite_document(schema, request);
+    for value in request.variables.values_mut() {
+        number_variables(value);
+    }
     // Parsed again rather than threaded through: `set_parsed_query` takes the
     // document by value and gives nothing back, and re-parsing a document that
     // has already parsed once is not where the time goes.
@@ -654,6 +657,27 @@ pub fn prepare(
         if let Some(role) = introspection_disabled_for {
             if let Some(error) = introspection_refusal(&doc, role) {
                 return Err((request, vec![error]));
+            }
+        }
+        // The document as `rewrite_document` left its declarations: this is
+        // the source text parsed again, where `float8` is still `float8`.
+        let mut doc = doc;
+        {
+            use async_graphql::parser::types::DocumentOperations;
+            let rename = |operation: &mut async_graphql::Positioned<
+                async_graphql::parser::types::OperationDefinition,
+            >| {
+                for definition in &mut operation.node.variable_definitions {
+                    hasura_scalar_name(&mut definition.node.var_type.node, &|name| {
+                        schema.registry().types.contains_key(name)
+                    });
+                }
+            };
+            match &mut doc.operations {
+                DocumentOperations::Single(operation) => rename(operation),
+                DocumentOperations::Multiple(operations) => {
+                    operations.values_mut().for_each(rename)
+                }
             }
         }
         let mut errors = variable_errors(&doc, schema.registry(), &request.variables);
@@ -871,6 +895,29 @@ fn rewrite_document(
         }
     }
 
+    // A variable declared by the name Hasura gives a type this schema calls
+    // something else. A `double precision` column is `float8` there and
+    // `Float` here, so `query ($x: float8!)` -- which is what a client written
+    // against Hasura sends, and what its code generator writes -- named a type
+    // that does not exist. Read as the type this schema has for it, unless
+    // the schema has one of that name after all.
+    if let Some(schema) = schema {
+        let registry = schema.registry();
+        let mut rename = |operation: &mut async_graphql::Positioned<
+            async_graphql::parser::types::OperationDefinition,
+        >| {
+            for definition in &mut operation.node.variable_definitions {
+                edited |= hasura_scalar_name(&mut definition.node.var_type.node, &|name| {
+                    registry.types.contains_key(name)
+                });
+            }
+        };
+        match &mut doc.operations {
+            DocumentOperations::Single(operation) => rename(operation),
+            DocumentOperations::Multiple(operations) => operations.values_mut().for_each(rename),
+        }
+    }
+
     // A value written as a string where a number or a boolean is expected.
     // `insert_test_types(objects: [{c1_smallint: "32767", c20_boolean:
     // "true"}])` is a mutation Hasura performs: a column's value is read the
@@ -921,6 +968,68 @@ fn rewrite_document(
         request.set_parsed_query(doc);
     }
     request
+}
+
+/// Make a number of each variable that arrived as the text of one.
+///
+/// `serde_json` is built here with `arbitrary_precision`, and with it a
+/// fractional number read into async-graphql's value type arrives as a
+/// one-key object holding its digits -- the generic path cannot know it is
+/// looking at a number. An integer is unaffected. So `{"x": 0.5}` for a
+/// `$x: Float!` was an object where a `Float` was expected, and the request
+/// was refused: `Invalid value for argument ..., expected type "Float"`.
+/// Every fractional number in a variable was, for any column that is typed.
+fn number_variables(value: &mut async_graphql::Value) {
+    use async_graphql::Value;
+    const NUMBER_AS_TEXT: &str = "$serde_json::private::Number";
+    match value {
+        Value::List(items) => items.iter_mut().for_each(number_variables),
+        Value::Object(fields) => {
+            let number = match (fields.len(), fields.get(NUMBER_AS_TEXT)) {
+                (1, Some(Value::String(text))) => text
+                    .parse::<i64>()
+                    .ok()
+                    .map(async_graphql::Number::from)
+                    .or_else(|| text.parse::<u64>().ok().map(async_graphql::Number::from))
+                    .or_else(|| {
+                        text.parse::<f64>()
+                            .ok()
+                            .and_then(async_graphql::Number::from_f64)
+                    }),
+                _ => None,
+            };
+            match number {
+                Some(number) => *value = Value::Number(number),
+                None => fields.values_mut().for_each(number_variables),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rename a type Hasura calls by its PostgreSQL name to what it is called
+/// here, wherever in a list it sits. Returns whether anything was renamed.
+fn hasura_scalar_name(
+    declared: &mut async_graphql::parser::types::Type,
+    exists: &dyn Fn(&str) -> bool,
+) -> bool {
+    use async_graphql::parser::types::BaseType;
+    match &mut declared.base {
+        BaseType::List(inner) => hasura_scalar_name(inner, exists),
+        BaseType::Named(name) => {
+            let ours = match name.as_str() {
+                "float8" => "Float",
+                "smallint" => "Int",
+                "bpchar" => "String",
+                _ => return false,
+            };
+            if exists(name.as_str()) {
+                return false;
+            }
+            *name = async_graphql::Name::new(ours);
+            true
+        }
+    }
 }
 
 /// Coerce the written values of one selection set, and of everything under it.
@@ -1975,6 +2084,49 @@ fn coded_as(
 #[cfg(test)]
 mod variable_position_tests {
     use super::*;
+
+    /// A fractional number sent as a variable is a number by the time the
+    /// request is validated, wherever in the variable it sits.
+    #[test]
+    fn a_fractional_variable_is_a_number() {
+        let variables = serde_json::json!({"x": 0.5, "o": {"a": [1.25, 2], "s": "0.5"}});
+        let request = async_graphql::Request::new("query ($x: Float, $o: jsonb) { a }")
+            .variables(async_graphql::Variables::from_json(variables.clone()));
+        let request = allow_unused_variables(request);
+        let read = serde_json::to_value(&request.variables).expect("serialises");
+        assert_eq!(read.to_string(), variables.to_string());
+        assert!(matches!(
+            request.variables.get("x"),
+            Some(async_graphql::Value::Number(_))
+        ));
+    }
+
+    /// A variable of a type Hasura names after PostgreSQL is one of the type
+    /// this schema has for it, unless the schema has that name itself.
+    #[test]
+    fn a_variable_declared_by_hasuras_name_for_a_type_is_read_as_ours() {
+        let renamed = |declared: &str, taken: &[&str]| {
+            let doc = async_graphql::parser::parse_query(format!("query ($x: {declared}) {{ a }}"))
+                .expect("parses");
+            let async_graphql::parser::types::DocumentOperations::Single(operation) =
+                doc.operations
+            else {
+                panic!("one operation");
+            };
+            let mut declared = operation.node.variable_definitions[0]
+                .node
+                .var_type
+                .node
+                .clone();
+            hasura_scalar_name(&mut declared, &|name| taken.contains(&name));
+            declared.to_string()
+        };
+        assert_eq!(renamed("float8!", &[]), "Float!");
+        assert_eq!(renamed("[smallint!]", &[]), "[Int!]");
+        assert_eq!(renamed("bpchar", &[]), "String");
+        assert_eq!(renamed("numeric!", &[]), "numeric!");
+        assert_eq!(renamed("float8!", &["float8"]), "float8!");
+    }
 
     /// A subscription is one root field. A second is refused before anything
     /// runs; a query or a mutation may have as many as it likes.

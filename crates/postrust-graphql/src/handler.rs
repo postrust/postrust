@@ -4244,10 +4244,7 @@ fn add_function_fields(
             },
         );
         if !function.arguments.is_empty() {
-            field = field.argument(InputValue::new(
-                "args",
-                TypeRef::named_nn(format!("{}_args", function.name)),
-            ));
+            field = field.argument(InputValue::new("args", function_args_type(function)));
         }
         field = field
             .argument(InputValue::new(
@@ -4310,10 +4307,7 @@ fn add_function_fields(
             },
         );
         if !function.arguments.is_empty() {
-            aggregate = aggregate.argument(InputValue::new(
-                "args",
-                TypeRef::named_nn(format!("{}_args", function.name)),
-            ));
+            aggregate = aggregate.argument(InputValue::new("args", function_args_type(function)));
         }
         aggregate = with_row_arguments(aggregate, &function.local_returns).description(format!(
             "fetch aggregated fields from the table: \"{}\"",
@@ -4322,6 +4316,19 @@ fn add_function_fields(
         root = root.field(aggregate);
     }
     root
+}
+
+/// The type of a function field's `args`.
+///
+/// Required only where the function requires something. One whose every
+/// parameter has a default can be called with none of them, and asking for
+/// `args: {}` to say so refused the call Hasura answers.
+fn function_args_type(function: &crate::schema::FunctionField) -> TypeRef {
+    let name = format!("{}_args", function.name);
+    match function.arguments.iter().any(|(_, _, required)| *required) {
+        true => TypeRef::named_nn(name),
+        false => TypeRef::named(name),
+    }
 }
 
 /// The FROM entry for a root field that calls a function.

@@ -2372,6 +2372,10 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
         CREATE SCHEMA {schema}_far;
         CREATE FUNCTION {schema}_far.every() RETURNS SETOF {schema}.widgets
             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+        -- A function that can be called with nothing.
+        CREATE FUNCTION {schema}.cheap(under numeric DEFAULT 100000)
+            RETURNS SETOF {schema}.widgets LANGUAGE sql STABLE AS $$
+            SELECT * FROM {schema}.widgets WHERE price < under $$;
         -- A function that writes.
         CREATE FUNCTION {schema}.restock() RETURNS SETOF {schema}.widgets
             LANGUAGE sql VOLATILE AS $$
@@ -2399,6 +2403,7 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
                         "{schema}.asked_by": {{"session_argument": "claims"}},
                         "{schema}.own": {{"session_argument": "claims"}},
                         "{schema}.restock": {{"roles": ["listener"]}},
+                        "{schema}.cheap": {{}},
                         "{schema}_far.every": {{}}}}
         }}"#
     );
@@ -2487,6 +2492,21 @@ async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
     assert!(!ids_of(&data, &field).is_empty());
     let refused = execute_as_err(&state, &pool, &schema, "{ every { id } }").await;
     assert!(refused.contains("every"), "{refused}");
+
+    // A function whose every argument has a default is called without
+    // `args`, and with them.
+    let data = execute_as(&state, &pool, &schema, "{ cheap { id } }").await;
+    assert!(!ids_of(&data, "cheap").is_empty());
+    let data = execute_as(&state, &pool, &schema, "{ cheap(args: {under: 0}) { id } }").await;
+    assert!(ids_of(&data, "cheap").is_empty());
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ cheap_aggregate { aggregate { count } } }",
+    )
+    .await;
+    assert!(data["cheap_aggregate"]["aggregate"]["count"].as_i64() > Some(0));
 
     // A column the permission fills in is not one the role is asked for:
     // offered, what was sent for it was dropped without a word.

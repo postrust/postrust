@@ -188,8 +188,8 @@ is stored exactly; it is still rounded when read.
 export of a schema built around permissions): comparisons on array columns,
 functions that return one row, subscriptions to functions, and an insert
 through a manual relationship into a view are not here; `float8`, `smallint` and
-`bpchar` are called `Float`, `Int` and `String`, so a variable declared
-`float8!` is refused.
+`bpchar` are called `Float`, `Int` and `String` in the schema; a variable
+declared by Hasura's name is accepted.
 
 **Generated descriptions** are this server's wording rather than Hasura's, and
 arguments come back in declaration order where Hasura sorts them. Nothing

@@ -100,5 +100,9 @@ And once more after `9daa1a9`, with a null compared with refused and one
 expression read as a list of one: 1,916 identical; 163 `noise`, 46 `bug`,
 43 `deliberate`, 40 `missing`, none `new`.
 
+Then with Hasura's names for types read in a variable, fractional numbers in
+variables and `args` optional where nothing is required: 1,919 identical;
+169 `noise`, 43 `deliberate`, 40 `missing`, 37 `bug`, none `new`.
+
 The 123 are the shapes next to what had been fixed, and conditions that are no
 condition: `where: {owner: null}`, which Hasura refuses, was every row.
