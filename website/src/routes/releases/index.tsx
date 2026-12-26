@@ -176,15 +176,36 @@ export default component$(() => {
         <div class="container-wide py-12">
           <div class="mb-4 flex items-center gap-3">
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
-              MAJOR
+              PATCH
             </span>
-            <span class="text-sm text-neutral-500">Security fixes for GraphQL permissions, and four REST fixes</span>
+            <span class="text-sm text-neutral-500">Three REST fixes, one of them to a filter that was dropped</span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            This release closes the findings of a security review of 3.5.0.
+            A filter on a column whose name begins with{" "}
+            <code class="text-base">_</code> was dropped without an error, so{" "}
+            <code class="text-base">DELETE /t?_id=eq.1</code> deleted every row
+            the caller could. Anyone with such a column should upgrade. Bulk
+            inserts from supabase-js work, and a CSV response quotes column
+            names, arrays and objects that hold a comma.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            <strong>Upgrading:</strong> change the tag. A query parameter that
+            begins with <code class="text-base">_</code> and is not a filter,
+            such as a cache-busting{" "}
+            <code class="text-base">?_=1700000000</code>, is now a 400. The{" "}
+            <a
+              href="https://github.com/postrust/postrust/releases"
+              class="text-primary-600 hover:underline"
+            >
+              release notes
+            </a>{" "}
+            list the rest.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.0: closes the findings of a security review of 3.5.0.
             Under a Hasura permission document, a role could update, or learn
             about, rows its permissions withhold. Anyone serving GraphQL with a
             permission document should upgrade. A server whose{" "}
@@ -1173,7 +1194,7 @@ export const head: DocumentHead = {
   meta: [
     {
       name: "description",
-      content: `Postrust ${LATEST}: security fixes for GraphQL permissions, PostgREST's reading of + in query strings, null function arguments, 24:00:00 times and infinite dates, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
+      content: `Postrust ${LATEST}: filters on columns that begin with an underscore, quoted names in bulk inserts, and CSV quoting. 4.0.0 brought security fixes for GraphQL permissions, PostgREST's reading of + in query strings, null function arguments, 24:00:00 times and infinite dates, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
     },
   ],
 };
