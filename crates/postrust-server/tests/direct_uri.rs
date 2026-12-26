@@ -9,7 +9,7 @@
 //!
 //! With `POOLER_URL` set to the same database through PgBouncer with
 //! `pool_mode = transaction`, the last test shows what the setting is for.
-//! Without it that test says so and passes.
+//! Without it that test says so and passes, except in CI, where it fails.
 
 #![cfg(feature = "graphql")]
 
@@ -236,6 +236,8 @@ async fn a_direct_uri_that_does_not_connect_stops_the_start_and_is_masked() {
 #[ignore = "requires PostgreSQL, and PgBouncer to test anything"]
 async fn notifications_arrive_past_a_pooler_in_transaction_mode() {
     let Ok(pooler) = std::env::var("POOLER_URL") else {
+        // There it is always meant to be, and a pass would say it was tested.
+        assert!(std::env::var_os("CI").is_none(), "POOLER_URL is not set");
         eprintln!("POOLER_URL is not set: nothing was tested");
         return;
     };
