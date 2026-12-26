@@ -978,6 +978,21 @@ async fn execute_plan<'s, S: State>(
                 adjusted
             };
 
+            // CSV has no types to carry a value in, only text, and the text
+            // PostgREST writes is PostgreSQL's own: `t`, `{x,y}`, `12.50`.
+            // So the query leaves every column in its own type, and is wrapped
+            // below in one that writes them out -- see `write_as_text`.
+            let as_csv = negotiated_media == Some(postrust_core::api_request::MediaType::TextCsv)
+                && media_handler.is_none()
+                && declared_media_type(db_plan, api_request).is_none()
+                && (!is_mutation(db_plan) || wants_representation(api_request));
+            let mut db_plan = db_plan.clone();
+            let csv_columns = match as_csv {
+                true => native_columns(&mut db_plan),
+                false => None,
+            };
+            let db_plan = &db_plan;
+
             // Build SQL
             let query = postrust_core::query::build_query(&ActionPlan::Db(db_plan.clone()))?;
 
@@ -1026,6 +1041,7 @@ async fn execute_plan<'s, S: State>(
                     Some(_) => postrust_core::EmbedRendering::Normalised,
                     None => postrust_core::EmbedRendering::Verbatim,
                 },
+                spread_as_text: csv_columns.is_some(),
             };
 
             // The single-query form cannot express a spread, whose columns have
@@ -1237,6 +1253,7 @@ async fn execute_plan<'s, S: State>(
             // rather than a plain JSON body: the client asked for features,
             // and a list of objects with no geometry is not features.
             let wants_geojson = media_handler.is_none()
+                && !as_csv
                 && api_request
                     .accept_media_types
                     .iter()
@@ -1286,6 +1303,10 @@ async fn execute_plan<'s, S: State>(
                     with_clause, aggregate, argument, MEDIA_ROW_COUNT_COLUMN, inner
                 );
                 debug!("Rendering {} via {}", media_type, aggregate);
+            }
+
+            if let Some(columns) = csv_columns {
+                sql = write_as_text(&sql, &columns, &embed_level.expressions);
             }
 
             // Onto the `db.query` span this runs in; see `db_span`.
@@ -2075,6 +2096,129 @@ fn unwrap_rpc_rows(
     (unwrapped, singular)
 }
 
+/// A column of the main query, for [`write_as_text`].
+struct CsvColumn {
+    name: String,
+    /// The cast the request asked of it.
+    cast: Option<String>,
+    /// Whether it is the whole row, taken for the embeds and not written.
+    is_row: bool,
+    /// Whether it is [`postrust_core::query::INSERTED_COLUMN`], which is read
+    /// by this process and not written.
+    is_inserted: bool,
+}
+
+/// Have the plan select every column in its own type, for [`write_as_text`] to
+/// write out, and say which columns those are, in order.
+///
+/// A column this process cannot decode is otherwise selected as JSON, whose
+/// text is not the value's. The builder does that by type, so a field without
+/// one is left alone; the casts are taken out here because the result of one
+/// may be such a type too.
+///
+/// `None` where the columns are not known before the query runs: a function
+/// returning a `record`, or a composite type that is no table's. Those rows
+/// are written from their JSON.
+fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
+    let tree = match plan {
+        DbActionPlan::Read(tree) => tree,
+        DbActionPlan::MutateRead { read, .. } => read.as_mut()?,
+        DbActionPlan::Call {
+            read: Some(tree), ..
+        } => tree,
+        DbActionPlan::Call { call, read: None } => {
+            let known = !call.returns_composite
+                && call.return_type.as_deref().is_some_and(|t| t != "record");
+            if !known {
+                return None;
+            }
+            call.return_type = None;
+            return Some(vec![CsvColumn {
+                name: call.function.name.clone(),
+                cast: None,
+                is_row: false,
+                is_inserted: false,
+            }]);
+        }
+    };
+
+    let select = &mut tree.root.select;
+    if select.is_empty() || select.iter().any(|field| field.field.name == "*") {
+        return None;
+    }
+    let columns = select.iter_mut().map(|field| {
+        field.field.ir_type.clear();
+        // What `Prefer: timezone` renders a `timestamptz` with. Its text is
+        // in the session's zone too.
+        if field.field.transform.as_deref() == Some("to_jsonb") {
+            field.field.transform = None;
+        }
+        // Inside an aggregate the cast is part of what is computed.
+        let cast = match field.aggregate {
+            Some(_) => None,
+            None => field.cast.take(),
+        };
+        CsvColumn {
+            name: postrust_core::query::QueryBuilder::output_name(field),
+            cast,
+            is_row: field.field.full_row,
+            is_inserted: field.field.name == postrust_core::query::INSERTED_COLUMN,
+        }
+    });
+    Some(columns.collect())
+}
+
+/// A value as its type writes it, which is what PostgREST's CSV holds.
+///
+/// That is not always the cast to `text`: `true::text` is `true` where a
+/// boolean writes `t`, a `char(4)` loses its padding, and an `inet` gains a
+/// netmask. `format` uses the type's own output, but turns a null into empty
+/// text, so a null is kept apart. `IS DISTINCT FROM` because `IS NULL` is true
+/// of a composite whose fields are all null.
+fn as_text(value: &str) -> String {
+    format!("CASE WHEN {value} IS DISTINCT FROM NULL THEN pg_catalog.format('%s', {value}) END")
+}
+
+/// Wrap the main query in one that writes its columns as PostgreSQL's text.
+///
+/// The columns are taken by position, since a request may select the same name
+/// twice. The embeds come after the query's own columns and stay JSON, which
+/// is what they are in PostgREST's CSV too.
+///
+/// `OFFSET 0` keeps PostgreSQL from merging the two queries. Merged, a column
+/// that is an expression is worked out for each mention of it, and [`as_text`]
+/// has two: a computed column would be called twice for every row.
+fn write_as_text(sql: &str, columns: &[CsvColumn], embeds: &[(String, String)]) -> String {
+    let mut projection = Vec::new();
+    for (index, column) in columns.iter().enumerate() {
+        if column.is_row {
+            continue;
+        }
+        let value = match &column.cast {
+            _ if column.is_inserted => format!("c{index}"),
+            Some(cast) => as_text(&format!("c{index}::{cast}")),
+            None => as_text(&format!("c{index}")),
+        };
+        let name = postrust_sql::escape_ident(&column.name);
+        projection.push(format!("{value} AS {name}"));
+    }
+    for (index, (name, _)) in embeds.iter().enumerate() {
+        let name = postrust_sql::escape_ident(name);
+        projection.push(format!("c{} AS {name}", columns.len() + index));
+    }
+    let names: Vec<String> = (0..columns.len() + embeds.len())
+        .map(|index| format!("c{index}"))
+        .collect();
+
+    let (with_clause, inner) = split_leading_cte(sql);
+    format!(
+        "{with_clause}SELECT {} FROM (SELECT * FROM ({inner}) AS pgrst_rows OFFSET 0) \
+         AS pgrst_csv({})",
+        projection.join(", "),
+        names.join(", ")
+    )
+}
+
 /// The table a read targets, if the request is a read.
 fn read_target(
     api_request: &postrust_core::api_request::ApiRequest,
@@ -2765,6 +2909,10 @@ struct EmbedFilters<'a> {
     /// renders exactly as written where PostgREST's `jsonb` one renders
     /// normalised. See [`postrust_core::EmbedRendering`].
     rendering: postrust_core::EmbedRendering,
+    /// Whether the columns of a spread are written as text, for CSV, where
+    /// they become columns of the parent's row. Off inside anything that stays
+    /// JSON: a plain embed, or a to-many spread, which gives arrays.
+    spread_as_text: bool,
 }
 
 /// Renumber the placeholders in `sql` so they start after `offset`.
@@ -3539,6 +3687,8 @@ fn build_embed_expressions(
 
         // Deeper relations first: they become part of this level's SELECT list.
         let child_row = postrust_sql::escape_ident(&child_alias);
+        let parent_as_text = ctx.spread_as_text;
+        ctx.spread_as_text = parent_as_text && is_spread && !plan.is_list;
         let nested = build_embed_expressions(
             schema_cache,
             &child_qi,
@@ -3549,6 +3699,11 @@ fn build_embed_expressions(
             &child_path,
             &child_names,
         )?;
+        let is_text = std::mem::replace(&mut ctx.spread_as_text, parent_as_text);
+        let written = |value: String| match is_text {
+            true => as_text(&value),
+            false => value,
+        };
 
         // A nested `!inner` is written against this child's alias, which is
         // only in scope inside this child's own subselect -- so it narrows the
@@ -3622,9 +3777,10 @@ fn build_embed_expressions(
                         .as_ref()
                         .is_some_and(|table| table.get_column("count").is_none()) =>
                 {
+                    let count = format!("{}.\"count\"", postrust_sql::escape_ident(&child_alias));
                     parts.push(format!(
-                        "{}.\"count\" AS {}",
-                        postrust_sql::escape_ident(&child_alias),
+                        "{} AS {}",
+                        written(count),
                         postrust_sql::escape_ident(alias.as_deref().unwrap_or("count"))
                     ));
                 }
@@ -3642,7 +3798,7 @@ fn build_embed_expressions(
                     let name = alias.as_deref().unwrap_or(&field.name);
                     parts.push(format!(
                         "{} AS {}",
-                        rendered,
+                        written(rendered),
                         postrust_sql::escape_ident(name)
                     ));
                 }
@@ -3655,7 +3811,8 @@ fn build_embed_expressions(
             // `*` is every column, and a column whose schema declared how it
             // is written on the wire is written that way wherever it appears
             // -- so with any such column the star is spelled out, each one
-            // through its own function. Without one it stays `alias.*`.
+            // through its own function. So it is where each is written as
+            // text. Otherwise it stays `alias.*`.
             let alias = postrust_sql::escape_ident(&child_alias);
             let rendered: Vec<(String, Option<&str>)> = child_table
                 .map(|table| {
@@ -3671,18 +3828,16 @@ fn build_embed_expressions(
                         .collect()
                 })
                 .unwrap_or_default();
-            if rendered.iter().any(|(_, function)| function.is_some()) {
+            let spelled_out = is_text || rendered.iter().any(|(_, function)| function.is_some());
+            if spelled_out && !rendered.is_empty() {
                 for (name, function) in rendered {
-                    let column = format!("{}.{}", alias, postrust_sql::escape_ident(&name));
-                    parts.push(match function {
-                        Some(function) => format!(
-                            "{}({}) AS {}",
-                            function,
-                            column,
-                            postrust_sql::escape_ident(&name)
-                        ),
+                    let name = postrust_sql::escape_ident(&name);
+                    let column = format!("{alias}.{name}");
+                    let value = match function {
+                        Some(function) => format!("{function}({column})"),
                         None => column,
-                    });
+                    };
+                    parts.push(format!("{} AS {name}", written(value)));
                 }
             } else {
                 parts.push(format!("{}.*", alias));

@@ -133,6 +133,21 @@ so a column named `x,y` is two headers, and a text column holding `NULL` reads
 back as null. Its own answer, sent back to it as a `text/csv` body, is refused
 or changes the row. Postrust quotes both. No case in the suite has either.
 
+**The JSON of an embed in CSV.** PostgREST spells it as `jsonb` does, with a
+space after `:` and `,` and the shorter keys first. Postrust writes it as it
+writes a JSON body.
+
+**Three more things in CSV.** The values are PostgreSQL's text in both, but
+PostgREST:
+- doubles a backslash, so `\x00ff` reads back as `\\x00ff`;
+- names the columns of a function's rows in another order than it writes them,
+  where the request has no `select` or needs a column it did not select;
+- writes a `record` as one column, `(1,t)`, where Postrust has its fields;
+- writes PostgreSQL's text for a function that returns a composite type no table
+  has. Postrust does not know the fields of one, so they are written as in JSON.
+
+A name selected twice is two columns there and one here, as in JSON.
+
 **Unspecified row order.** Four cases return the same rows in a different
 order. Three requests specify no `order=`, and in the fourth two rows tie on
 the column named. SQL guarantees nothing there, so both answers are correct

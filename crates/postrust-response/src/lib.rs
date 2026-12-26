@@ -352,40 +352,49 @@ fn format_singular_json(
 }
 
 /// Format CSV response.
+///
+/// Rows that are not objects are a scalar function's results, unwrapped. They
+/// have no name of their own, so the column has the one PostgREST gives it.
 fn format_csv_response(rows: &[serde_json::Value]) -> Result<bytes::Bytes, FormatError> {
-    if rows.is_empty() {
+    let Some(first) = rows.first() else {
         return Ok(bytes::Bytes::new());
-    }
-
-    let mut output = Vec::new();
+    };
 
     // Get headers from first row
-    if let Some(serde_json::Value::Object(map)) = rows.first() {
-        let headers: Vec<&str> = map.keys().map(|s| s.as_str()).collect();
-        let names: Vec<String> = headers.iter().map(|name| csv_field(name)).collect();
-        output.extend_from_slice(names.join(",").as_bytes());
-        output.push(b'\n');
+    let headers: Vec<&str> = match first {
+        serde_json::Value::Object(map) => map.keys().map(String::as_str).collect(),
+        _ => vec!["pgrst_scalar"],
+    };
+    let names: Vec<String> = headers.iter().map(|name| csv_field(name)).collect();
+    let mut output = names.join(",");
+    output.push('\n');
 
-        // Write rows
-        for row in rows {
-            if let serde_json::Value::Object(row_map) = row {
-                let values: Vec<String> = headers
-                    .iter()
-                    .map(|h| row_map.get(*h).map(csv_value).unwrap_or_default())
-                    .collect();
-                output.extend_from_slice(values.join(",").as_bytes());
-                output.push(b'\n');
-            }
-        }
+    // Write rows
+    for row in rows {
+        let values: Vec<String> = match row {
+            serde_json::Value::Object(map) => headers
+                .iter()
+                .map(|name| map.get(*name).map(csv_value).unwrap_or_default())
+                .collect(),
+            scalar => vec![csv_value(scalar)],
+        };
+        output.push_str(&values.join(","));
+        output.push('\n');
     }
 
     Ok(bytes::Bytes::from(output))
 }
 
-/// Render a value as a CSV field. An array or an object is its JSON text.
+/// Render a value as a CSV field.
+///
+/// The engine asks PostgreSQL for each column as text, so most values are
+/// strings already. What is left is an embed, which is written as its JSON
+/// text, and the columns of a result the engine could not name them for.
 fn csv_value(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => String::new(),
+        serde_json::Value::Bool(true) => "t".to_string(),
+        serde_json::Value::Bool(false) => "f".to_string(),
         serde_json::Value::String(text) => csv_field(text),
         other => csv_field(&other.to_string()),
     }
@@ -534,9 +543,9 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&resp.body).unwrap(),
             "\"a,b\",c,d,e,f\n\
-             \"x,y\",\"[\"\"p\"\",\"\"q\"\"]\",\"{\"\"k\"\":1}\",1.5,true\n\
+             \"x,y\",\"[\"\"p\"\",\"\"q\"\"]\",\"{\"\"k\"\":1}\",1.5,t\n\
              \"one\rtwo\",[],,\"\",\"NULL\"\n\
-             \"say \"\"hi\"\"\",[7],plain text,-2,false\n"
+             \"say \"\"hi\"\"\",[7],plain text,-2,f\n"
         );
     }
 

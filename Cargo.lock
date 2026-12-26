@@ -2867,7 +2867,6 @@ name = "postrust-core"
 version = "5.0.0-alpha.1"
 dependencies = [
  "async-trait",
- "bigdecimal",
  "bytes",
  "chrono",
  "futures",

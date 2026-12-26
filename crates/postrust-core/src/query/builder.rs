@@ -100,7 +100,7 @@ impl QueryBuilder {
                 frag.push(cast);
             }
             frag.push(" AS ");
-            frag.push(&escape_ident(field.alias.as_deref().unwrap_or("count")));
+            frag.push(&escape_ident(&Self::output_name(field)));
             return Ok(frag);
         }
 
@@ -185,55 +185,53 @@ impl QueryBuilder {
         }
 
         // Close aggregate, then any cast applied to its result.
-        if let Some(agg) = &field.aggregate {
+        if field.aggregate.is_some() {
             frag.push(")");
             if let Some(cast) = &field.aggregate_cast {
                 frag.push("::");
                 frag.push(cast);
             }
-            // An aggregate is an expression, so it needs a name. PostgREST
-            // uses the function's own, lowercased.
+            // An aggregate is an expression, so it needs a name.
             frag.push(" AS ");
-            frag.push(&escape_ident(
-                field
-                    .alias
-                    .as_deref()
-                    .unwrap_or(&agg.to_sql().to_lowercase()),
-            ));
+            frag.push(&escape_ident(&Self::output_name(field)));
             return Ok(frag);
         }
 
         // Alias
         //
-        // A JSON path always needs one: `data -> 'a' ->> 'b'` is an expression,
-        // and PostgreSQL would label the column `?column?`. PostgREST names it
-        // after the last key in the path, falling back to the column itself
-        // when the path ends in an array index.
-        let implicit_alias = if field.alias.is_some() {
-            None
-        } else if field.field.transform.is_some() {
-            Some(field.field.name.clone())
-        } else if !field.field.json_path.is_empty() {
-            Some(json_path_alias(&field.field.name, &field.field.json_path))
-        } else if cast_as_json {
-            // `to_jsonb(..)` would otherwise name the column after itself.
-            Some(field.field.name.clone())
-        } else if field.field.computed.is_some() {
-            // A call is an expression, and PostgreSQL would label it after the
-            // function -- which is the right name, but only by coincidence of
-            // the two agreeing. Naming it outright keeps a schema-qualified
-            // call from arriving under some other label.
-            Some(field.field.name.clone())
-        } else {
-            None
-        };
-
-        if let Some(alias) = field.alias.as_deref().or(implicit_alias.as_deref()) {
+        // An expression always needs one, or PostgreSQL labels the column
+        // itself: `?column?` for a JSON path, `to_jsonb` for a value rendered
+        // that way. A computed field's label would be the right name, but only
+        // by coincidence of the two agreeing. A bare column names itself.
+        let is_expression = field.field.transform.is_some()
+            || !field.field.json_path.is_empty()
+            || cast_as_json
+            || field.field.computed.is_some();
+        if field.alias.is_some() || is_expression {
             frag.push(" AS ");
-            frag.push(&escape_ident(alias));
+            frag.push(&escape_ident(&Self::output_name(field)));
         }
 
         Ok(frag)
+    }
+
+    /// The name a selected field has in the result.
+    ///
+    /// The alias the request gave it, or else what PostgREST calls it: an
+    /// aggregate is its function, lowercased, and a JSON path is the last key
+    /// in it.
+    pub fn output_name(field: &CoercibleSelectField) -> String {
+        if let Some(alias) = &field.alias {
+            return alias.clone();
+        }
+        match &field.aggregate {
+            Some(_) if field.field.name.is_empty() => "count".to_string(),
+            Some(aggregate) => aggregate.to_sql().to_lowercase(),
+            None if field.field.transform.is_none() => {
+                json_path_alias(&field.field.name, &field.field.json_path)
+            }
+            None => field.field.name.clone(),
+        }
     }
 
     /// Build a logic tree.

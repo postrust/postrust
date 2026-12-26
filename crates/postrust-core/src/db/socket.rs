@@ -43,8 +43,7 @@
 //!   exactly as it does for sqlx. A plain `query` would prepare first and then
 //!   refuse, say, an `i64` for an `int4` slot.
 //! * **Rows are decoded by `row_json`'s rules**, from the bytes PostgreSQL
-//!   sent, with the conversions sqlx applies. One example: a `numeric` keeps
-//!   the scale of its base-10000 digits, so `0.1` is `0.1000`.
+//!   sent, with the conversions sqlx applies.
 
 use super::{BoxFuture, Db, DbError, FetchedThen, MaybeSend, MaybeSync, RawRows, Tx};
 use crate::error::DatabaseError;
@@ -689,12 +688,9 @@ fn decode(ty: &Type, raw: Option<&[u8]>) -> serde_json::Value {
             .map(f64::from_be_bytes)
             .and_then(serde_json::Number::from_f64)
             .map(Value::Number),
-        oid::NUMERIC => numeric(raw).map(|text| {
-            serde_json::from_str::<Value>(&text)
-                .ok()
-                .filter(Value::is_number)
-                .unwrap_or(Value::String(text))
-        }),
+        oid::NUMERIC => super::numeric_text(raw)
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .filter(Value::is_number),
         oid::BOOL => match raw {
             [b] => Some(Value::Bool(*b != 0)),
             _ => None,
@@ -775,49 +771,6 @@ fn epoch() -> chrono::NaiveDateTime {
 fn timestamp(raw: &[u8]) -> Option<chrono::NaiveDateTime> {
     let us = i64::from_be_bytes(be_bytes(raw)?);
     epoch().checked_add_signed(chrono::TimeDelta::microseconds(us))
-}
-
-/// A binary `numeric`, as the text sqlx's `BigDecimal` would print.
-///
-/// The conversion is sqlx's own (`TryFrom<&PgNumeric> for BigDecimal`): the
-/// digits in base 10000, a scale of four decimal places for every digit after
-/// the point, and no regard for the value's declared scale. That is why `0.1`
-/// prints as `0.1000`, and the point of doing it by hand is that it must.
-fn numeric(raw: &[u8]) -> Option<String> {
-    use bigdecimal::num_bigint::{BigInt, Sign};
-    use bigdecimal::BigDecimal;
-
-    let word =
-        |i: usize| -> Option<u16> { Some(u16::from_be_bytes(be_bytes(raw.get(i..i + 2)?)?)) };
-    let ndigits = word(0)? as usize;
-    let weight = word(2)? as i16;
-    let sign = word(4)?;
-    // NaN and the infinities, which BigDecimal cannot hold.
-    if sign != 0x0000 && sign != 0x4000 {
-        return None;
-    }
-    let digits: Vec<u16> = (0..ndigits)
-        .map(|i| word(8 + i * 2))
-        .collect::<Option<_>>()?;
-    if digits.is_empty() {
-        return Some(BigDecimal::from(0u64).to_string());
-    }
-    let mut cents = Vec::with_capacity(digits.len() * 2);
-    for digit in &digits {
-        if *digit >= 10000 {
-            return None;
-        }
-        cents.push((digit / 100) as u8);
-        cents.push((digit % 100) as u8);
-    }
-    let sign = if sign == 0x4000 {
-        Sign::Minus
-    } else {
-        Sign::Plus
-    };
-    let scale = (digits.len() as i64 - weight as i64 - 1) * 4;
-    let bigint = BigInt::from_radix_be(sign, &cents, 100)?;
-    Some(BigDecimal::new(bigint, scale).to_string())
 }
 
 impl From<tokio_postgres::Error> for DbError {
