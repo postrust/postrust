@@ -223,7 +223,11 @@ pub fn config() -> AppConfig {
 }
 
 pub async fn build(storage: Storage) -> Router {
-    Builder::new(config(), Host::SERVER)
+    build_on(Host::SERVER, storage).await
+}
+
+pub async fn build_on(host: Host, storage: Storage) -> Router {
+    Builder::new(config(), host)
         .plugin(storage)
         .build()
         .await

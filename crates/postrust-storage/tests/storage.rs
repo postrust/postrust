@@ -55,6 +55,16 @@ async fn start() -> (Database, Router) {
     (database, app)
 }
 
+/// For a test that sweeps by hand and counts what it swept. A server sweeps by
+/// itself when it starts, at a moment of its own, and may get there first; one
+/// on a host without background work does not.
+async fn start_unswept() -> (Database, Router) {
+    permissions();
+    let database = Database::new().await;
+    let app = build_on(Host::LAMBDA, Storage::new(s3())).await;
+    (database, app)
+}
+
 fn alice() -> [(&'static str, String); 1] {
     [token("user", ALICE)]
 }
@@ -380,7 +390,7 @@ async fn a_put_that_is_not_what_was_promised_comes_to_nothing() {
 #[tokio::test]
 #[ignore = "requires DATABASE_URL and an S3 store"]
 async fn an_upload_url_cannot_change_a_file_that_is_complete() {
-    let (database, app) = start().await;
+    let (database, app) = start_unswept().await;
     let storage = Storage::new(s3());
     let who = alice();
     let file = upload(&app, &who, "default", b"first").await;
@@ -459,7 +469,7 @@ async fn deleting_takes_the_row_and_the_object() {
 #[tokio::test]
 #[ignore = "requires DATABASE_URL and an S3 store"]
 async fn an_object_whose_row_went_another_way_is_swept() {
-    let (database, app) = start().await;
+    let (database, app) = start_unswept().await;
     let storage = Storage::new(s3());
     let who = alice();
     let file = upload(&app, &who, "default", b"gone").await;
@@ -507,7 +517,7 @@ async fn an_object_whose_row_went_another_way_is_swept() {
 #[tokio::test]
 #[ignore = "requires DATABASE_URL and an S3 store"]
 async fn an_upload_nobody_finished_is_swept() {
-    let (database, app) = start().await;
+    let (database, app) = start_unswept().await;
     let storage = Storage::new(s3());
     let who = alice();
     let done = upload(&app, &who, "default", b"done").await;
