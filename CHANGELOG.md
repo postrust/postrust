@@ -16,6 +16,12 @@ releases are described by their tags and the pull requests behind them.
   no operator, such as a cache-busting `?_=1700000000`, is now 400 `PGRST100`,
   as in PostgREST. It used to be ignored. A function called with `GET` still
   takes it for an argument.
+- **`columns` and `on_conflict` accept quoted names**, as `select` does.
+  `columns="id","name"` looked for columns whose names contain the quotes and
+  answered `PGRST204`, which made every bulk insert from supabase-js fail: it
+  quotes each name it puts there. A name that holds a comma can now be given in
+  either. A missing name in `on_conflict` is 400 `PGRST100`, as in `columns` and
+  in PostgREST.
 
 ## 4.0.0
 
