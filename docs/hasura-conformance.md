@@ -170,12 +170,9 @@ does not publish a `[patch]`, so the fix belongs upstream. It matters beyond
 conformance: any schema with a constraint or enum member named `nullable_x` or
 `truestore` hit it.
 
-**A `numeric` keeps the digits a double can hold.** A number written in a
-document or sent as a JSON variable is read as a 64-bit float before this
-server sees it, and a `numeric` read back is a JSON number that passes through
-one too: `0.12345678901234567890` is stored as `0.123456789012346`. Hasura
-keeps every digit. A value written as a string (`price: "0.12345678901234567890"`)
-is stored exactly; it is still rounded when read.
+**A document in a `json` column's `_in`** is refused, as Hasura refuses it:
+`invalid input syntax for type json`. A document written as text there is
+compared, which Hasura refuses too.
 
 **Found by running both servers on one database** (see
 [`scripts/hasura-diff`](../scripts/hasura-diff/README.md), from Hasura's own

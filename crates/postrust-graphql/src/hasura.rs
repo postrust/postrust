@@ -680,6 +680,22 @@ pub fn prepare(
                 }
             }
         }
+        {
+            use async_graphql::parser::types::DocumentOperations;
+            let operations: Vec<_> = match &doc.operations {
+                DocumentOperations::Single(operation) => vec![operation],
+                DocumentOperations::Multiple(operations) => operations.values().collect(),
+            };
+            for definition in operations
+                .iter()
+                .flat_map(|operation| &operation.node.variable_definitions)
+            {
+                let declared = definition.node.var_type.node.to_string();
+                if let Some(given) = request.variables.get_mut(&definition.node.name.node) {
+                    coerce_given(schema.registry(), given, &declared, false);
+                }
+            }
+        }
         let mut errors = variable_errors(&doc, schema.registry(), &request.variables);
         // The first refusal is the whole answer. Hasura validates a request
         // as a parser reads one -- it stops where it cannot go on -- and in
@@ -1085,7 +1101,7 @@ fn coerce_selection_set(
                         continue;
                     };
                     let ty = argument.ty.clone();
-                    edited |= coerce_value(registry, &mut value.node, &ty);
+                    edited |= coerce_value(registry, &mut value.node, &ty, false);
                 }
                 if let Some(meta) = meta {
                     let inner = MetaTypeName::concrete_typename(&meta.ty).to_string();
@@ -1114,6 +1130,9 @@ fn coerce_value(
     registry: &async_graphql::registry::Registry,
     value: &mut async_graphql_value::Value,
     expected: &str,
+    // Whether this is a column being written, where an array may be given as
+    // PostgreSQL writes one.
+    column: bool,
 ) -> bool {
     use async_graphql::registry::{MetaType, MetaTypeName};
     use async_graphql_value::Value;
@@ -1128,7 +1147,7 @@ fn coerce_value(
             };
             let mut edited = false;
             for item in items {
-                edited |= coerce_value(registry, item, &inner);
+                edited |= coerce_value(registry, item, &inner, column);
             }
             edited
         }
@@ -1147,13 +1166,24 @@ fn coerce_value(
                 .collect();
             let mut edited = false;
             for (key, ty) in types {
+                let array = array_place(name, key.as_str());
                 if let Some(item) = fields.get_mut(&key) {
-                    edited |= coerce_value(registry, item, &ty);
+                    edited |= coerce_value(registry, item, &ty, array);
                 }
             }
             edited
         }
         Value::String(text) => {
+            // `numbers: "{5,6}"` for an array column: Hasura hands the text to
+            // PostgreSQL, which reads it as the array it spells.
+            if column {
+                if let MetaTypeName::List(item) = MetaTypeName::create(expected).unwrap_non_null() {
+                    if let Some(list) = array_as_written(text, item) {
+                        *value = list;
+                        return true;
+                    }
+                }
+            }
             let Some(coerced) = as_written(text, MetaTypeName::concrete_typename(expected)) else {
                 return false;
             };
@@ -1162,6 +1192,132 @@ fn coerce_value(
         }
         _ => false,
     }
+}
+
+/// Whether a key of an input object is where an array column's value goes:
+/// a row being written, or an array compared with one. `_in` is not, since
+/// its list is of values to compare with.
+fn array_place(input: &str, key: &str) -> bool {
+    input.ends_with("_insert_input")
+        || input.ends_with("_set_input")
+        || (input.ends_with("_array_comparison_exp") && !matches!(key, "_in" | "_nin"))
+}
+
+/// What a variable was given, read as what it was declared: `"1"` for an
+/// `Int!` is 1, as it is where the document writes it. A value with no place
+/// in the document cannot be rewritten there, so it is rewritten here.
+fn coerce_given(
+    registry: &async_graphql::registry::Registry,
+    value: &mut async_graphql::Value,
+    expected: &str,
+    column: bool,
+) {
+    use async_graphql::registry::{MetaType, MetaTypeName};
+    use async_graphql::Value;
+
+    match value {
+        Value::List(items) => {
+            let inner = match MetaTypeName::create(expected).unwrap_non_null() {
+                MetaTypeName::List(inner) => inner.to_string(),
+                _ => expected.to_string(),
+            };
+            for item in items {
+                coerce_given(registry, item, &inner, column);
+            }
+        }
+        Value::Object(fields) => {
+            let name = MetaTypeName::concrete_typename(expected);
+            let Some(MetaType::InputObject { input_fields, .. }) = registry.types.get(name) else {
+                return;
+            };
+            for (key, item) in fields.iter_mut() {
+                if let Some(field) = input_fields.get(key.as_str()) {
+                    coerce_given(registry, item, &field.ty, array_place(name, key.as_str()));
+                }
+            }
+        }
+        Value::String(text) => {
+            let read = match MetaTypeName::create(expected).unwrap_non_null() {
+                MetaTypeName::List(item) if column => array_as_written(text, item),
+                _ => as_written(text, MetaTypeName::concrete_typename(expected)),
+            };
+            if let Some(read) = read.and_then(|read| read.into_const()) {
+                *value = read;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// PostgreSQL's text for an array, read as the list it spells: `{5,6}`,
+/// `{"a b",c}`, `{{1,2},{3,4}}`, with `NULL` for an absent item. Nothing if it
+/// is not that, and then it is refused as the string it is.
+fn array_as_written(text: &str, item: &str) -> Option<async_graphql_value::Value> {
+    use async_graphql::registry::MetaTypeName;
+    use async_graphql_value::Value;
+    type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+    fn items(chars: &mut Chars<'_>, item: &str) -> Option<Value> {
+        if chars.next()? != '{' {
+            return None;
+        }
+        let mut found = Vec::new();
+        if chars.peek() == Some(&'}') {
+            chars.next();
+            return Some(Value::List(found));
+        }
+        loop {
+            match chars.peek()? {
+                '{' => found.push(items(chars, item)?),
+                '"' => {
+                    chars.next();
+                    let mut quoted = String::new();
+                    loop {
+                        match chars.next()? {
+                            '\\' => quoted.push(chars.next()?),
+                            '"' => break,
+                            other => quoted.push(other),
+                        }
+                    }
+                    found.push(Value::String(quoted));
+                }
+                _ => {
+                    let mut bare = String::new();
+                    while let Some(&next) = chars.peek() {
+                        match next {
+                            ',' | '}' => break,
+                            '\\' => {
+                                chars.next();
+                                bare.push(chars.next()?);
+                            }
+                            other => {
+                                bare.push(other);
+                                chars.next();
+                            }
+                        }
+                    }
+                    let bare = bare.trim();
+                    if bare.is_empty() {
+                        return None;
+                    }
+                    found.push(match bare.eq_ignore_ascii_case("null") {
+                        true => Value::Null,
+                        false => as_written(bare, MetaTypeName::concrete_typename(item))
+                            .unwrap_or_else(|| Value::String(bare.to_string())),
+                    });
+                }
+            }
+            match chars.next()? {
+                ',' => continue,
+                '}' => return Some(Value::List(found)),
+                _ => return None,
+            }
+        }
+    }
+
+    let mut chars = text.trim().chars().peekable();
+    let list = items(&mut chars, item)?;
+    chars.next().is_none().then_some(list)
 }
 
 /// A string read as the type it was written where, if it can be.
@@ -1574,9 +1730,11 @@ impl Usage<'_> {
                     self.enumerated(&given, expected, pos, path, true);
                     self.label_path(&given, expected, pos, path);
                     self.raster_hex(&given, expected, pos, path);
+                    self.unreadable_within(&given, expected, pos, path);
                 }
             }
             Value::Enum(_) | Value::String(_) => {
+                self.unreadable(value, expected, pos, path);
                 self.enumerated(value, expected, pos, path, false);
                 self.label_path(value, expected, pos, path);
                 self.raster_hex(value, expected, pos, path);
@@ -1652,6 +1810,132 @@ impl Usage<'_> {
 }
 
 impl Usage<'_> {
+    /// Text written where a number or a boolean belongs, which is not one.
+    ///
+    /// Hasura hands a column's value to PostgreSQL as text, so `id: {_eq:
+    /// "one"}` is PostgreSQL's to refuse, and what a client is told is a
+    /// `data-exception` in PostgreSQL's words. Text that does read as the type
+    /// has been rewritten to it before this walk, for a written value; here it
+    /// is only passed over.
+    fn unreadable(
+        &mut self,
+        value: &async_graphql_value::Value,
+        expected: &str,
+        pos: async_graphql::Pos,
+        path: &str,
+    ) {
+        use async_graphql::registry::MetaTypeName;
+        let async_graphql_value::Value::String(text) = value else {
+            return;
+        };
+        // The engine's own Int, and it says so itself.
+        if path.ends_with(".args.limit") {
+            return;
+        }
+        let named = MetaTypeName::concrete_typename(expected);
+        let read_as = match named {
+            "Int" => "integer",
+            "Float" => "double precision",
+            "Boolean" => "boolean",
+            _ => return,
+        };
+        // Rows to skip are the engine's too, with a wider Int.
+        if path.ends_with(".args.offset") {
+            if text.parse::<i64>().is_err() {
+                self.errors.push(coded(
+                    "expected a 32-bit integer, or a 64-bit integer represented as a string \
+                     for type 'Int', but found a string"
+                        .to_string(),
+                    pos,
+                    path,
+                ));
+            }
+            return;
+        }
+        // Text where an array column's value belongs is PostgreSQL's text for
+        // an array. `_in` takes a list of values instead, and one value
+        // written there is a list of one.
+        if let MetaTypeName::List(item) = MetaTypeName::create(expected).unwrap_non_null() {
+            if !(path.ends_with("._in") || path.ends_with("._nin")) {
+                fn first_text(value: &async_graphql_value::Value) -> Option<&str> {
+                    match value {
+                        async_graphql_value::Value::String(text) => Some(text),
+                        async_graphql_value::Value::List(items) => {
+                            items.iter().find_map(first_text)
+                        }
+                        _ => None,
+                    }
+                }
+                let message = match array_as_written(text, item) {
+                    None => format!("malformed array literal: \"{}\"", text),
+                    Some(list) => match first_text(&list) {
+                        Some(item) => {
+                            format!("invalid input syntax for type {}: \"{}\"", read_as, item)
+                        }
+                        None => return,
+                    },
+                };
+                self.errors
+                    .push(coded_as("data-exception", message, pos, "$"));
+                return;
+            }
+        }
+        if as_written(text, named).is_some() {
+            return;
+        }
+        self.errors.push(coded_as(
+            "data-exception",
+            format!("invalid input syntax for type {}: \"{}\"", read_as, text),
+            pos,
+            "$",
+        ));
+    }
+
+    /// The same, for what a variable was given: a value with no place in the
+    /// document, so it is walked here by the type of where the variable is.
+    fn unreadable_within(
+        &mut self,
+        given: &async_graphql_value::Value,
+        expected: &str,
+        pos: async_graphql::Pos,
+        path: &str,
+    ) {
+        use async_graphql::registry::{MetaType, MetaTypeName};
+        use async_graphql_value::Value;
+        match given {
+            Value::String(_) => self.unreadable(given, expected, pos, path),
+            Value::List(items) => {
+                let inner = match MetaTypeName::create(expected).unwrap_non_null() {
+                    MetaTypeName::List(inner) => inner.to_string(),
+                    _ => expected.to_string(),
+                };
+                for item in items {
+                    self.unreadable_within(item, &inner, pos, path);
+                }
+            }
+            Value::Object(fields) => {
+                let name = MetaTypeName::concrete_typename(expected);
+                let Some(MetaType::InputObject { input_fields, .. }) =
+                    self.registry.types.get(name)
+                else {
+                    return;
+                };
+                let types: Vec<(&Value, String)> = fields
+                    .iter()
+                    .filter_map(|(key, item)| {
+                        input_fields
+                            .get(key.as_str())
+                            .map(|field| (item, field.ty.clone()))
+                    })
+                    .collect();
+                for (item, ty) in types {
+                    self.unreadable_within(item, &ty, pos, path);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `null` written where an object is required.
     ///
     /// `update_author(where: null)` says nothing about which rows, and `where`

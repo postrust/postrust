@@ -1568,7 +1568,10 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         if readable || list.aggregates {
             query_fields.push(list);
         }
-        if readable && key_readable {
+        // A view has no key of its own: the one worked out for it from its
+        // tables is not a field where Hasura's metadata says what is served.
+        let keyed = !(config.tracked_only && table.is_view);
+        if readable && key_readable && keyed {
             if let Some(mut by_pk) =
                 QueryField::by_pk_typed(table, &base_name, &type_name, &local_type_name)
             {

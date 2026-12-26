@@ -364,6 +364,23 @@ releases are described by their tags and the pull requests behind them.
 
 ### Changed
 
+- **GraphQL: a refusal carries the code Hasura gives it.** Text where a
+  number belongs (`where: {id: {_eq: "one"}}`, or `"x"` for an `$id: Int!`)
+  is `data-exception` with PostgreSQL's words, `invalid input syntax for type
+  integer: "one"`, where it was `validation-failed`. A function called
+  without an argument it needs is `not-supported`, `Non default arguments
+  cannot be omitted`. An object in a `json` column's `_in` is
+  `data-exception`, where it was `postgres-error`. A client that switches on
+  `extensions.code` sees the change.
+- **GraphQL: a null for a column that takes none is refused before the
+  database is asked.** `insert_project(objects: [{title: null}])` and
+  `_set: {title: $unset}` are `validation-failed`, `unexpected null value for
+  type 'String'`, where they were PostgreSQL's `Not-NULL violation` coded
+  `constraint-violation`. Nothing was written either way.
+- **GraphQL: a view has no `_by_pk` root where Hasura's metadata says what is
+  served** (`PGRST_GRAPHQL_TRACKED_ONLY`). The key was worked out from the
+  view's tables, and Hasura has no such field. Without that setting the root
+  is still there.
 - **An array column is filtered with `<type>_array_comparison_exp`, not its
   element's comparisons.** `tags text[]` was given `String_comparison_exp`:
   a client naming that type in a variable for an array column names
@@ -421,6 +438,16 @@ releases are described by their tags and the pull requests behind them.
 
 ### Fixed
 
+- **GraphQL: a `numeric` keeps every digit.** `_set: {budget:
+  12345678901234567890.123456789}` was stored as `12345678901234600000`: a
+  number was bound as a double. And a value stored exactly was still read
+  back through one. Both are now the digits that were written, in the
+  document or in a variable.
+- **GraphQL: text is read as the type of where it is written, in more
+  places.** An array column takes PostgreSQL's text for an array when written
+  (`numbers: "{5,6}"`), as it did when compared. A variable declared `Int`,
+  `Float` or `Boolean` takes text that spells one (`{"id": "1"}`), as a value
+  in the document did. `_in: "1"` is a list of one.
 - **A subscription to a row that is not there answers `null` and goes on.**
   `subscription { task_by_pk(id: 7) { id title } }` for a row that did not
   exist, or that the role may not read, failed with `internal: non-null

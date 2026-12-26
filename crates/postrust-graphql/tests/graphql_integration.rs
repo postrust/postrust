@@ -2726,6 +2726,230 @@ async fn an_aggregate_counts_the_distinct_rows_it_was_asked_for() {
     drop_schema(&pool, &schema).await;
 }
 
+/// What a value is written as is what Hasura reads it as.
+///
+/// A `numeric` keeps every digit, where it went through a double on the way
+/// in and again on the way out. Text is read as the type of where it was
+/// written -- an array as PostgreSQL writes one, a number in a variable --
+/// and text that is not that type is PostgreSQL's refusal, a
+/// `data-exception`. A null for a column that takes none is refused before
+/// the database is asked.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_written_value_is_read_as_hasura_reads_it() {
+    let pool = connect().await;
+    let schema = unique_schema_name("written");
+    pool.execute(AssertSqlSafe(format!(
+        r#"DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.thing (id int PRIMARY KEY, title text NOT NULL,
+             amount numeric, nums int[], meta jsonb);
+         INSERT INTO {schema}.thing VALUES (1, 'a', NULL, NULL, '{{"k": 1}}');"#
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    // As the server does it: the document is prepared, then run, and a
+    // refusal is the code and the words Hasura's envelope would carry.
+    let ask = |query: &'static str, variables: serde_json::Value| {
+        let (state, pool, schema) = (state.clone(), pool.clone(), schema.clone());
+        async move {
+            let coded = |error: &async_graphql::ServerError| {
+                let body =
+                    postrust_graphql::hasura::envelope(async_graphql::Response::from_errors(vec![
+                        error.clone(),
+                    ]));
+                let code = body["errors"][0]["extensions"]["code"]
+                    .as_str()
+                    .unwrap_or("");
+                (code.to_string(), error.message.clone())
+            };
+            let request =
+                Request::new(query).variables(async_graphql::Variables::from_json(variables));
+            let request =
+                match postrust_graphql::hasura::prepare(Some(&state.schema), request, None) {
+                    Ok(request) => request,
+                    Err((_, errors)) => return Err(coded(&errors[0])),
+                };
+            let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+                .await
+                .expect("failed to load schema cache");
+            let auth = AuthResult {
+                role: TEST_ROLE.to_string(),
+                claims: HashMap::new(),
+            };
+            let write: postrust_graphql::context::SharedWrite = Default::default();
+            let context =
+                GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth)
+                    .with_write(std::sync::Arc::clone(&write));
+            let response = state
+                .schema
+                .execute(request.data(context).data(pool.clone()))
+                .await;
+            if let Some(tx) = write.lock().await.take() {
+                match response.errors.is_empty() {
+                    true => tx.commit().await.expect("commit"),
+                    false => tx.rollback().await.expect("rollback"),
+                }
+            }
+            match response.errors.first() {
+                Some(error) => Err(coded(error)),
+                // As text, which is where the digits either are or are not.
+                None => Ok(serde_json::to_string(&response.data).expect("json")),
+            }
+        }
+    };
+    let none = serde_json::Value::Null;
+
+    // Every digit, written as a number or as text, in the document or not.
+    for (query, variables) in [
+        (
+            "mutation { update_thing(where: {id: {_eq: 1}},
+                 _set: {amount: 12345678901234567890.123456789}) { returning { amount } } }",
+            none.clone(),
+        ),
+        (
+            r#"mutation { update_thing(where: {id: {_eq: 1}},
+                 _set: {amount: "12345678901234567890.123456789"}) { returning { amount } } }"#,
+            none.clone(),
+        ),
+        (
+            "mutation ($amount: numeric) { update_thing(where: {id: {_eq: 1}},
+                 _set: {amount: $amount}) { returning { amount } } }",
+            serde_json::from_str(r#"{"amount": 12345678901234567890.123456789}"#).unwrap(),
+        ),
+    ] {
+        pool.execute(AssertSqlSafe(format!(
+            "UPDATE {schema}.thing SET amount = NULL"
+        )))
+        .await
+        .expect("reset");
+        let answer = ask(query, variables).await.expect(query);
+        assert_eq!(
+            answer, r#"{"update_thing":{"returning":[{"amount":12345678901234567890.123456789}]}}"#,
+            "{query}"
+        );
+    }
+
+    // An array as PostgreSQL writes one, and text that is not one.
+    let answer = ask(
+        r#"mutation { insert_thing_one(object: {id: 2, title: "b", nums: "{5,6}"}) { nums } }"#,
+        none.clone(),
+    )
+    .await;
+    assert_eq!(
+        answer.as_deref(),
+        Ok(r#"{"insert_thing_one":{"nums":[5,6]}}"#)
+    );
+    let answer = ask(
+        "mutation ($row: thing_insert_input!) { insert_thing_one(object: $row) { nums } }",
+        serde_json::json!({"row": {"id": 3, "title": "c", "nums": "{7, 8}"}}),
+    )
+    .await;
+    assert_eq!(
+        answer.as_deref(),
+        Ok(r#"{"insert_thing_one":{"nums":[7,8]}}"#)
+    );
+    let answer = ask(
+        r#"{ thing(where: {nums: {_contains: "{5}"}}) { id } }"#,
+        none.clone(),
+    )
+    .await;
+    assert_eq!(answer.as_deref(), Ok(r#"{"thing":[{"id":2}]}"#));
+
+    // Text read as the number it spells, wherever it was written.
+    for (query, variables) in [
+        (r#"{ thing(where: {id: {_eq: "1"}}) { id } }"#, none.clone()),
+        (r#"{ thing(where: {id: {_in: "1"}}) { id } }"#, none.clone()),
+        (
+            "query ($id: Int!) { thing(where: {id: {_eq: $id}}) { id } }",
+            serde_json::json!({"id": "1"}),
+        ),
+        (
+            "query ($where: thing_bool_exp) { thing(where: $where) { id } }",
+            serde_json::json!({"where": {"id": {"_in": ["1"]}}}),
+        ),
+    ] {
+        let answer = ask(query, variables).await;
+        assert_eq!(answer.as_deref(), Ok(r#"{"thing":[{"id":1}]}"#), "{query}");
+    }
+
+    // And what PostgreSQL would have refused, in its words and Hasura's code.
+    for (query, variables, code, words) in [
+        (
+            r#"{ thing(where: {id: {_eq: "one"}}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            r#"invalid input syntax for type integer: "one""#,
+        ),
+        (
+            "query ($id: Int!) { thing_by_pk(id: $id) { id } }",
+            serde_json::json!({"id": "x"}),
+            "data-exception",
+            r#"invalid input syntax for type integer: "x""#,
+        ),
+        (
+            r#"mutation { insert_thing_one(object: {id: 9, title: "z", nums: "5"}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            r#"malformed array literal: "5""#,
+        ),
+        (
+            r#"mutation { insert_thing_one(object: {id: 9, title: "z", nums: "{5,x}"}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            r#"invalid input syntax for type integer: "x""#,
+        ),
+        (
+            r#"{ thing(where: {meta: {_in: [{k: 1}]}}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            "invalid input syntax for type json",
+        ),
+        (
+            r#"{ thing(offset: "x") { id } }"#,
+            none.clone(),
+            "validation-failed",
+            "expected a 32-bit integer, or a 64-bit integer represented as a string \
+             for type 'Int', but found a string",
+        ),
+        // A null for a column that takes none, written or left unsaid.
+        (
+            "mutation { insert_thing_one(object: {id: 9, title: null}) { id } }",
+            none.clone(),
+            "validation-failed",
+            "unexpected null value for type 'String'",
+        ),
+        (
+            "mutation ($title: String) { update_thing(where: {id: {_eq: 1}},
+                 _set: {title: $title}) { affected_rows } }",
+            none.clone(),
+            "validation-failed",
+            "unexpected null value for type 'String'",
+        ),
+    ] {
+        let answer = ask(query, variables).await;
+        assert_eq!(
+            answer,
+            Err((code.to_string(), words.to_string())),
+            "{query}"
+        );
+    }
+
+    // A null where the column takes one is still written.
+    let answer = ask(
+        "mutation { update_thing(where: {id: {_eq: 2}}, _set: {nums: null}) { affected_rows } }",
+        none,
+    )
+    .await;
+    assert_eq!(
+        answer.as_deref(),
+        Ok(r#"{"update_thing":{"affected_rows":1}}"#)
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// An array column is compared with an array.
 ///
 /// It was given its element's comparisons: no `_contains`, and an `_eq` that

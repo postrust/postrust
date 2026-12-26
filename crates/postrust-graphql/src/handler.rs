@@ -4680,10 +4680,12 @@ fn function_source(
     for (name, _, required) in &call.arguments {
         match given.get(name) {
             None if *required => {
-                return Err(async_graphql::Error::new(format!(
-                    "{} needs the argument \"{}\"",
-                    call.name, name
-                )))
+                // Hasura's words and its code for it, which is not the one a
+                // missing argument of anything else gets.
+                return Err(at_path(
+                    coded_error("not-supported", "Non default arguments cannot be omitted"),
+                    &format!("$.selectionSet.{}.args.args", ctx.field().name()),
+                ));
             }
             // An argument left out is left out, so the function's own default
             // applies. Passing null instead would override it.
@@ -6816,8 +6818,54 @@ fn write_operand(
             serde_json::Value::Array(_) => serde_json::Value::String(array_literal(value)),
             other => other.clone(),
         },
+        // A number bound as one is a double, and a `numeric` has more digits
+        // than a double holds: `12345678901234567890.123456789` was stored as
+        // `12345678901234600000`. Its text is every digit that was written.
+        Some(pg_type) if is_exact_number(pg_type) => match value {
+            serde_json::Value::Number(number) if number.as_i64().is_none() => {
+                serde_json::Value::String(number.to_string())
+            }
+            other => other.clone(),
+        },
         _ => value.clone(),
     }
+}
+
+/// Whether a PostgreSQL type keeps every digit it is given.
+fn is_exact_number(pg_type: &str) -> bool {
+    let name = pg_type.split('(').next().unwrap_or(pg_type).trim();
+    matches!(name, "numeric" | "decimal")
+}
+
+/// A null written to a column that takes none, refused in Hasura's words.
+///
+/// PostgreSQL refuses it too, as a constraint the row broke. Hasura refuses
+/// it before there is a row: the column's type has no null in it, so the
+/// value is not one the request could have meant.
+fn null_refused(column: &postrust_core::schema_cache::Column, path: &str) -> async_graphql::Error {
+    let scalar = leaf_scalar_name(&crate::types::pg_type_to_graphql(&column.nominal_type));
+    at_path(
+        validation_error(format!("unexpected null value for type '{}'", scalar)),
+        path,
+    )
+}
+
+/// The column, if it is one that takes no null.
+async fn column_without_null(
+    schema_cache: &postrust_core::schema_cache::SchemaCacheRef,
+    schema_name: &str,
+    table_name: &str,
+    column: &str,
+) -> Option<postrust_core::schema_cache::Column> {
+    let guard = schema_cache.get().await.ok()?;
+    let cache = guard.as_ref()?;
+    let qi = postrust_core::api_request::QualifiedIdentifier::new(schema_name, table_name);
+    cache
+        .get_table(&qi)?
+        .columns
+        .values()
+        .find(|found| found.name == column && !found.nullable)
+        .cloned()
 }
 
 /// Whether a PostgreSQL type name is an array.
@@ -6978,10 +7026,14 @@ fn insert_row<'life>(
                 None => {
                     // A written value is keyed by the field it was sent under;
                     // the statement is written in the table's own columns.
-                    columns.insert(
-                        table_column_for(context.names, table, &key).to_string(),
-                        value,
-                    );
+                    let column = table_column_for(context.names, table, &key).to_string();
+                    if value.is_null() {
+                        let found = table.columns.values().find(|found| found.name == column);
+                        if let Some(found) = found.filter(|found| !found.nullable) {
+                            return Err(null_refused(found, &format!("{}.{}", context.row, key)));
+                        }
+                    }
+                    columns.insert(column, value);
                 }
                 Some(_) if value.is_null() => {
                     // `author: null` is a row with no author, not a row whose
@@ -8020,6 +8072,13 @@ async fn execute_update(
                      changed by one operator at a time",
                     column
                 )));
+            }
+            if *operator == "_set" && value.is_null() {
+                let found =
+                    column_without_null(&gql_ctx.schema_cache, schema_name, table_name, column);
+                if let Some(found) = found.await {
+                    return Err(null_refused(&found, "$"));
+                }
             }
             let quoted = postrust_sql::escape_ident(column);
             // `_set` writes the column and `_inc` adds to it, so both take a
@@ -10133,16 +10192,38 @@ fn comparison_sql(
             },
         ),
         "_in" | "_nin" => {
-            let items = operand.as_array().ok_or_else(|| {
-                async_graphql::Error::new(format!(
-                    "the \"{}\" comparison on \"{}\" requires a list of values",
-                    op, column
-                ))
-            })?;
+            // One value where a list goes is a list of it, which is what
+            // GraphQL says of any list and what a rewritten `_in: "1"` is.
+            let one = [operand.clone()];
+            let items: &[serde_json::Value] = match operand {
+                serde_json::Value::Array(items) => items,
+                serde_json::Value::Null | serde_json::Value::Object(_) => {
+                    return Err(async_graphql::Error::new(format!(
+                        "the \"{}\" comparison on \"{}\" requires a list of values",
+                        op, column
+                    )))
+                }
+                _ => &one,
+            };
             if items.is_empty() {
                 // `IN ()` is not valid SQL. An empty `_in` matches nothing and
                 // an empty `_nin` matches everything.
                 return Ok(if op == "_in" { "false" } else { "true" }.to_string());
+            }
+            // A document in a list of them. Hasura writes the list as an
+            // array of text, which PostgreSQL does not read as documents, and
+            // answers with what PostgreSQL said. Here it was `operator does
+            // not exist: jsonb = text`, which is no better an answer and is
+            // not the one a client was written against.
+            if matches!(column_type, Some("json") | Some("jsonb"))
+                && items
+                    .iter()
+                    .any(|item| !item.is_string() && !item.is_null())
+            {
+                return Err(coded_error(
+                    "data-exception",
+                    "invalid input syntax for type json",
+                ));
             }
             let mut placeholders = Vec::with_capacity(items.len());
             for item in items {
@@ -12253,12 +12334,9 @@ fn accessor_to_json(accessor: &ValueAccessor<'_>) -> serde_json::Value {
         serde_json::Value::Null
     } else if let Ok(b) = accessor.boolean() {
         serde_json::Value::Bool(b)
-    } else if let Ok(i) = accessor.i64() {
-        serde_json::Value::Number(i.into())
-    } else if let Ok(f) = accessor.f64() {
-        serde_json::Number::from_f64(f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null)
+    } else if let Value::Number(number) = accessor.as_value() {
+        // As written: a `numeric` has more digits than a double holds.
+        serde_json::Value::Number(number.clone())
     } else if let Ok(s) = accessor.string() {
         serde_json::Value::String(s.to_string())
     } else if let Ok(name) = accessor.enum_name() {
@@ -12286,15 +12364,8 @@ fn value_to_json(value: &Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
         Value::Boolean(b) => serde_json::Value::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                serde_json::Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Value::Number(serde_json::Number::from_f64(f).unwrap())
-            } else {
-                serde_json::Value::Null
-            }
-        }
+        // One type on both sides, and it keeps the digits it was given.
+        Value::Number(n) => serde_json::Value::Number(n.clone()),
         Value::String(s) => serde_json::Value::String(s.clone()),
         Value::List(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
         Value::Object(obj) => {
@@ -12317,15 +12388,7 @@ fn json_to_value(json: serde_json::Value) -> Value {
     match json {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(b) => Value::Boolean(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                Value::Number(async_graphql::Number::from_f64(f).unwrap())
-            } else {
-                Value::Null
-            }
-        }
+        serde_json::Value::Number(n) => Value::Number(n),
         serde_json::Value::String(s) => Value::String(s),
         serde_json::Value::Array(arr) => Value::List(arr.into_iter().map(json_to_value).collect()),
         serde_json::Value::Object(obj) => {

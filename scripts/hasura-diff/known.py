@@ -18,9 +18,6 @@ REFUSES = "postrust-refuses-what-hasura-answers"
 
 KNOWN = [
     # -- Postrust serves what Hasura does not
-    ("agg-view-pk", ANSWERS, "bug", "a view gets a _by_pk root from a key worked out for it"),
-    ("^unset-(set|insert)", "error-code", "bug",
-     "a null written to a column that takes none is refused by the database, not before it"),
     ("doc-variable-extra", ANSWERS, "noise", "a variable nothing declares is ignored"),
     ("fn-session-default", ANSWERS, "noise",
      "a function whose session argument has a default: Hasura's own call of it fails"),
@@ -31,8 +28,6 @@ KNOWN = [
     # -- wrong or missing answers
     ("empty-member-", "data|tables", "deliberate",
      "an empty member of _or is dropped rather than true: fewer rows, never more"),
-    ("note-insert-array-text", REFUSES, "bug", "an array is not read from PostgreSQL's own text for one"),
-    ("big-numbers|bigint-string-set", ".", "bug", "numeric goes through a double"),
     ("blind-", REFUSES, "deliberate", "an empty where is refused where the role reads no column"),
     ("nullish-|update-check-null", REFUSES, "deliberate", "a check that comes to null refuses the row"),
     ("listed-scoped-to-user", ANSWERS, "deliberate",
@@ -46,7 +41,6 @@ KNOWN = [
 
     # -- how a refusal is worded
     ("insert-check-constraint", "error-code", "noise", "constraint-violation for permission-error"),
-    (".", "error-code", "bug", "a refusal carries another code, mostly validation-failed for data-exception"),
     (".", "error-path", "noise", "a refusal points somewhere near"),
     (".", "error-message", "noise", "the wording"),
     (".", "number-digits", "noise", "a double's last digits"),

@@ -116,5 +116,10 @@ Then with `_stream` subscriptions and a subscription to an absent row
 answered `null`: 1,971 identical; 169 `noise`, 43 `deliberate`, 25 `bug`,
 nothing `missing`, none `new`.
 
+Then with those 25 answered as Hasura answers them (a `numeric`'s digits, an
+array as text, the codes of refusals, a null for a column that takes none, a
+view's `_by_pk`): 1,997 identical; 168 `noise`, 43 `deliberate`, no `bug`,
+nothing `missing`, none `new`.
+
 The 123 are the shapes next to what had been fixed, and conditions that are no
 condition: `where: {owner: null}`, which Hasura refuses, was every row.
