@@ -135,7 +135,7 @@ pub fn parse_query_params_with(
                         .collect(),
                 );
             }
-            key if !key.starts_with('_') => {
+            key => {
                 if is_rpc {
                     params.params.push((key.to_string(), decoded_value.clone()));
                 }
@@ -156,10 +156,6 @@ pub fn parse_query_params_with(
                 } else {
                     params.filters.push((path, filter));
                 }
-            }
-            _ => {
-                // RPC parameters (anything else)
-                params.params.push((key.to_string(), decoded_value));
             }
         }
     }
@@ -1896,6 +1892,35 @@ mod tests {
             _ => panic!("Expected FTS operation"),
         }
     }
+
+    /// `_id` is an ordinary column name. A filter on one used to be recorded
+    /// as an RPC argument and otherwise dropped, so the request reached every
+    /// row -- `DELETE /t?_id=eq.1` emptied the table.
+    #[test]
+    fn a_filter_on_a_column_with_a_leading_underscore_is_a_filter() {
+        for query in ["_id=eq.1", "%5Fid=eq.1", "\"_id\"=eq.1"] {
+            let params = parse_query_params(query, false).unwrap();
+            assert_eq!(params.filters_root.len(), 1, "{query}");
+            assert_eq!(params.filters_root[0].field.name, "_id", "{query}");
+            assert!(params.filter_fields.contains("_id"), "{query}");
+        }
+        assert!(parse_query_params("_id=1", false).is_err());
+
+        let params = parse_query_params("_tags._id=eq.1", false).unwrap();
+        assert_eq!(params.filters[0].0, vec!["_tags".to_string()]);
+        assert_eq!(params.filters[0].1.field.name, "_id");
+    }
+
+    /// On a function it can be either, as any other name can.
+    #[test]
+    fn a_leading_underscore_on_rpc_is_an_argument_or_a_filter() {
+        let params = parse_query_params("_from=2&_id=eq.3", true).unwrap();
+        let candidates: Vec<_> = params.params.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(candidates, ["_from", "_id"]);
+        assert_eq!(params.filters_root.len(), 1);
+        assert_eq!(params.filters_root[0].field.name, "_id");
+    }
+
     /// `?columns=` names no field, and is reported as the parameter it is.
     #[test]
     fn an_empty_columns_parameter_is_a_parse_error() {

@@ -1,7 +1,8 @@
 //! Edges of the write path where Postrust once differed from PostgREST: an
 //! empty form body, the status of an upsert that created nothing (on views and
-//! partitioned tables, where `xmax` is unavailable), `Range` on a non-GET, and
-//! `max-affected` with `handling=strict` on a function returning one value.
+//! partitioned tables, where `xmax` is unavailable), `Range` on a non-GET,
+//! `max-affected` with `handling=strict` on a function returning one value, and
+//! filters on columns whose names begin with `_`.
 //!
 //! `DATABASE_URL` must name a superuser on a database with
 //! `scripts/init-db.sql` loaded (for `web_anon`). Run with:
@@ -54,6 +55,8 @@ async fn setup(pool: &PgPool, test: &str) {
         "CREATE TABLE {schema}.parts_1 PARTITION OF {schema}.parts FOR VALUES FROM (0) TO (10)",
         "CREATE TABLE {schema}.parts_2 PARTITION OF {schema}.parts FOR VALUES FROM (10) TO (20)",
         "CREATE TABLE {schema}.defaults (id serial PRIMARY KEY, note text DEFAULT 'x')",
+        "CREATE TABLE {schema}.documents (_id int PRIMARY KEY, _v text)",
+        "CREATE FUNCTION {schema}.documents_from(_from int) RETURNS SETOF {schema}.documents LANGUAGE sql AS $$ SELECT * FROM {schema}.documents WHERE _id >= _from $$",
         "CREATE FUNCTION {schema}.nothing() RETURNS void LANGUAGE sql AS $$ SELECT $$",
         "CREATE FUNCTION {schema}.numbers() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1, 3) $$",
         "GRANT ALL ON ALL TABLES IN SCHEMA {schema} TO web_anon",
@@ -306,4 +309,41 @@ async fn max_affected_strict_on_a_function_that_returns_one_value() {
     assert_eq!(lenient.status, StatusCode::NO_CONTENT, "{}", lenient.body);
     let set = send(&app, "POST", "/api/rpc/numbers", &strict, "{}").await;
     assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+}
+
+/// A filter on such a column was dropped without a word, so an update or a
+/// delete meant for one row reached every row of the table.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_filter_on_a_column_with_a_leading_underscore_narrows_the_request() {
+    let pool = pool().await;
+    setup(&pool, "underscore").await;
+    let app = app(pool.clone(), "underscore").await;
+    let returning = [("Prefer", "return=representation")];
+
+    let three = r#"[{"_id":1,"_v":"a"},{"_id":2,"_v":"b"},{"_id":3,"_v":"c"}]"#;
+    let created = send(&app, "POST", "/api/documents", &[], three).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    let read = send(&app, "GET", "/api/documents?_id=eq.2", &[], "").await;
+    assert_eq!(read.body, r#"[{"_id":2,"_v":"b"}]"#);
+
+    // The bare name is an argument and the operator makes the other a filter.
+    let uri = "/api/rpc/documents_from?_from=2&_id=neq.3";
+    let called = send(&app, "GET", uri, &[], "").await;
+    assert_eq!(called.body, r#"[{"_id":2,"_v":"b"}]"#);
+
+    let one = "/api/documents?_id=eq.1";
+    let updated = send(&app, "PATCH", one, &returning, r#"{"_v":"z"}"#).await;
+    assert_eq!(updated.body, r#"[{"_id":1,"_v":"z"}]"#);
+    let deleted = send(&app, "DELETE", one, &returning, "").await;
+    assert_eq!(deleted.body, r#"[{"_id":1,"_v":"z"}]"#);
+
+    let left = send(&app, "GET", "/api/documents?order=_id", &[], "").await;
+    assert_eq!(left.body, r#"[{"_id":2,"_v":"b"},{"_id":3,"_v":"c"}]"#);
+
+    // Not a filter, so refused, as it is for any other name.
+    let refused = send(&app, "DELETE", "/api/documents?_id=2", &[], "").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert!(refused.body.contains("PGRST100"), "{}", refused.body);
 }
