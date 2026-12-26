@@ -171,6 +171,16 @@ def tables_from_commands(paths):
             # A tracked function is not about a table, so it is collected
             # before the table entries are.
             if kind == "track_function":
+                # Tracked again with another session argument, it has that one
+                # and not both.
+                if "session_argument" in (args.get("configuration") or {}):
+                    again = qualified(args.get("function") or args.get("name"))
+                    for earlier in functions:
+                        if qualified(earlier["function"]) == again and earlier.get("configuration"):
+                            earlier["configuration"] = {
+                                key: value for key, value in earlier["configuration"].items()
+                                if key != "session_argument"
+                            }
                 functions.append({
                     "function": args.get("function") or args.get("name"),
                     "configuration": args.get("configuration"),
@@ -539,8 +549,8 @@ def convert(tables):
 PERMISSION_KEYS = {
     "select": {"columns", "filter", "limit", "allow_aggregations", "computed_fields"},
     "insert": {"columns", "check", "set", "backend_only"},
-    "update": {"columns", "filter", "check", "set"},
-    "delete": {"filter"},
+    "update": {"columns", "filter", "check", "set", "backend_only"},
+    "delete": {"filter", "backend_only"},
 }
 
 
@@ -582,6 +592,44 @@ def convert_permissions(entry):
             by_role.setdefault(role, {})[verb] = kept
 
     return by_role
+
+
+# The session argument the server knows without being told. Any other has to be
+# named in the document, or it is one more argument for a client to fill in,
+# who may write any session there.
+SESSION_ARGUMENT = "hasura_session"
+
+
+def convert_session_arguments(tables, functions, placed):
+    """Name the argument each function takes the session in, for a tracked
+    function and for one behind a computed field alike: the server looks both
+    up among the functions.
+
+    One called `hasura_session` is filled in whether or not it is written
+    down, so it is not, and it contradicts nothing.
+    """
+    said = [(entry.get("function"), None, entry.get("configuration")) for entry in functions]
+    for entry in tables:
+        for field in entry.get("computed_fields") or []:
+            at = "{}.{} computed_fields[{}]".format(
+                *qualified(entry.get("table")), field.get("name") or "?")
+            definition = field.get("definition") or {}
+            said.append((definition.get("function"), at, definition))
+    for function, at, holder in said:
+        schema, name = qualified(function)
+        argument = holder.get("session_argument") if isinstance(holder, dict) else None
+        if not name or not argument or argument == SESSION_ARGUMENT:
+            continue
+        key = f"{schema}.{name}"
+        kept = placed.setdefault(key, {}).setdefault("session_argument", argument)
+        if kept != argument:
+            print(
+                f"note: {at or f'{key} configuration.session_argument'} names \"{argument}\" "
+                f"as the session argument of {key}, which is already \"{kept}\"; \"{kept}\" "
+                f"is kept, and \"{argument}\" is asked of the client, who may write any "
+                f"session in it",
+                file=sys.stderr,
+            )
 
 
 def convert_functions(functions):
@@ -676,6 +724,7 @@ def main():
 
     names = convert(tables)
     placed = convert_functions(functions)
+    convert_session_arguments(tables, functions, placed)
     # The sectioned shape only where there is a second section to write. The
     # flat one came first, is still read, and is shorter for the schemas that
     # need nothing but names.
@@ -701,8 +750,9 @@ def main():
         )
     if placed:
         print(
-            f"note: {len(placed)} function(s) are exposed on a root their "
-            f"volatility would not put them on",
+            f"note: {len(placed)} function(s) are written down: exposed on a root their "
+            f"volatility would not put them on, granted to a role, or handed the session "
+            f"in an argument of another name",
             file=sys.stderr,
         )
 

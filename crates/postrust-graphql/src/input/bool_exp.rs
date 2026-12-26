@@ -412,9 +412,14 @@ pub fn build_inputs(
         // {articles_aggregate: {count: {predicate: {_gt: 2}}}}` keeps the
         // authors with more than two articles, which no filter on one article
         // can express. Only a relationship to many -- there is nothing to
-        // aggregate over one row.
+        // aggregate over one row. And only where the role may aggregate the
+        // related rows: `_eq: 4` answered yes or no is a count, one question
+        // at a time.
         for relationship in relationship_fields.get(type_name).into_iter().flatten() {
-            if !relationship.is_list || uncallable_from_a_filter(relationship) {
+            if !relationship.is_list
+                || !relationship.aggregates
+                || uncallable_from_a_filter(relationship)
+            {
                 continue;
             }
             let name = format!("{}_aggregate", relationship.name);
