@@ -13,6 +13,14 @@ releases are described by their tags and the pull requests behind them.
   empty string is now `""`, as in PostgREST, and the text `NULL` is `"NULL"`: a
   `text/csv` request body reads either as null when it is not quoted. PostgREST
   leaves column names and `NULL` bare; see `docs/postgrest-conformance.md`.
+- **A CSV response holds the values as PostgreSQL writes them**, which is what
+  PostgREST sends: `t` where it had `true`, `{x,y}` where it had `["x","y"]`,
+  and `2026-01-02 03:04:05+00` where it had `2026-01-02T03:04:05+00:00`.
+  PostgreSQL cannot read an array written as JSON, so a table with one could be
+  exported and not imported. A `NaN` and a `timetz` were empty. A program that
+  reads this CSV and looks for `true` has to look for `t`.
+- **A function returning one value answers a CSV request in compatibility
+  mode.** The body was empty. The column is `pgrst_scalar`, as in PostgREST.
 
 ## 4.0.0
 

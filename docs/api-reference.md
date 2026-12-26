@@ -416,6 +416,14 @@ Accept: application/geo+json
 Accept: application/openapi+json
 ```
 
+A CSV cell holds what PostgreSQL writes for the value: `t` for true, `{x,y}` for
+an array, `2026-01-02 03:04:05+00` for a `timestamptz`. An embedded resource is
+its JSON.
+
+The response can be sent back as a `text/csv` body, embeds left out. A `json` or
+`jsonb` column is the exception: a CSV body holds text, so `{"k": 1}` is stored
+as a JSON string, as in PostgREST.
+
 ## Response Headers
 
 | Header | When | Description |
