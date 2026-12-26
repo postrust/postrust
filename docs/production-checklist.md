@@ -33,6 +33,10 @@ that does it.
   proxy.
 - [ ] **The admin port stays private.** `PGRST_ADMIN_SERVER_PORT` serves health
   checks and metrics, for your cluster only.
+- [ ] **If anyone but you writes webhook, action or remote schema URLs**,
+  `PGRST_OUTBOUND_DENY_PRIVATE=true`, and a firewall that keeps the server from
+  what it has no business reaching. See
+  [Outbound Requests](./configuration.md#outbound-requests).
 
 ## Limits
 
@@ -45,7 +49,10 @@ that does it.
 - [ ] **The connection pool fits the database.** `PGRST_DB_POOL_SIZE` is per
   instance: instances times pool size, plus everything else that connects, has to
   stay under PostgreSQL's `max_connections`.
-- [ ] **Behind PgBouncer in transaction mode**, `PGRST_DB_PREPARED_STATEMENTS=false`.
+- [ ] **Behind PgBouncer in transaction mode**, `PGRST_DB_PREPARED_STATEMENTS=false`,
+  and `PGRST_DB_DIRECT_URI` names PostgreSQL itself. Without the second, schema
+  reloads never arrive and subscriptions are late. See
+  [Behind a connection pooler](./configuration.md#behind-a-connection-pooler).
 
 ## Speed
 

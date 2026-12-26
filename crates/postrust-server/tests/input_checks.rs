@@ -102,7 +102,13 @@ impl Checked {
     /// role's name, except that `late` is accepted there and kept waiting at
     /// `{table}_too`.
     async fn new(table: &'static str) -> Self {
+        Self::start(table, false).await
+    }
+
+    /// The same, where the webhook may be refused for being on this machine.
+    async fn start(table: &'static str, deny_private: bool) -> Self {
         let mut config = AppConfig::default();
+        config.outbound_deny_private = deny_private;
         config.db_uri = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         config.db_schemas = vec!["public".to_string()];
         config.db_anon_role = Some("postgres".to_string());
@@ -122,6 +128,8 @@ impl Checked {
         .unwrap();
 
         let (address, asked) = webhook().await;
+        // By name, since an address would be refused at once.
+        let address = address.replace("127.0.0.1", "localhost");
         let checked = |path: &str| {
             let check = json!({"type": "http", "definition": {
                 "url": format!("{address}/{path}"),
@@ -361,4 +369,22 @@ async fn a_mutation_over_a_websocket_is_checked() {
     .unwrap();
     assert_eq!(written, 1);
     api.drop().await;
+}
+
+/// A name that leads to this machine is refused when the check is made, which
+/// stops the write, and the client is told nothing about where it led.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_check_that_may_not_be_asked_stops_the_write() {
+    let checked = Checked::start("input_checks_private", true).await;
+    for write in checked.writes() {
+        let answer = checked.over_http("yes", &write).await;
+        let said = answer["errors"][0].to_string();
+        assert!(answer["data"].is_null(), "{answer}");
+        for hidden in ["127.0.0.1", "localhost", "public one"] {
+            assert!(!said.contains(hidden), "{said}");
+        }
+        checked.assert_nothing_written(&write).await;
+    }
+    assert_eq!(checked.paths(), [""; 0]);
 }

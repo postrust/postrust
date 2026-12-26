@@ -223,7 +223,7 @@ A URL that was given out goes on working until it expires, or the object is dele
 - **Keys are random** and have nothing of the client's in them. The name is bounded, has no control characters, and is encoded in the one header it is used in.
 - **An upload URL is for one object, one size and one type**, all of which are signed. The size is looked at again before the file is complete, for stores that do not enforce it.
 - **A completed file cannot be changed.** The upload URL writes to a place of its own, and the file is a copy no client ever had a URL to write to.
-- **Nothing in a request decides where the server connects.** The endpoint and the bucket are configuration, and redirects are not followed.
+- **Nothing in a request decides where the server connects.** The endpoint and the bucket are configuration, and redirects are not followed. With `PGRST_OUTBOUND_DENY_PRIVATE=true` the server refuses an endpoint at a private address, `http://minio:9000` included. `S3_PUBLIC_ENDPOINT` is not checked, since the server does not connect to it.
 - **Credentials are not logged**, nor shown by `Debug` or in errors. URLs are not logged either: one is as good as a key until it expires. `upload_token` is stored as a hash.
 - **Types are what the client says they are.** A file called `image/png` may be anything. Scan files yourself if others will open them.
 - **Serve files from a domain of their own**, not from your application's.

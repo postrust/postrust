@@ -171,6 +171,20 @@ impl Actions {
         self
     }
 
+    /// Whether to refuse handlers at addresses that are not public, and an
+    /// error if one's URL is such an address. A name is looked up at each
+    /// call, and what a transform makes of the URL is checked then.
+    pub(crate) fn deny_private(&self, deny: bool) -> Result<(), String> {
+        for action in self.all.all.iter() {
+            let Endpoint { client, url, .. } = &action.endpoint;
+            client.deny_private(deny);
+            client
+                .check(url)
+                .map_err(|e| format!("action {:?}: {e}", action.config.name))?;
+        }
+        Ok(())
+    }
+
     fn asynchronous(&self) -> Vec<Arc<Bound>> {
         let all = self.all.all.iter();
         all.filter(|action| action.config.kind == ActionKind::Asynchronous)
@@ -201,7 +215,9 @@ impl Plugin for Actions {
         // Here and not in `new`, which may well run before there is a meter.
         // Also on a host that runs no background work.
         metrics::start();
+        let deny = ctx.state.config.outbound_deny_private;
         Box::pin(async move {
+            self.deny_private(deny).map_err(anyhow::Error::msg)?;
             match self.asynchronous().is_empty() {
                 true => Ok(()),
                 false => preflight::check(&ctx.state.pool, self.keep.is_some()).await,

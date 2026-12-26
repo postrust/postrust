@@ -1057,3 +1057,42 @@ fn a_bad_template_stops_the_start_and_says_where() {
                     line 2, column 8: ";
     assert!(refused.to_string().starts_with(expected), "{refused}");
 }
+
+// ------------------------------------------------- where a request may go
+
+/// Refused by name when it is called, by address when the server starts, and
+/// by what a transform makes of the URL. The client is told none of it.
+#[tokio::test]
+async fn a_handler_at_a_private_address_is_refused_where_that_is_asked_for() {
+    let handler = stub::always(200, json!({"id": "1"})).await;
+    let by_name = handler.url.replace("127.0.0.1", "localhost");
+    assert_ne!(by_name, handler.url);
+
+    let actions = Actions::new([person(&handler.url)], types()).unwrap();
+    assert_eq!(actions.deny_private(false), Ok(()));
+    let refused = actions.deny_private(true).unwrap_err();
+    assert!(refused.contains("\"person\""), "{refused}");
+    assert!(!refused.contains("127.0.0.1"), "{refused}");
+
+    let to_loopback = RequestTransform::new().url(&handler.url);
+    for action in [
+        person(&by_name),
+        person("https://handler.example.com/").request_transform(to_loopback),
+    ] {
+        let actions = Actions::new([action], types()).unwrap();
+        let gateway = Gateway::build(&actions, PERMISSIONS).unwrap();
+        actions.deny_private(false).unwrap();
+        let answer = gateway.ask("{ person { id } }").await;
+        assert_eq!(answer, json!({"data": {"person": {"id": "1"}}}));
+        handler.only();
+
+        actions.deny_private(true).unwrap();
+        let answer = gateway.ask("{ person { id } }").await;
+        assert_eq!(
+            message(&answer),
+            "action \"person\": its handler could not be called"
+        );
+        assert!(!answer.to_string().contains("127.0.0.1"), "{answer}");
+        assert_eq!(handler.received().len(), 0);
+    }
+}

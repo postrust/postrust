@@ -32,6 +32,16 @@ pub struct AppConfig {
     #[serde(default = "default_db_uri")]
     pub db_uri: String,
 
+    /// A second URI for the same database (`PGRST_DB_DIRECT_URI`), for what
+    /// needs a connection of its own for as long as it runs: `LISTEN`.
+    ///
+    /// For a server whose `db_uri` goes through a pooler in transaction mode,
+    /// such as PgBouncer. There a connection is only borrowed for the length
+    /// of a transaction, so a `LISTEN` is accepted and nothing is ever heard.
+    /// Requests keep using `db_uri`. Unset, listeners use it too.
+    #[serde(default)]
+    pub db_direct_uri: Option<String>,
+
     /// Schemas to expose via the API
     #[serde(default = "default_db_schemas")]
     pub db_schemas: Vec<String>,
@@ -353,12 +363,26 @@ pub struct AppConfig {
     /// [`unwrap_rpc_results`](Self::unwrap_rpc_results) rather than this field.
     #[serde(default)]
     pub rpc_unwrap: bool,
+
+    // ========================================================================
+    // Outbound Requests
+    // ========================================================================
+    /// Refuse to make an HTTP request to an address that is not public
+    /// (`PGRST_OUTBOUND_DENY_PRIVATE`): loopback, private, link-local -- where
+    /// a cloud's metadata service is -- and the other reserved ranges.
+    ///
+    /// For a server whose webhooks are configured by somebody its network does
+    /// not trust. Off by default, since an internal service is a normal thing
+    /// to call. See docs/configuration.md for which requests it covers.
+    #[serde(default)]
+    pub outbound_deny_private: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             db_uri: default_db_uri(),
+            db_direct_uri: None,
             db_schemas: default_db_schemas(),
             db_anon_role: None,
             db_pool_size: default_pool_size(),
@@ -409,6 +433,7 @@ impl Default for AppConfig {
             db_errors_verbatim: Vec::new(),
             db_error_status: BTreeMap::new(),
             rpc_unwrap: false,
+            outbound_deny_private: false,
         }
     }
 }
@@ -650,6 +675,11 @@ impl AppConfig {
         }
         if let Ok(uri) = get("DATABASE_URL") {
             config.db_uri = uri;
+        }
+        if let Ok(uri) = get("PGRST_DB_DIRECT_URI") {
+            if !uri.trim().is_empty() {
+                config.db_direct_uri = Some(uri.trim().to_string());
+            }
         }
         if let Ok(schemas) = get("PGRST_DB_SCHEMAS") {
             config.db_schemas = schemas.split(',').map(|s| s.trim().to_string()).collect();
@@ -1005,6 +1035,9 @@ impl AppConfig {
             }
         }
 
+        if let Ok(v) = get("PGRST_OUTBOUND_DENY_PRIVATE") {
+            config.outbound_deny_private = env_bool("PGRST_OUTBOUND_DENY_PRIVATE", &v)?;
+        }
         if let Ok(v) = get("PGRST_DB_ERRORS_VERBATIM") {
             config.db_errors_verbatim = parse_sqlstate_patterns(&v)
                 .ok_or_else(|| invalid("PGRST_DB_ERRORS_VERBATIM", &v, EXPECTED_SQLSTATES))?;
@@ -1686,6 +1719,38 @@ mod tests {
         config.rpc_unwrap = false;
         config.compat_mode = true;
         assert!(config.unwrap_rpc_results());
+    }
+
+    #[test]
+    fn the_direct_uri_is_read_and_an_empty_one_is_unset() {
+        let read = |vars: &[(&str, &str)]| {
+            AppConfig::try_from_vars(vars.iter().copied())
+                .unwrap()
+                .db_direct_uri
+        };
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[("PGRST_DB_DIRECT_URI", "  ")]), None);
+        assert_eq!(
+            read(&[("PGRST_DB_DIRECT_URI", " postgres://db/app ")]).as_deref(),
+            Some("postgres://db/app")
+        );
+        // Neither of the main ones stands in for it.
+        assert_eq!(read(&[("DATABASE_URL", "postgres://db/app")]), None);
+    }
+
+    /// A value nobody can read must not be taken for "allow".
+    #[test]
+    fn private_addresses_are_allowed_unless_refused() {
+        let read = |vars: &[(&str, &str)]| {
+            AppConfig::try_from_vars(vars.iter().copied()).map(|c| c.outbound_deny_private)
+        };
+        assert!(!read(&[]).unwrap());
+        assert!(!read(&[("PGRST_OUTBOUND_DENY_PRIVATE", "false")]).unwrap());
+        assert!(read(&[("PGRST_OUTBOUND_DENY_PRIVATE", "true")]).unwrap());
+        for bad in ["deny", ""] {
+            let error = read(&[("PGRST_OUTBOUND_DENY_PRIVATE", bad)]).unwrap_err();
+            assert_eq!(error.variable, "PGRST_OUTBOUND_DENY_PRIVATE");
+        }
     }
 
     #[test]

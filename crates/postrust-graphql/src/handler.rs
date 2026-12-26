@@ -78,6 +78,8 @@ pub struct GraphQLState {
     pub subscription_fields: Vec<SubField>,
     /// Notification broker for subscriptions
     pub broker: Arc<RwLock<Option<NotifyBroker>>>,
+    /// The pool to listen on, where it is not `pool`.
+    listen_pool: Option<PgPool>,
 }
 
 /// async-graphql's dynamic resolver requires every union value to carry a
@@ -352,7 +354,19 @@ impl GraphQLState {
             config,
             subscription_fields,
             broker: Arc::new(RwLock::new(None)),
+            listen_pool: None,
         })
+    }
+
+    /// Listen for notifications on `pool` rather than the one queries use,
+    /// holding at most one connection of it.
+    ///
+    /// For a server whose queries go through a pooler in transaction mode,
+    /// where a `LISTEN` hears nothing. Call it before
+    /// [`init_subscriptions`](Self::init_subscriptions).
+    pub fn listen_on(mut self, pool: PgPool) -> Self {
+        self.listen_pool = Some(pool);
+        self
     }
 
     /// Which schema answers for a caller speaking as `role`, whose requests
@@ -536,7 +550,10 @@ impl GraphQLState {
             return Ok(());
         }
 
-        let broker = NotifyBroker::new(self.pool.clone());
+        let broker = match &self.listen_pool {
+            Some(pool) => NotifyBroker::with_one_connection(pool.clone()),
+            None => NotifyBroker::new(self.pool.clone()),
+        };
 
         // Collect all channels to listen on
         let channels: Vec<String> = self

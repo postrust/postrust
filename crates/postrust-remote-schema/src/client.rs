@@ -7,11 +7,13 @@
 //! remote send this server, credentials included, to an address nobody
 //! configured.
 //!
-//! As with `postrust-events`, nothing refuses a URL that names or resolves to
-//! a private address: an internal service is the normal thing to configure
-//! here, and only the operator can configure one.
+//! As with `postrust-events`, a URL that names or resolves to a private address
+//! is refused only where `PGRST_OUTBOUND_DENY_PRIVATE` is set: an internal
+//! service is the normal thing to configure here, and only the operator can
+//! configure one. [`postrust_server::outbound`] has how.
 
 use crate::config::{ConfigError, RemoteSchema};
+use postrust_server::outbound::{Client, Error};
 use reqwest::header::HeaderMap;
 use reqwest::{StatusCode, Url};
 use serde_json::{json, Map, Value};
@@ -23,15 +25,16 @@ const MAX_ERRORS: usize = 20;
 
 /// The client every remote is asked through. Timeouts are per remote, so they
 /// are set on each request.
-pub(crate) fn http_client() -> Result<reqwest::Client, ConfigError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!(
-            "postrust-remote-schema/",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .build()
-        .map_err(|e| ConfigError::HttpClient(describe(e)))
+pub(crate) fn http_client() -> Result<Client, ConfigError> {
+    Client::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!(
+                "postrust-remote-schema/",
+                env!("CARGO_PKG_VERSION")
+            ))
+    })
+    .map_err(|e| ConfigError::HttpClient(Error::from(e).describe()))
 }
 
 /// Why a remote gave no usable data.
@@ -70,7 +73,7 @@ impl Failure {
 
 /// Where one remote is, and what it is sent.
 pub(crate) struct Endpoint {
-    client: reqwest::Client,
+    client: Client,
     url: Url,
     headers: HeaderMap,
     timeout: Duration,
@@ -78,7 +81,7 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    pub(crate) fn new(client: reqwest::Client, remote: &RemoteSchema) -> Result<Self, ConfigError> {
+    pub(crate) fn new(client: Client, remote: &RemoteSchema) -> Result<Self, ConfigError> {
         let (url, headers) = remote.resolve()?;
         Ok(Endpoint {
             client,
@@ -87,6 +90,11 @@ impl Endpoint {
             timeout: remote.timeout,
             max_bytes: remote.max_response_bytes,
         })
+    }
+
+    /// Whether to refuse a remote at an address that is not public.
+    pub(crate) fn deny_private(&self, deny: bool) {
+        self.client.deny_private(deny);
     }
 
     /// The configured headers, which every request has.
@@ -150,8 +158,9 @@ impl Endpoint {
             body["variables"] = Value::Object(variables);
         }
         // The timeout covers the body too: it runs until the last byte.
-        let mut response = self
+        let request = self
             .client
+            .requests()
             .post(self.url.clone())
             .header(
                 "accept",
@@ -160,10 +169,9 @@ impl Endpoint {
             // After the default above, which a configured header replaces.
             .headers(headers)
             .timeout(self.timeout)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| self.failure(e))?;
+            .json(&body);
+        let sent = self.client.send(request).await;
+        let mut response = sent.map_err(|e| self.failure(e))?;
 
         let status = response.status();
         if status.is_redirection() {
@@ -178,7 +186,7 @@ impl Endpoint {
         }
         // Counted as it arrives: the header is only what the remote says.
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| self.failure(e))? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| self.failure(e.into()))? {
             if bytes.len() + chunk.len() > self.max_bytes {
                 return Err(too_large());
             }
@@ -187,11 +195,11 @@ impl Endpoint {
         Ok((status, bytes))
     }
 
-    fn failure(&self, e: reqwest::Error) -> Failure {
+    fn failure(&self, e: Error) -> Failure {
         if e.is_timeout() {
             Failure::TimedOut(self.timeout)
         } else {
-            Failure::Unreachable(describe(e))
+            Failure::Unreachable(e.describe())
         }
     }
 }
@@ -271,18 +279,4 @@ fn message_of(error: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("an error with no message")
         .to_string()
-}
-
-/// What went wrong, with the causes reqwest keeps behind its own summary, and
-/// without the URL, which may hold a credential.
-fn describe(e: reqwest::Error) -> String {
-    let e = e.without_url();
-    let mut message = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
 }

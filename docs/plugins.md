@@ -273,6 +273,15 @@ pool, the schema cache, the configuration) and whose `host` is what you gave
 the builder. The pool connects as the authenticator role, and a background
 task has no caller: its queries run with every grant that role has.
 
+For a connection that has to stay the same one from one statement to the next --
+`LISTEN`, a session's advisory lock, a temporary table -- take it from
+`ctx.state.session_pool()` and not from `ctx.state.pool`, which may go through a
+pooler. It is the pool of
+[`PGRST_DB_DIRECT_URI`](./configuration.md#behind-a-connection-pooler) where that
+is set, and `ctx.state.pool` where it is not. It has five connections, which the
+server and every plugin share: hold one, and run ordinary queries on the other
+pool.
+
 ### `on_reload`
 
 See [Schema Reloads](#schema-reloads).
@@ -432,6 +441,15 @@ the ones named.
 
 The resolver finds the caller in the context's data as a
 `postrust_server::graphql::context::GraphQLContext`.
+
+## Requests to Other Servers
+
+Send a request to a configured URL with `postrust_server::outbound::Client` and
+not with a client of your own. It is reqwest's, and keeps to
+[`PGRST_OUTBOUND_DENY_PRIVATE`](./configuration.md#outbound-requests): make it in
+the plugin's constructor, and in `init` give it
+`ctx.state.config.outbound_deny_private` and `check` the URL, so that a refused
+address stops the start.
 
 ## Hosts Without Background Work
 

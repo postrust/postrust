@@ -365,7 +365,7 @@ Relationships between remotes, against the same version and files. The last five
 
 ## Security
 
-- **Where requests go** is your configuration and nothing else. No part of a query reaches the URL. Redirects are not followed. A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
+- **Where requests go** is your configuration and nothing else. No part of a query reaches the URL. Redirects are not followed. A URL that points to a private address is accepted, since an internal service is a normal thing to configure, unless `PGRST_OUTBOUND_DENY_PRIVATE` is `true`.
 - **Who may use a remote**: an administrator and the roles you list. Other roles' schemas do not have the fields at all. A listed role can use every query and mutation of the remote, and a role with a `role_schema` what is in that.
 - **On a server with no permission document** there is one schema for everybody, so everybody can *see* a remote's fields in introspection. Using one is still refused, before anything is sent, unless the caller is known as an administrator or as a listed role. `public()` lifts that.
 - **What a remote is told about the caller**: nothing, unless you turn on [`send_session_variables` or `forward_client_headers`](#telling-a-remote-who-is-asking), or it was read from Hasura metadata, or a preset has a session variable in it. Without them the remote sees every request as this server's, so give it only to roles that may see all of it.

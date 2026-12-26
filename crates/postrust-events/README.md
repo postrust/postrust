@@ -127,7 +127,7 @@ $ curl -H "x-hasura-admin-secret: $SECRET" -H 'content-type: application/json' \
 {"event_id":"...","message":"success"}
 ```
 
-They are off until `scheduled_events()` is called, because **they let an administrator have this server send a request to any address it can reach**, internal ones included, and read the start of the answer. The webhook and the headers are stored in `postrust.scheduled_event`, readable to whoever may read that table. An event may take them from the environment (`webhook_from_env`, `value_from_env`, `{{NAME}}`), and is then stored as it was written, but only from variables you name with `scheduled_event_variable("...")`.
+They are off until `scheduled_events()` is called, because **they let an administrator have this server send a request to any address it can reach**, internal ones included, and read the start of the answer. `PGRST_OUTBOUND_DENY_PRIVATE=true` keeps it to public ones, for these and for every trigger. The webhook and the headers are stored in `postrust.scheduled_event`, readable to whoever may read that table. An event may take them from the environment (`webhook_from_env`, `value_from_env`, `{{NAME}}`), and is then stored as it was written, but only from variables you name with `scheduled_event_variable("...")`.
 
 ### What is promised
 
@@ -286,6 +286,7 @@ The time counts from the delivery, or from the last attempt of a dead event, and
 
 - **At least once.** A webhook can see an event twice, when the server stops between the answer and the record of it, say. The `id` in the body is the same each time, and is what to deduplicate on.
 - **Not in order.** Neither across rows nor for one row.
+- **Promptly**, on a `NOTIFY`. Behind a pooler in transaction mode those are lost, and an event waits for a poll, up to 5 seconds: set `PGRST_DB_DIRECT_URI`, or call `Worker::listen_on` for a worker run by itself.
 - **Several servers** can deliver from one outbox. An event is attempted by one of them at a time.
 - Only a 2xx counts as delivered. A redirect is a failure, and is not followed.
 - **`Retry-After`** on any other answer is when the next attempt is made, instead of the trigger's own interval, shorter or longer. It gets the webhook another attempt even when there are no retries left. It has to be a whole number of seconds above 0; a date, or anything else, is as if it were not there. It puts an attempt off by 24 hours at most, or by the trigger's own interval if that is longer, and it adds at most 100 attempts to those of `num_retries`, after which the event is `dead`. A scheduled delivery is still dropped once it is later than its tolerance. Redelivering an event that waits makes it due now.

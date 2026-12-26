@@ -345,6 +345,13 @@ impl RemoteSchemas {
         })
     }
 
+    /// Whether to refuse remotes at addresses that are not public.
+    pub(crate) fn deny_private(&self, deny: bool) {
+        for remote in self.remotes.all.iter() {
+            remote.endpoint.deny_private(deny);
+        }
+    }
+
     /// Introspect every remote.
     pub(crate) async fn load(&self) -> Result<(), RemoteSchemaError> {
         let remotes = &self.remotes;
@@ -567,7 +574,8 @@ impl Plugin for RemoteSchemas {
         "remote-schemas"
     }
 
-    fn init<'a>(&'a self, _ctx: &'a PluginContext) -> Init<'a> {
+    fn init<'a>(&'a self, ctx: &'a PluginContext) -> Init<'a> {
+        self.deny_private(ctx.state.config.outbound_deny_private);
         Box::pin(async move { Ok(self.load().await?) })
     }
 

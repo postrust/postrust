@@ -159,8 +159,13 @@ secrets: `PGRST_DB_SCHEMAS`, `PGRST_DB_ANON_ROLE`, `PGRST_JWT_SECRET`,
 `PGRST_DB_PRE_REQUEST`, `PGRST_DB_ERROR_STATUS`, `PGRST_APP_SETTINGS_*`, `PGRST_ROLE_SETTINGS`,
 `PGRST_SERVER_CORS_ORIGINS`, `PGRST_RPC_UNWRAP` and the rest. See
 [configuration.md](configuration.md). Settings that only make sense for a
-long-running server are ignored, such as the pool size, the listen address and
-`PGRST_DB_CHANNEL`.
+long-running server are ignored, such as the pool size, the listen address,
+`PGRST_DB_CHANNEL` and `PGRST_DB_DIRECT_URI`.
+
+`PGRST_OUTBOUND_DENY_PRIVATE` is **not enforced** either. A Worker sends one kind
+of request, for the keys at `PGRST_JWT_JWKS_URL`, and sends it with Cloudflare's
+`fetch`, which does not say what address a name led to. Do not let anyone you do
+not trust set that URL.
 
 Four settings are the Worker's own:
 

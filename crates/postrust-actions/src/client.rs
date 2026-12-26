@@ -6,12 +6,14 @@
 //! the arguments, the session and the credentials to an address nobody
 //! configured.
 //!
-//! Nothing refuses a URL that names or resolves to a private address: an
-//! internal service is the normal thing to configure here, and only the
-//! operator can configure one.
+//! A URL that names or resolves to a private address is refused only where
+//! `PGRST_OUTBOUND_DENY_PRIVATE` is set: an internal service is the normal
+//! thing to configure here, and only the operator can configure one.
+//! [`postrust_server::outbound`] has how.
 
 use crate::config::ConfigError;
 use crate::metrics::Outcome;
+use postrust_server::outbound::{Client, Error};
 use postrust_webhook_transform::{Call, Outgoing, Request, Response};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, SET_COOKIE, USER_AGENT};
 use reqwest::{StatusCode, Url};
@@ -27,11 +29,9 @@ const AGENT: &str = concat!("postrust-actions/", env!("CARGO_PKG_VERSION"));
 
 /// The client every handler is asked through. Timeouts are per action, so they
 /// are set on each request.
-pub(crate) fn http_client() -> Result<reqwest::Client, ConfigError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| ConfigError::HttpClient(describe(e)))
+pub(crate) fn http_client() -> Result<Client, ConfigError> {
+    Client::new(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))
+        .map_err(|e| ConfigError::HttpClient(Error::from(e).describe()))
 }
 
 /// Why a handler gave no answer.
@@ -104,7 +104,7 @@ impl Failure {
 
 /// Where one action's handler is.
 pub(crate) struct Endpoint {
-    pub(crate) client: reqwest::Client,
+    pub(crate) client: Client,
     pub(crate) url: Url,
     /// The same as it was written, for the templates that name it.
     pub(crate) base_url: String,
@@ -157,8 +157,9 @@ impl Endpoint {
             None => Outgoing::untransformed(&call, headers),
         };
         // The timeout covers the body too: it runs until the last byte.
-        let request = outgoing.take_request(&self.client).timeout(self.timeout);
-        let mut response = request.send().await.map_err(|e| self.failure(e))?;
+        let request = outgoing.take_request(self.client.requests());
+        let sent = self.client.send(request.timeout(self.timeout)).await;
+        let mut response = sent.map_err(|e| self.failure(e))?;
 
         let status = response.status();
         let too_large = || {
@@ -176,7 +177,7 @@ impl Endpoint {
         }
         // Counted as it arrives: the header is only what the handler says.
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| self.failure(e))? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| self.failure(e.into()))? {
             if bytes.len() + chunk.len() > self.max_bytes {
                 return Err(too_large());
             }
@@ -205,11 +206,11 @@ impl Endpoint {
         read(status, &bytes, transformed).map(|value| (value, cookies))
     }
 
-    fn failure(&self, e: reqwest::Error) -> Failure {
+    fn failure(&self, e: Error) -> Failure {
         if e.is_timeout() {
             Failure::TimedOut(self.timeout)
         } else {
-            Failure::Unreachable(describe(e))
+            Failure::Unreachable(e.describe())
         }
     }
 }
@@ -258,20 +259,6 @@ fn read(
         message,
         extensions,
     })
-}
-
-/// What went wrong, with the causes reqwest keeps behind its own summary, and
-/// without the URL, which may hold a credential.
-fn describe(e: reqwest::Error) -> String {
-    let e = e.without_url();
-    let mut message = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
 }
 
 #[cfg(test)]
