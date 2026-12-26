@@ -76,6 +76,15 @@ jobs:
           # published, so they release on the same tags without being moved
           # to the workspace's number.
           #
+          # postrust-server has a feature behind a crate that is not
+          # published, which crates.io refuses. It is taken out of this
+          # checkout's manifest, and the lockfile written again to match: that
+          # only removes the one edge, and `--locked` below holds it there.
+          # `--allow-dirty` because the checkout now differs from the tag.
+          python3 scripts/drop-unpublished-features.py
+          cargo metadata --format-version 1 >/dev/null
+          git diff --stat
+
           # Dependency order: leaves first. Nothing depends on postrust-proxy.
           for crate in postrust-sql postrust-auth postrust-core postrust-response \
                        postrust-engine postrust-graphql postrust-server postrust-lambda postrust-worker \
@@ -92,7 +101,7 @@ jobs:
               continue
             fi
             echo "Publishing ${crate} ${crate_version}"
-            cargo publish -p "${crate}" --locked
+            cargo publish -p "${crate}" --locked --allow-dirty
           done
 
   image:

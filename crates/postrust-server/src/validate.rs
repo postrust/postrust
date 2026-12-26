@@ -280,7 +280,12 @@ mod tests {
         ] {
             assert!(!is_forwarded(name), "{name}");
         }
-        for name in ["authorization", "cookie", "x-hasura-user-id", "x-request-source"] {
+        for name in [
+            "authorization",
+            "cookie",
+            "x-hasura-user-id",
+            "x-request-source",
+        ] {
             assert!(is_forwarded(name), "{name}");
         }
     }

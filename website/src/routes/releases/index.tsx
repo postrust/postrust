@@ -205,6 +205,21 @@ export default component$(() => {
             list the rest.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            <strong>To try: 5.0.0-alpha.1.</strong> A plugin API, with plugins
+            for event triggers, actions, remote schemas, storage and an audit
+            log; GraphQL much closer to Hasura; CSV values as PostgreSQL writes
+            them; and PostgREST&rsquo;s OpenAPI document at the root with{" "}
+            <code class="text-base">PGRST_OPENAPI_ROOT=true</code>. It is an
+            alpha: run it beside {LATEST}, not in its place, and read its{" "}
+            <a
+              href="https://github.com/postrust/postrust/releases/tag/v5.0.0-alpha.1"
+              class="text-primary-600 hover:underline"
+            >
+              upgrade notes
+            </a>{" "}
+            first.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
             4.0.0: closes the findings of a security review of 3.5.0.
             Under a Hasura permission document, a role could update, or learn
             about, rows its permissions withhold. Anyone serving GraphQL with a

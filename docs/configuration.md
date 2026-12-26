@@ -1061,7 +1061,8 @@ with rows a rule was written to withhold.
 
 ### Reading Hasura metadata directly
 
-A server built with the `hasura-metadata` feature can skip the conversion step
+A server built from this repository with the `hasura-metadata` feature, which the
+published crate does not have, can skip the conversion step
 and read Hasura's metadata where it already is:
 
 ```bash

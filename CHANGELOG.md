@@ -10,21 +10,68 @@ and cron triggers, actions, remote schemas, a storage plugin and an audit log.
 GraphQL moves much closer to Hasura -- `_stream` subscriptions, the allowlist,
 webhook authentication, Hasura's JWT configuration, `validate_input`, and
 roles granted privileges by column -- and it closes the security findings
-listed below, which affect every release up to 4.0.0.
+listed below, which affect every release up to 4.0.1.
 
 **This is an alpha.** The plugin API (`postrust_server::Plugin`,
 `SchemaExtender`, `observe`) is new and not settled, and the plugin crates
 (`postrust-events`, `postrust-actions`, `postrust-remote-schema`,
 `postrust-storage`, `postrust-audit`, `postrust-hasura-metadata`) are not
 published to crates.io. Cargo does not select a prerelease unless asked for
-it by name, and the `latest` image tags stay on 4.0.0.
+it by name, and the `latest` image tags stay on 4.0.1.
 
-It is a major release because GraphQL answers change: see **Changed**. A
-null compared with a column is refused, a column a permission presets leaves
-that role's write inputs, an array column is filtered with an array
-comparison type, and a function outside the default schema is named after its
-schema. A document converted from Hasura metadata should be converted again.
-`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0.
+It has everything in 4.0.1, and two REST changes by @thisismydesign: a CSV
+response holds PostgreSQL's own spelling of a value, and the root can serve
+PostgREST's OpenAPI document. `postrust-worker` and `postrust-proxy` are
+unchanged, at 1.4.1 and 2.1.0.
+
+### Upgrading
+
+Try it beside a 4.x server rather than in its place. Ask for it by name:
+`postrust/postrust:5.0.0-alpha.1`, or `postrust-server = "=5.0.0-alpha.1"`.
+From 4.0.0, read 4.0.1's notes as well.
+
+**REST**
+
+- **CSV values are spelled as PostgreSQL spells them**: `t` and not `true`,
+  `{x,y}` and not `["x","y"]`, `2026-01-02 03:04:05+00` and not
+  `2026-01-02T03:04:05+00:00`. Change what reads them.
+- **A `numeric` keeps its own scale in JSON**: `12.50` where it was `12.5000`.
+  The number is the same; a comparison of bytes, a snapshot or an ETag of your
+  own is not.
+- **The OpenAPI document is off.** To serve it, set `PGRST_OPENAPI_ROOT=true`;
+  read [configuration.md](docs/configuration.md#openapi) on whom it tells what.
+
+**GraphQL**
+
+- **Convert Hasura metadata again** with this release's converter. A document
+  converted earlier lacks the name of a function's session argument, and with
+  `PGRST_GRAPHQL_TRACKED_ONLY` it withholds functions it does not name.
+- **Set `allow_aggregations: true`** for a role that aggregates through a
+  relationship or a function; without it those fields are gone.
+- **A null compared with a column is refused**, so a variable a client forgets to
+  set is an error and not an empty answer. Ask with `_is_null`.
+- **A column a permission presets is not in that role's write inputs.** Stop
+  sending it.
+- **Array columns are filtered with `String_array_comparison_exp`** and its like.
+  Rename the type where a client declares a variable of it.
+- **A function outside the default schema is named after its schema**:
+  `crm_find_notes`, where it was `find_notes`.
+- **A subscription has one root field.** Split one that has two.
+- **Some refusals carry another `extensions.code`**, Hasura's. Check a client that
+  switches on it.
+
+**Tokens**
+
+- **A PEM block in `PGRST_JWT_SECRET` stops the server from starting.** Give the
+  key as a JWK or a JWKS URL.
+
+**Rust**
+
+- **`postrust_core::Error` has a new variant**, `RootMetadataDisabled`, which an
+  exhaustive `match` has to name.
+- **The published `postrust-server` has no `hasura-metadata` feature**, since the
+  crate behind it is not published. Build from this repository to read Hasura
+  metadata at start-up, or convert it with `scripts/hasura-names.py`.
 
 ### Security
 
@@ -35,9 +82,9 @@ schema. A document converted from Hasura metadata should be converted again.
   and `{_is_null: null}` as `IS NOT NULL`. On an update or a delete, no
   condition is every row the caller may write: `delete_project(where:
   {owner: null})` deleted them all. It affected every release with the
-  GraphQL API, up to 4.0.0, and stayed within what the caller's role could
+  GraphQL API, up to 4.0.1, and stayed within what the caller's role could
   already write. Each is now a `validation-failed` error, as in Hasura. A
-  A read whose whole `where` is null is unchanged: it is a read with no
+  read whose whole `where` is null is unchanged: it is a read with no
   `where`.
 - **`_not` over an `_or` with an empty member matches no row.**
   `{_not: {_or: [{}]}}` matched every row, where Hasura matches none; in a
@@ -51,7 +98,7 @@ schema. A document converted from Hasura metadata should be converted again.
   the function trusts and be answered as another user. It affected servers
   given Hasura metadata that sets `session_argument` to another name on a
   tracked function or a computed field, in every release that reads such
-  metadata, up to 4.0.0; the role's own row filter still applied to what
+  metadata, up to 4.0.1; the role's own row filter still applied to what
   came back. The document now carries the name
   (`functions["schema.fn"].session_argument`), both converters write it,
   and the argument is filled by the server and absent from the schema.
@@ -61,7 +108,7 @@ schema. A document converted from Hasura metadata should be converted again.
   open to any caller speaking as that role, without the admin secret. The
   converters warned of it and strict mode refused to start. It affected
   servers with a permission document converted from Hasura metadata using
-  the flag on those writes, up to 4.0.0.
+  the flag on those writes, up to 4.0.1.
 - **The computed field of a table a role cannot read is not a root field.**
   A function taking a table's row was recognised as that table's computed
   field only among the tables a role's schema shows, so for a role with no
@@ -81,7 +128,7 @@ schema. A document converted from Hasura metadata should be converted again.
   or certificate in `PGRST_JWT_SECRET` -- the form Hasura's `key` takes --
   was used as an HS256 secret, so anyone holding the public key could sign a
   token the server believed. It affected only servers configured that way,
-  in every release up to 4.0.0. Such a server now does not start, and says
+  in every release up to 4.0.1. Such a server now does not start, and says
   to give the key as a JWK or a JWKS URL.
 - **A reserved session variable spelled with an underscore is dropped.** An
   `x-hasura-admin_secret` header or claim was kept as a session variable
@@ -96,7 +143,7 @@ schema. A document converted from Hasura metadata should be converted again.
   with a permission document (`PGRST_GRAPHQL_METADATA` or
   `PGRST_GRAPHQL_NAMES`) in which a role could select from such a table and
   reach it by a to-many relationship or such a function, in every release
-  that has the permission layer, up to 4.0.0. The aggregates covered only rows
+  that has the permission layer, up to 4.0.1. The aggregates covered only rows
   and columns the role could already read. Those fields are now absent from
   the role's schema: a client that relied on them needs
   `allow_aggregations: true`. Ordering by a relationship's aggregate stays
@@ -109,6 +156,19 @@ schema. A document converted from Hasura metadata should be converted again.
 
 ### Added
 
+- **The OpenAPI document PostgREST serves at its root.** Swagger 2.0, one path
+  per relation and function the caller's role may use, equal to PostgREST 16.1's
+  as JSON on its own fixture schema. It names tables, columns and comments to
+  whoever asks, so it is served only with **`PGRST_OPENAPI_ROOT=true`**, in
+  either mode; PostgREST serves it unless told not to. It is then the answer to
+  `GET /` in compatibility mode, and to `GET /api` in default mode when `Accept`
+  names `application/openapi+json`. The Worker serves it too. Without the
+  setting the root answers as it did.
+- **`PGRST_OPENAPI_MODE` applies to it.** `disabled` is 404 `PGRST126` where the
+  document would have been. `ignore-privileges` lists what other roles may use
+  as well.
+- **`PGRST_OPENAPI_SECURITY_ACTIVE`** adds the JWT to the document's
+  `securityDefinitions`.
 - **GraphQL: `<table>_stream` subscriptions.** `subscription {
   event_stream(batch_size: 10, cursor: {initial_value: {id: 0}}) { id } }`
   answers with the rows past the cursor, a batch at a time, and each batch
@@ -385,6 +445,14 @@ schema. A document converted from Hasura metadata should be converted again.
 
 ### Changed
 
+- **A CSV response holds the values as PostgreSQL writes them**, which is what
+  PostgREST sends: `t` where it had `true`, `{x,y}` where it had `["x","y"]`,
+  and `2026-01-02 03:04:05+00` where it had `2026-01-02T03:04:05+00:00`.
+  PostgreSQL cannot read an array written as JSON, so a table with one could be
+  exported and not imported. A `NaN` and a `timetz` were empty. A program that
+  reads this CSV and looks for `true` has to look for `t`.
+- **A `numeric` has the decimals PostgreSQL shows** in JSON: `12.50` where it
+  was `12.5000`, and `1e20` in full where it was `1e+20`.
 - **GraphQL: a refusal carries the code Hasura gives it.** Text where a
   number belongs (`where: {id: {_eq: "one"}}`, or `"x"` for an `$id: Int!`)
   is `data-exception` with PostgreSQL's words, `invalid input syntax for type
@@ -459,6 +527,8 @@ schema. A document converted from Hasura metadata should be converted again.
 
 ### Fixed
 
+- **A function returning one value answers a CSV request in compatibility
+  mode.** The body was empty. The column is `pgrst_scalar`, as in PostgREST.
 - **GraphQL: a `numeric` keeps every digit.** `_set: {budget:
   12345678901234567890.123456789}` was stored as `12345678901234600000`: a
   number was bound as a double. And a value stored exactly was still read
@@ -606,33 +676,6 @@ column that begins with `_`.
   empty string is now `""`, as in PostgREST, and the text `NULL` is `"NULL"`: a
   `text/csv` request body reads either as null when it is not quoted. PostgREST
   leaves column names and `NULL` bare; see `docs/postgrest-conformance.md`.
-- **A CSV response holds the values as PostgreSQL writes them**, which is what
-  PostgREST sends: `t` where it had `true`, `{x,y}` where it had `["x","y"]`,
-  and `2026-01-02 03:04:05+00` where it had `2026-01-02T03:04:05+00:00`.
-  PostgreSQL cannot read an array written as JSON, so a table with one could be
-  exported and not imported. A `NaN` and a `timetz` were empty. A program that
-  reads this CSV and looks for `true` has to look for `t`.
-- **A function returning one value answers a CSV request in compatibility
-  mode.** The body was empty. The column is `pgrst_scalar`, as in PostgREST.
-- **A `numeric` has the decimals PostgreSQL shows** in JSON: `12.50` where it
-  was `12.5000`, and `1e20` in full where it was `1e+20`.
-## Unreleased
-
-### Added
-
-- **The OpenAPI document PostgREST serves at its root.** Swagger 2.0, one path
-  per relation and function the caller's role may use, equal to PostgREST 16.1's
-  as JSON on its own fixture schema. It names tables, columns and comments to
-  whoever asks, so it is served only with **`PGRST_OPENAPI_ROOT=true`**, in
-  either mode; PostgREST serves it unless told not to. It is then the answer to
-  `GET /` in compatibility mode, and to `GET /api` in default mode when `Accept`
-  names `application/openapi+json`. The Worker serves it too. Without the
-  setting the root answers as it did.
-- **`PGRST_OPENAPI_MODE` applies to it.** `disabled` is 404 `PGRST126` where the
-  document would have been. `ignore-privileges` lists what other roles may use
-  as well.
-- **`PGRST_OPENAPI_SECURITY_ACTIVE`** adds the JWT to the document's
-  `securityDefinitions`.
 
 ## 4.0.0
 
