@@ -2845,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-auth"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-core"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "async-trait",
  "bigdecimal",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-engine"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "bytes",
  "http",
@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-graphql"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "async-graphql",
  "async-graphql-axum",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-lambda"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-response"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "bytes",
  "http",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-server"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-sql"
-version = "4.0.0"
+version = "5.0.0-alpha.1"
 dependencies = [
  "bytes",
  "chrono",

@@ -3,7 +3,28 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
-## Unreleased
+## 5.0.0-alpha.1
+
+A plugin API, and what was built on it: Hasura metadata read directly, event
+and cron triggers, actions, remote schemas, a storage plugin and an audit log.
+GraphQL moves much closer to Hasura -- `_stream` subscriptions, the allowlist,
+webhook authentication, Hasura's JWT configuration, `validate_input`, and
+roles granted privileges by column -- and it closes the security findings
+listed below, which affect every release up to 4.0.0.
+
+**This is an alpha.** The plugin API (`postrust_server::Plugin`,
+`SchemaExtender`, `observe`) is new and not settled, and the plugin crates
+(`postrust-events`, `postrust-actions`, `postrust-remote-schema`,
+`postrust-storage`, `postrust-audit`, `postrust-hasura-metadata`) are not
+published to crates.io. Cargo does not select a prerelease unless asked for
+it by name, and the `latest` image tags stay on 4.0.0.
+
+It is a major release because GraphQL answers change: see **Changed**. A
+null compared with a column is refused, a column a permission presets leaves
+that role's write inputs, an array column is filtered with an array
+comparison type, and a function outside the default schema is named after its
+schema. A document converted from Hasura metadata should be converted again.
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0.
 
 ### Security
 
