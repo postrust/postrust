@@ -56,6 +56,9 @@ Nothing outside it changes.
 
 ### Fixed
 
+- **A request that comes back to the proxy is refused with 508** once it has been
+  forwarded four times, counted in the `CDN-Loop` header. A tenant whose backend
+  was its own domain could otherwise use up every connection with one request.
 - **A changed rate limit applies to clients already being counted.** Each kept the
   limit it was first seen under for as long as it kept sending.
 

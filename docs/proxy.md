@@ -368,6 +368,15 @@ above all -- is forwarded as an ordinary request with the upgrade removed, and
 a backend that accepted `h2c` would carry requests the proxy never saw, past
 every route's path and method rules.
 
+**A loop is refused with 508.** A backend can turn out to be the proxy itself,
+under any name that leads back to it, and a tenant chooses its own backends.
+Each request forwarded adds `postrust-proxy` to the `CDN-Loop` header
+([RFC 8586](https://www.rfc-editor.org/rfc/rfc8586)), and one that has been
+forwarded four times already goes no further. It is counted over every instance,
+so a loop through a load balancer ends too. A backend that is another domain on
+the same proxy still works. A route cannot add or remove the header. A server in
+the loop that drops it does hide the loop, so rate limits still matter.
+
 **`TCP_NODELAY` is set** on the accepted socket, the upgraded socket, and the
 pooled upstream connector. Without it Nagle batches small writes and adds
 latency to every small forwarded response.

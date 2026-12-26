@@ -638,6 +638,12 @@ impl ProxyService {
             return Ok(MessageHandler::bad_request(reason));
         }
 
+        // Before a backend is chosen, or anything is counted against the client.
+        let Some(passes) = MessageHandler::passes_so_far(&request) else {
+            warn!("Refusing {}{}: it is being forwarded in a loop", host, path);
+            return Ok(MessageHandler::loop_detected());
+        };
+
         // Find matching route and upstream
         let (route, upstream, server) = {
             let config = self.config.read().await;
@@ -806,6 +812,9 @@ impl ProxyService {
 
         // Apply route headers
         MessageHandler::apply_route_headers(&mut forwarded_request, &route);
+
+        // After the route's headers, which must not be able to hide a loop.
+        MessageHandler::record_pass(&mut forwarded_request, passes);
 
         // Rewrite host header
         MessageHandler::rewrite_host_header(&mut forwarded_request, &backend.address);
