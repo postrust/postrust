@@ -17,9 +17,10 @@ Run 15, over 1499 replayed cases, against PostgREST v16.1 (Postrust 3.4.0):
 | …and headers, except `Content-Range` | 99.1% | 98.9% | 99.8% |
 | Full contract | **99.1%** | 98.9% | 99.8% |
 
-That is 1486 of 1499 cases agreeing on everything compared. Of the 13 that do
-not, seven are [the OpenAPI document at `/`](#known-gaps) and six are cases the
-harness cannot score fairly: rows in an order no request asked for, one spec
+That is 1486 of 1499 cases agreeing on everything compared. Of the 13 that did
+not, seven were the OpenAPI document at `/`, which is served
+[since then](configuration.md#openapi) with `PGRST_OPENAPI_ROOT=true`, and six are cases the harness cannot
+score fairly: rows in an order no request asked for, one spec
 that needs a setting the harness does not apply, and one test PostgREST itself
 does not run.
 
@@ -133,6 +134,21 @@ so a column named `x,y` is two headers, and a text column holding `NULL` reads
 back as null. Its own answer, sent back to it as a `text/csv` body, is refused
 or changes the row. Postrust quotes both. No case in the suite has either.
 
+**The JSON of an embed in CSV.** PostgREST spells it as `jsonb` does, with a
+space after `:` and `,` and the shorter keys first. Postrust writes it as it
+writes a JSON body.
+
+**Three more things in CSV.** The values are PostgreSQL's text in both, but
+PostgREST:
+- doubles a backslash, so `\x00ff` reads back as `\\x00ff`;
+- names the columns of a function's rows in another order than it writes them,
+  where the request has no `select` or needs a column it did not select;
+- writes a `record` as one column, `(1,t)`, where Postrust has its fields;
+- writes PostgreSQL's text for a function that returns a composite type no table
+  has. Postrust does not know the fields of one, so they are written as in JSON.
+
+A name selected twice is two columns there and one here, as in JSON.
+
 **Unspecified row order.** Four cases return the same rows in a different
 order. Three requests specify no `order=`, and in the fourth two rows tie on
 the column named. SQL guarantees nothing there, so both answers are correct
@@ -144,13 +160,6 @@ token not yet valid, and none on the one that describes a token withdrawn. See
 [Authentication](authentication.md#how-the-claims-are-checked).
 
 ## Known gaps
-
-**The OpenAPI document at `/`** (7 cases). PostgREST serves a 638 KB Swagger 2.0
-document there: 428 paths, 273 definitions, 1035 parameters. Postrust serves
-OpenAPI 3.0 for its own surface under `/admin` (behind the `admin-ui` feature)
-and does not yet generate PostgREST's. Bodies compare as exact JSON, so this is
-all-or-nothing rather than something to land incrementally. `HEAD /` waits for
-it too, since its `Content-Type` names the document.
 
 **`url-use-legacy-target-names = false`** (1 case). The setting is not read,
 and a filter on `visits.` also reaches an embed aliased from `visits`.

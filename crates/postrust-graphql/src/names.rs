@@ -277,9 +277,79 @@ pub struct SelectPermission {
     /// the column permissions were written to prevent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computed_fields: Vec<String>,
+
+    /// Which of this table's root fields the role gets on the query root.
+    ///
+    /// Absent (or null) is all of them, and an empty list is none: the table
+    /// is then reached only through a relationship from another one, which is
+    /// what the key is for. It can only take away. Naming `select_aggregate`
+    /// without `allow_aggregations`, or `select_by_pk` without the whole key
+    /// readable, grants neither; Hasura refuses such a permission outright.
+    ///
+    /// A name that is not a root field stops the document being read rather
+    /// than being skipped, since a misspelling must not become a guess at
+    /// what was meant to be hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_root_fields: Option<Vec<QueryRootField>>,
+
+    /// The same for the subscription root, which is decided separately: a role
+    /// may be allowed to read a table once and not to watch it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_root_fields: Option<Vec<SubscriptionRootField>>,
+}
+
+impl SelectPermission {
+    /// Whether the role gets this root field on the query root, as far as
+    /// `query_root_fields` is concerned.
+    pub fn on_query_root(&self, root: QueryRootField) -> bool {
+        self.query_root_fields
+            .as_ref()
+            .is_none_or(|listed| listed.contains(&root))
+    }
+
+    /// Whether the role gets this root field on the subscription root, as far
+    /// as `subscription_root_fields` is concerned.
+    pub fn on_subscription_root(&self, root: SubscriptionRootField) -> bool {
+        self.subscription_root_fields
+            .as_ref()
+            .is_none_or(|listed| listed.contains(&root))
+    }
+}
+
+/// A root field a select permission may expose on the query root.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueryRootField {
+    /// The rows: `article`.
+    Select,
+    /// One row by its key: `article_by_pk`.
+    SelectByPk,
+    /// Numbers about the rows: `article_aggregate`.
+    SelectAggregate,
+}
+
+/// A root field a select permission may expose on the subscription root.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SubscriptionRootField {
+    /// The rows, live: `article`.
+    Select,
+    /// One row by its key, live: `article_by_pk`.
+    SelectByPk,
+    /// Numbers about the rows, live: `article_aggregate`.
+    SelectAggregate,
+    /// The rows from a cursor onwards, a batch at a time: `article_stream`.
+    SelectStream,
 }
 
 /// What a role may write, and what the result has to satisfy.
+///
+/// There is no `allow_upsert`, though metadata may carry one. Hasura has no
+/// such setting: `InsPerm` has no such field (checked in 1.0.0, 1.3.3 and 2.48.0),
+/// and the key is discarded when metadata is read. Whether an insert may
+/// overwrite a row is the role's *update* permission's to say, there and here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct InsertPermission {
@@ -304,6 +374,10 @@ pub struct InsertPermission {
     /// reach by naming a role.
     #[serde(default)]
     pub backend_only: bool,
+
+    /// A webhook asked whether this write may go ahead, before it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_input: Option<ValidateInput>,
 }
 
 /// Which rows a role may change, which columns of them, and what the result
@@ -329,6 +403,13 @@ pub struct UpdatePermission {
     /// asked for. Hasura's `set`, used for things like an updated-at stamp.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub set: HashMap<String, serde_json::Value>,
+    /// As an insert's: reachable only by a caller that proved it holds the
+    /// admin secret, whatever role it then claims.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backend_only: bool,
+    /// A webhook asked whether this write may go ahead, before it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_input: Option<ValidateInput>,
 }
 
 /// Which rows a role may delete.
@@ -338,6 +419,81 @@ pub struct DeletePermission {
     /// Which rows may be deleted. Null means every row the role can see.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub filter: serde_json::Value,
+    /// As an insert's: reachable only by a caller that proved it holds the
+    /// admin secret, whatever role it then claims.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backend_only: bool,
+    /// A webhook asked whether this write may go ahead, before it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate_input: Option<ValidateInput>,
+}
+
+/// A webhook that is asked whether a write may go ahead.
+///
+/// Hasura's `validate_input`, in Hasura's own shape so that metadata carries
+/// over as it is written. The request is sent before the statement: what the
+/// client asked to write, who is asking, and nothing the database has not been
+/// told yet. An answer of 400 refuses the write with the webhook's message;
+/// anything that is neither that nor a success refuses it too, since a check
+/// that could not be made is not a check that passed.
+///
+/// A key this does not know stops the document being read. The alternative is
+/// a check that silently means less than its author wrote.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ValidateInput {
+    /// How the check is reached. Only `http`, as in Hasura.
+    #[serde(rename = "type", default)]
+    pub kind: ValidateInputKind,
+    /// Where it is and how to call it.
+    pub definition: ValidateInputDefinition,
+}
+
+/// How an input check is reached.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ValidateInputKind {
+    /// A POST to a URL.
+    #[default]
+    Http,
+}
+
+/// Where an input check is and how to call it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ValidateInputDefinition {
+    /// The address. `{{NAME}}` stands for an environment variable, read when
+    /// the document is loaded and again at each call.
+    pub url: String,
+    /// Headers sent with every call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ValidateInputHeader>,
+    /// Whether the caller's own request headers go to the webhook as well.
+    /// Off unless asked for: it hands the caller's token to a third party.
+    #[serde(default)]
+    pub forward_client_headers: bool,
+    /// Seconds to wait for an answer. Absent is Hasura's ten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// One header sent to an input check: a value, or the name of an environment
+/// variable holding it, so that a secret need not be written into metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ValidateInputHeader {
+    /// The header's name.
+    pub name: String,
+    /// Its value, written out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The environment variable its value is read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_from_env: Option<String>,
 }
 
 /// The columns a permission covers.
@@ -436,6 +592,14 @@ pub struct NameOverrides {
     /// is a document saying every role is granted nothing, which is not the
     /// same as a document that never mentioned permissions.
     permissions_declared: bool,
+    /// The operations a role other than an administrator may run, where the
+    /// server enforces a list. Empty where the document has none, which
+    /// under enforcement allows nothing.
+    allowlist: crate::allowlist::Allowlist,
+    /// What the database grants the role a schema is built for. No part of the
+    /// document: set on the copy that schema is built with, and `None` on the
+    /// one that was read. See [`crate::grants`].
+    pub(crate) database: Option<std::sync::Arc<crate::grants::DatabaseGrants>>,
 }
 
 /// The document in its sectioned shape.
@@ -452,6 +616,9 @@ struct Sections {
     /// roles and nothing else.
     #[serde(default)]
     introspection_disabled_for: Vec<String>,
+    /// The documents an enforced allowlist lets through.
+    #[serde(default)]
+    allowlist: Vec<crate::allowlist::AllowedQuery>,
 }
 
 /// One relationship metadata declares, and how it is reached.
@@ -526,6 +693,15 @@ pub struct FunctionNames {
     /// a `pg_create_function_permission`.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// The argument the server fills with the caller's session, where it is
+    /// not called `hasura_session`.
+    ///
+    /// Hasura's `session_argument`, which may name any `json` argument. One
+    /// this server does not know to fill is an argument the client is asked
+    /// for, and a client that writes the session a function trusts is whoever
+    /// it says it is. It is read for a computed field's function too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_argument: Option<String>,
 }
 
 impl NameOverrides {
@@ -560,6 +736,7 @@ impl NameOverrides {
             map.contains_key("tables")
                 || map.contains_key("functions")
                 || map.contains_key("introspection_disabled_for")
+                || map.contains_key("allowlist")
         });
 
         // Read off the JSON rather than the parsed tables, where an empty
@@ -589,7 +766,7 @@ impl NameOverrides {
                         .any(|function| function.get("roles").is_some())
                 });
 
-        let (tables, functions, introspection_disabled_for) = match sectioned {
+        let (tables, functions, introspection_disabled_for, allowlist) = match sectioned {
             true => {
                 let document: Sections = serde_json::from_value(parsed)
                     .map_err(|e| format!("GraphQL names are not valid JSON: {}", e))?;
@@ -597,6 +774,7 @@ impl NameOverrides {
                     document.tables,
                     document.functions,
                     document.introspection_disabled_for,
+                    crate::allowlist::Allowlist::new(&document.allowlist)?,
                 )
             }
             false => (
@@ -604,6 +782,7 @@ impl NameOverrides {
                     .map_err(|e| format!("GraphQL names are not valid JSON: {}", e))?,
                 HashMap::new(),
                 Vec::new(),
+                crate::allowlist::Allowlist::default(),
             ),
         };
 
@@ -637,12 +816,24 @@ impl NameOverrides {
             functions,
             introspection_disabled_for,
             permissions_declared,
+            allowlist,
+            database: None,
         })
+    }
+
+    /// The operations an enforced allowlist lets through.
+    pub fn allowlist(&self) -> &crate::allowlist::Allowlist {
+        &self.allowlist
     }
 
     /// Whether any name was given at all.
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty() && self.functions.is_empty()
+    }
+
+    /// Whether the document names no table, whatever it says of functions.
+    pub fn tracks_nothing(&self) -> bool {
+        self.tables.is_empty()
     }
 
     /// Which root a function was placed on, if metadata said.
@@ -657,6 +848,22 @@ impl NameOverrides {
             .get(&format!("{}.{}", schema, function))?
             .exposed_as
             .as_deref()
+    }
+
+    /// Whether the document names this function at all: what Hasura calls a
+    /// tracked function.
+    pub fn tracks_function(&self, schema: &str, function: &str) -> bool {
+        self.functions
+            .contains_key(&format!("{}.{}", schema, function))
+    }
+
+    /// The functions whose session argument the document names, as
+    /// `(schema, function, argument)`.
+    pub fn session_arguments(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.functions.iter().filter_map(|(key, given)| {
+            let (schema, function) = key.split_once('.')?;
+            Some((schema, function, given.session_argument.as_deref()?))
+        })
     }
 
     /// Whether a role was granted this function by a function permission.
@@ -688,6 +895,13 @@ impl NameOverrides {
         self.functions.len()
     }
 
+    /// Whether the document names this table at all: what Hasura calls a
+    /// tracked table. Naming it grants nothing; it says the table is part of
+    /// the API.
+    pub fn tracks(&self, schema: &str, table: &str) -> bool {
+        self.table(schema, table).is_some()
+    }
+
     fn table(&self, schema: &str, table: &str) -> Option<&TableNames> {
         self.tables.get(&format!("{}.{}", schema, table))
     }
@@ -700,6 +914,42 @@ impl NameOverrides {
     /// decision someone wrote down.
     pub fn permissions(&self, schema: &str, table: &str, role: &str) -> Option<&RolePermissions> {
         self.table(schema, table)?.permissions.get(role)
+    }
+
+    /// Every input check the document names, with where it was written:
+    /// `public.article`, the role, and the verb.
+    pub fn input_checks(&self) -> impl Iterator<Item = (&str, &str, &'static str, &ValidateInput)> {
+        self.tables.iter().flat_map(|(table, names)| {
+            names.permissions.iter().flat_map(move |(role, granted)| {
+                [
+                    (
+                        "insert",
+                        granted
+                            .insert
+                            .as_ref()
+                            .and_then(|p| p.validate_input.as_ref()),
+                    ),
+                    (
+                        "update",
+                        granted
+                            .update
+                            .as_ref()
+                            .and_then(|p| p.validate_input.as_ref()),
+                    ),
+                    (
+                        "delete",
+                        granted
+                            .delete
+                            .as_ref()
+                            .and_then(|p| p.validate_input.as_ref()),
+                    ),
+                ]
+                .into_iter()
+                .filter_map(move |(verb, check)| {
+                    check.map(|check| (table.as_str(), role.as_str(), verb, check))
+                })
+            })
+        })
     }
 
     /// What one role was granted, across every table that grants it anything.
@@ -1298,6 +1548,47 @@ mod tests {
         assert!(error.contains("not a column set"), "unhelpful: {}", error);
     }
 
+    /// A misspelled root field is not read as "none of these" or as "all of
+    /// them": either would be a guess at what was meant to be hidden.
+    #[test]
+    fn a_root_field_that_does_not_exist_is_an_error() {
+        for keys in [
+            r#""query_root_fields": ["select_by_key"]"#,
+            // A stream is only ever a subscription, in Hasura too.
+            r#""query_root_fields": ["select_stream"]"#,
+            r#""subscription_root_fields": ["insert"]"#,
+            r#""subscription_root_fields": "select""#,
+        ] {
+            let document = format!(
+                r#"{{"tables": {{"public.a": {{"permissions":
+                     {{"user": {{"select": {{"columns": "*", {keys}}}}}}}}}}}}}"#
+            );
+            assert!(NameOverrides::parse(&document).is_err(), "{keys}");
+        }
+    }
+
+    /// An empty list and an absent one mean opposite things, so writing the
+    /// document back out must not turn one into the other.
+    #[test]
+    fn an_empty_list_of_root_fields_is_not_an_absent_one() {
+        let of = |keys: &str| -> SelectPermission {
+            serde_json::from_str(&format!(r#"{{"columns": "*"{keys}}}"#)).unwrap()
+        };
+        let none = of(r#", "query_root_fields": []"#);
+        assert!(!none.on_query_root(QueryRootField::Select));
+        assert!(none.on_subscription_root(SubscriptionRootField::Select));
+        let absent = of("");
+        assert!(absent.on_query_root(QueryRootField::Select));
+        assert_eq!(absent, of(r#", "query_root_fields": null"#));
+        for permission in [none, absent] {
+            let written = serde_json::to_string(&permission).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SelectPermission>(&written).unwrap(),
+                permission
+            );
+        }
+    }
+
     #[test]
     fn a_permission_survives_the_round_trip() {
         // The converter writes this document and the server reads it, so the
@@ -1309,9 +1600,57 @@ mod tests {
             tables: names.tables.clone(),
             functions: HashMap::new(),
             introspection_disabled_for: Vec::new(),
+            allowlist: Vec::new(),
         })
         .unwrap();
         let again = NameOverrides::parse(&written).unwrap();
         assert_eq!(again, names);
+    }
+
+    #[test]
+    fn an_input_check_is_read_in_hasuras_shape() {
+        let names = NameOverrides::parse(
+            r#"{"tables": {"public.article": {"permissions": {"user": {
+                "insert": {"columns": "*", "validate_input": {"type": "http", "definition": {
+                    "url": "http://checks/article",
+                    "headers": [{"name": "x-key", "value_from_env": "KEY"}],
+                    "forward_client_headers": true,
+                    "timeout": 5
+                }}},
+                "delete": {"filter": {}, "validate_input": null}
+            }}}}}"#,
+        )
+        .unwrap();
+        let checks: Vec<_> = names.input_checks().collect();
+        assert_eq!(checks.len(), 1);
+        let (table, role, verb, check) = checks[0];
+        assert_eq!((table, role, verb), ("public.article", "user", "insert"));
+        assert_eq!(check.definition.url, "http://checks/article");
+        assert_eq!(check.definition.timeout, Some(5));
+        assert!(check.definition.forward_client_headers);
+        assert_eq!(
+            check.definition.headers[0].value_from_env.as_deref(),
+            Some("KEY")
+        );
+    }
+
+    /// A check this server would make differently from how it was written is
+    /// not made at all: the document does not load.
+    #[test]
+    fn an_input_check_it_cannot_read_stops_the_document() {
+        for check in [
+            r#"{"type": "http"}"#,
+            r#"{"type": "grpc", "definition": {"url": "http://x"}}"#,
+            r#"{"type": "http", "definition": {"url": "http://x", "retries": 3}}"#,
+            r#"{"type": "http", "definition": {"url": "http://x"}, "when": "later"}"#,
+            r#""http://x""#,
+        ] {
+            let document = format!(
+                r#"{{"tables": {{"public.article": {{"permissions": {{"user": {{
+                    "update": {{"columns": "*", "filter": {{}}, "validate_input": {check}}}
+                }}}}}}}}}}"#
+            );
+            assert!(NameOverrides::parse(&document).is_err(), "{check}");
+        }
     }
 }

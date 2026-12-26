@@ -1,0 +1,47 @@
+"""What is already known about each difference, so that a rerun shows the new.
+
+`(cases, kind, class, why)`: a regular expression over case names, one over the
+kind of difference (see `compare` in diff.py), and one of
+
+- `bug`: Postrust is wrong;
+- `deliberate`: Postrust differs on purpose, and its documentation, its code or
+  the message it answers with says so;
+- `missing`: a feature of Hasura's that Postrust does not have;
+- `noise`: nobody could mind.
+
+The first that matches is used. An entry goes when what it is about is fixed:
+one that no longer matches anything is printed at the end of a full run.
+"""
+
+ANSWERS = "postrust-answers-what-hasura-refuses"
+REFUSES = "postrust-refuses-what-hasura-answers"
+
+KNOWN = [
+    # -- Postrust serves what Hasura does not
+    ("doc-variable-extra", ANSWERS, "noise", "a variable nothing declares is ignored"),
+    ("fn-session-default", ANSWERS, "noise",
+     "a function whose session argument has a default: Hasura's own call of it fails"),
+    ("where-enum-gt", ANSWERS, "noise", "an enum table's column can be compared for order"),
+    ("rel-computed-table-aggregate", ANSWERS, "noise",
+     "a computed field of rows has an _aggregate, under the permissions of its table"),
+
+    # -- wrong or missing answers
+    ("empty-member-", "data|tables", "deliberate",
+     "an empty member of _or is dropped rather than true: fewer rows, never more"),
+    ("blind-", REFUSES, "deliberate", "an empty where is refused where the role reads no column"),
+    ("nullish-|update-check-null", REFUSES, "deliberate", "a check that comes to null refuses the row"),
+    ("listed-scoped-to-user", ANSWERS, "deliberate",
+     "the community Hasura ignores an allowlist entry scoped to roles"),
+    ("@(chief|emp_boss|user_viewer)", REFUSES, "deliberate",
+     "a column only some parents grant is left out of an inherited role"),
+
+    # -- not there
+    ("doc-unused-fragment|doc-fragment-wrong-type", REFUSES, "deliberate",
+     "the GraphQL specification refuses the document and Hasura does not"),
+
+    # -- how a refusal is worded
+    ("insert-check-constraint", "error-code", "noise", "constraint-violation for permission-error"),
+    (".", "error-path", "noise", "a refusal points somewhere near"),
+    (".", "error-message", "noise", "the wording"),
+    (".", "number-digits", "noise", "a double's last digits"),
+]

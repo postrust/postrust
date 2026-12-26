@@ -292,7 +292,7 @@ green report.*
 | 2 | Composite-key junctions | 4–5 | **done** |
 | 3 | Junctions through views | ~2 | **done** |
 | 4 | Parser error detail | ~3 | **done** for the logic tree and for a JSON operand in `select` (3.4.0); other select errors still answer generically |
-| 5 | The OpenAPI document at `/` | 7 | open — see below |
+| 5 | The OpenAPI document at `/` | 7 | **done** (after run 15) — see below |
 | 6 | `url-use-legacy-target-names = false` | 1 | open — not configurable, and a filter on `visits.` also reaches an embed aliased from `visits` |
 
 ### 1. Ordering and filtering across an embed boundary — ~4 cases
@@ -378,46 +378,29 @@ for the three cases.
 
 ### 5. The OpenAPI document at `/` — 7 cases
 
-Still open, and the only item here that is a project rather than a change.
-What the reference actually serves, measured:
+Closed after run 15. `postrust-engine/src/openapi.rs` makes the document, and
+all seven agree: 428 paths, 273 definitions and 1035 parameters, as exact JSON.
 
-    638 KB      428 paths      273 definitions      1035 parameters
+What it took to get from close to equal, since each looked like noise in the
+diff and was not:
 
-The shape is regular, which is the argument for doing it and also the reason
-it cannot be done by halves:
+- **Which foreign key a column is said to be.** A column whose table has views
+  over it points at all of them. PostgREST takes a table before a view and then
+  the first by name; the schema cache keeps no order, so before sorting the
+  answer changed from one start to the next.
+- **A computed relationship named after a table replaces the foreign key to
+  it** (`videogames.designer_id`), here as in embedding.
+- **A foreign table may be read-only**, which `pg_relation_is_updatable` knows
+  and its grants do not (`projects_dump`).
+- **A relation with no columns has no `properties`**, rather than an empty one.
+- **A key to another schema is not mentioned.** No case has one, so the suite
+  cannot tell. Naming it would show `auth.users` to callers that schema is not
+  exposed to; `openapi_document.rs` is what guards it.
 
-- **paths** — `/`, one per table and view with a method per operation the
-  relation supports, one per function under `/rpc/`;
-- **parameters** — 11 shared (`select`, `order`, `range`, `limit`,
-  `preferCount`, …), one `rowFilter.<table>.<column>` for every column of
-  every relation, one `body.<table>` for every writable one;
-- **definitions** — one per relation, a property per column.
-
-The detail is where the work is. A column carries PostgREST's own conventions,
-not just its type:
-
-    "id": {
-      "description": "Note:\nThis is a Primary Key.<pk/>",
-      "format": "int64",
-      "type": "integer"
-    }
-
-so matching means reproducing its type-to-(type, format) mapping, its
-`<pk/>`/`<fk/>` annotations, how a column comment is folded into the
-description, which columns count as `required`, and the same again for every
-function signature.
-
-**Bodies are compared as exact JSON, so a 95%-correct generator scores zero on
-all five `GET /` cases.** The other two are `HEAD /`, whose `Content-Type`
-(`application/openapi+json`) waits for the document: claiming the type for the
-directory served today would be wrong. The 406 refusals beside them were
-cheap, and closed in 3.4.0. There is no partial credit to collect and no way to land it
-incrementally against this measurement — which is why it belongs in its own
-change, with its own tests, rather than being started here and left half-built.
-
-The admin surface already emits OpenAPI 3.0 through `utoipa`
-(`postrust-server/src/admin.rs`). It is not a starting point: it describes the
-admin endpoints, and PostgREST emits Swagger 2.0 describing the data API.
+The document names the address it is served from, so the harness gives both
+servers the same `PGRST_OPENAPI_SERVER_PROXY_URI`. `info.version` is
+PostgREST's: `POSTGREST_VERSION` in that file goes up with the version measured
+against here.
 
 ## Part 4 — a note on where bugs hide
 

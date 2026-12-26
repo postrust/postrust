@@ -1,0 +1,36 @@
+# From hasura/graphql-engine, Apache License 2.0, unchanged but for this comment:
+# server/tests-py/queries/graphql_mutation/insert/permissions/inherited_roles/setup.yaml
+type: bulk
+args:
+
+- type: pg_track_table
+  args:
+    table: authors
+
+- type: pg_create_insert_permission
+  args:
+    table: authors
+    role: user
+    permission:
+      set:
+        id: X-Hasura-User-Id
+      check: {}
+      columns: '*'
+
+# same permission as `user` role
+- type: pg_create_insert_permission
+  args:
+    table: authors
+    role: user1
+    permission:
+      set:
+        id: X-Hasura-User-Id
+      check: {}
+      columns: '*'
+
+- type: add_inherited_role
+  args:
+    role_name: inherited_user
+    role_set:
+      - user
+      - user1

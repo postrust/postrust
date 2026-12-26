@@ -274,6 +274,10 @@ pub enum Error {
     #[error("Invalid path specified in request URL")]
     InvalidResourcePath,
 
+    /// The OpenAPI document was asked for while `openapi-mode` is `disabled`.
+    #[error("Root endpoint metadata is disabled")]
+    RootMetadataDisabled,
+
     /// A `PUT` whose filters do not name exactly one row by its key.
     ///
     /// `PUT` writes the row the URL names, so the URL has to name exactly one:
@@ -444,7 +448,7 @@ impl Error {
             | Self::NotSingular { .. }
             | Self::InvalidMediaType(_) => StatusCode::NOT_ACCEPTABLE,
 
-            Self::InvalidResourcePath => StatusCode::NOT_FOUND,
+            Self::InvalidResourcePath | Self::RootMetadataDisabled => StatusCode::NOT_FOUND,
 
             // A range the server cannot satisfy, which is what 416 is for --
             // a negative limit asks for a window that does not exist rather
@@ -506,6 +510,7 @@ impl Error {
             Self::NotAnEmbeddedResource(_) => "PGRST108",
             Self::NotSingular { .. } => "PGRST116",
             Self::InvalidResourcePath => "PGRST125",
+            Self::RootMetadataDisabled => "PGRST126",
             Self::InvalidPutFilters => "PGRST105",
             Self::PutLimitNotAllowed => "PGRST114",
             Self::PutMatchingPk => "PGRST115",
@@ -636,6 +641,15 @@ impl Error {
     /// Get a hint for resolving the error.
     pub fn hint(&self) -> Option<String> {
         match self {
+            // The usual cause where the role does hold something: privileges
+            // granted by column, and a request that asked for the whole row
+            // by naming none. It is advice about the request, and says
+            // nothing of what the table has.
+            Self::Database(db) if db.is_ungranted_relation() => Some(
+                "If the role holds only some columns, name the ones it may read in 'select', \
+                 and send 'Prefer: return=minimal' with a write whose row it may not read."
+                    .into(),
+            ),
             Self::NotAnEmbeddedResource(name) => Some(format!(
                 "Verify that '{}' is included in the 'select' query parameter.",
                 name
@@ -1006,7 +1020,7 @@ impl DatabaseError {
             },
             // Invalid parameter value, which is also how PostgreSQL reports a
             // `SET ROLE` to a role that does not exist.
-            "22023" => match message.starts_with("role") && message.ends_with("does not exist") {
+            "22023" => match self.is_missing_role() {
                 true => StatusCode::UNAUTHORIZED,
                 false => StatusCode::BAD_REQUEST,
             },
@@ -1075,8 +1089,44 @@ impl DatabaseError {
         }
     }
 
+    /// Whether the database refused this for want of a privilege.
+    pub fn is_missing_grant(&self) -> bool {
+        self.code == "42501"
+    }
+
+    /// Whether the privilege wanted was one on a table, a view or their
+    /// columns, which is the refusal that naming fewer columns can get past.
+    /// The same SQLSTATE is a row a policy turned away, a function that may
+    /// not be executed and a schema that may not be used, and none of those
+    /// is helped by it. Read from the message, as the others here are.
+    pub fn is_ungranted_relation(&self) -> bool {
+        self.is_missing_grant()
+            && ["table", "view", "materialized view", "foreign table"]
+                .iter()
+                .any(|kind| {
+                    self.message
+                        .strip_prefix("permission denied for ")
+                        .and_then(|rest| rest.strip_prefix(kind))
+                        .is_some_and(|rest| rest.starts_with(' '))
+                })
+    }
+
+    /// Whether this is a request made as a role the database has none of: a
+    /// token whose role claim names one. Read from the message, as the
+    /// unwritable view is, since `22023` is any invalid parameter value.
+    pub fn is_missing_role(&self) -> bool {
+        self.code == "22023"
+            && self.message.starts_with("role")
+            && self.message.ends_with("does not exist")
+    }
+
     /// Get error code for API response.
     pub fn code(&self) -> &'static str {
+        // The caller's credential is what is wrong, and a 401 that called
+        // itself a generic database error would send them looking elsewhere.
+        if self.is_missing_role() {
+            return "PGRST505";
+        }
         if self.is_unwritable_view() {
             // PostgREST's code for a verb the resource does not support.
             return "PGRST117";

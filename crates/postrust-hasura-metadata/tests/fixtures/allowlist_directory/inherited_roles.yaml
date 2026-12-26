@@ -1,0 +1,5 @@
+- role_name: manager
+  role_set:
+    - editor
+    - user
+    - caller

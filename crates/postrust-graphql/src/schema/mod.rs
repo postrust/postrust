@@ -58,6 +58,14 @@ pub struct SchemaConfig {
     pub enable_federation: bool,
     /// Namespace applied to generated table types and root fields.
     pub type_prefix: Option<String>,
+    /// Whether the schema nobody's permissions narrow is reduced to the
+    /// tables [`names`](Self::names) mentions, as Hasura serves only what it
+    /// tracks. Off by default: every table of the exposed schemas is served
+    /// to an administrator. See [`crate::role::tracked`].
+    pub tracked_only: bool,
+    /// Root fields added by something other than the database. Empty by
+    /// default. See [`crate::extension`] for what one may and may not do.
+    pub extensions: crate::extension::Extensions,
 
     /// Whose schema this is.
     ///
@@ -80,6 +88,8 @@ impl Default for SchemaConfig {
             max_rows: None,
             enable_federation: false,
             type_prefix: None,
+            tracked_only: false,
+            extensions: crate::extension::Extensions::default(),
             role: None,
         }
     }
@@ -283,6 +293,53 @@ fn type_name_of(rendered: &str) -> (Option<String>, String) {
     (schema, name.trim_matches('"').to_string())
 }
 
+/// Take out of `view` the functions that take a row of a table `view` has
+/// lost.
+///
+/// A function taking a table's row is that table's computed field. Which
+/// functions those are was asked of the tables a schema shows, so to a role
+/// that cannot read `account`, `account_open_tasks(account_row account)` was
+/// a function like any other and was served as a root field -- one whose
+/// argument is a row the client writes out itself.
+pub(crate) fn without_functions_of_hidden_tables(full: &SchemaCache, view: &mut SchemaCache) {
+    let hidden: std::collections::HashSet<&str> = full
+        .tables
+        .iter()
+        .filter(|(key, _)| !view.tables.contains_key(key))
+        .map(|(_, table)| table.name.as_str())
+        .collect();
+    if hidden.is_empty() {
+        return;
+    }
+    // By name alone, as the catalogue gives a row type; a table of that name
+    // that is still shown keeps what is its own.
+    let shown: std::collections::HashSet<&str> = view
+        .tables
+        .values()
+        .map(|table| table.name.as_str())
+        .collect();
+    let takes_hidden_row = |routine: &postrust_core::schema_cache::Routine| {
+        routine.params.iter().any(|param| {
+            let (_, named) = type_name_of(&param.param_type);
+            hidden.contains(named.as_str()) && !shown.contains(named.as_str())
+        })
+    };
+    let gone: Vec<_> = view
+        .routines
+        .iter()
+        .filter(|(_, overloads)| overloads.iter().any(takes_hidden_row))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in gone {
+        if let Some(overloads) = view.routines.get_mut(&key) {
+            overloads.retain(|routine| !takes_hidden_row(routine));
+            if overloads.is_empty() {
+                view.routines.remove(&key);
+            }
+        }
+    }
+}
+
 /// Base name used to derive a table's GraphQL type and field names.
 ///
 /// Tables in the default schema keep their bare name, so a single-schema
@@ -385,6 +442,15 @@ pub struct FunctionField {
     pub session_argument: Option<String>,
     /// Whether it may write, and so belongs on the mutation root.
     pub volatile: bool,
+    /// Whether `<name>_aggregate` is built beside it.
+    ///
+    /// The rows are the returned table's, so whether they may be counted is
+    /// that table's select permission to say, by `allow_aggregations`.
+    pub aggregates: bool,
+    /// Whether the function answers with one row rather than a set of them:
+    /// `RETURNS project`, not `RETURNS SETOF project`. The field is then that
+    /// row or null, not a list.
+    pub one: bool,
     /// Description from the function's comment.
     pub description: Option<String>,
 }
@@ -729,11 +795,78 @@ pub(crate) fn computed_caller_arguments(
 
 /// Whether a parameter is the one Hasura fills from the session.
 ///
-/// Recognised by name and type, which is the only thing the database records:
-/// Hasura writes `session_argument: hasura_session` into metadata, and every
-/// function that has one calls it that.
-fn is_session_argument(param: &postrust_core::schema_cache::RoutineParam) -> bool {
-    param.name == "hasura_session" && matches!(param.param_type.as_str(), "json" | "jsonb")
+/// The one metadata names (see [`with_session_arguments`]), or one
+/// recognised by Hasura's usual name and type where metadata says nothing --
+/// which is all the database records.
+pub(crate) fn is_session_argument(param: &postrust_core::schema_cache::RoutineParam) -> bool {
+    param.session
+        || (param.name == "hasura_session" && matches!(param.param_type.as_str(), "json" | "jsonb"))
+}
+
+/// The cache with the session arguments the document names marked as such.
+///
+/// Hasura's `session_argument` may name any argument. Only `hasura_session`
+/// was known, so `claims json` on a function that trusts it was an argument
+/// like any other: asked of the client, who could write there that it was
+/// anyone at all, and withheld from the caller who left it to the server.
+///
+/// One the function does not have, or that cannot hold a session, is said
+/// and left: the function is then served as the catalogue describes it.
+pub(crate) fn with_session_arguments(
+    cache: std::sync::Arc<SchemaCache>,
+    names: &crate::names::NameOverrides,
+) -> std::sync::Arc<SchemaCache> {
+    if names.session_arguments().next().is_none() {
+        return cache;
+    }
+    let mut marked = (*cache).clone();
+    for (schema, function, argument) in names.session_arguments() {
+        let key = QualifiedIdentifier::new(schema, function);
+        let mut found = false;
+        for routine in marked.routines.get_mut(&key).into_iter().flatten() {
+            for param in &mut routine.params {
+                if param.name != argument {
+                    continue;
+                }
+                if matches!(param.param_type.as_str(), "json" | "jsonb") {
+                    param.session = true;
+                    found = true;
+                } else {
+                    tracing::warn!(
+                        "GraphQL: {schema}.{function} is given \"{argument}\" as its session \
+                         argument, which is {} and cannot hold a session; it is left to the client",
+                        param.param_type
+                    );
+                    found = true;
+                }
+            }
+        }
+        // A computed column keeps its own note of the argument, taken from
+        // the catalogue, which knows only the usual name. Without this the
+        // argument was withheld from the client and filled by nobody:
+        // "function account_relation(record) does not exist".
+        let marked_one = marked.routines.get(&key).is_some_and(|overloads| {
+            overloads
+                .iter()
+                .any(|routine| routine.params.iter().any(|param| param.session))
+        });
+        if marked_one {
+            for table in marked.tables.values_mut() {
+                for computed in table.computed_columns.values_mut() {
+                    if computed.function == key && computed.session_argument.is_none() {
+                        computed.session_argument = Some(argument.to_string());
+                    }
+                }
+            }
+        }
+        if !found && marked.routines.contains_key(&key) {
+            tracing::warn!(
+                "GraphQL: {schema}.{function} is given \"{argument}\" as its session argument \
+                 and has no argument of that name"
+            );
+        }
+    }
+    std::sync::Arc::new(marked)
 }
 
 impl GeneratedSchema {
@@ -781,6 +914,32 @@ impl GeneratedSchema {
     }
 }
 
+/// Which operation roots a generated field is put on.
+///
+/// The query root and the subscription root are built from one list of fields,
+/// and a select permission may withhold a field from either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RootExposure {
+    /// Whether it is on the query root.
+    pub query: bool,
+    /// Whether it is on the subscription root.
+    pub subscription: bool,
+}
+
+impl RootExposure {
+    /// On both, which is what a permission that says nothing leaves.
+    pub const ALL: Self = Self {
+        query: true,
+        subscription: true,
+    };
+
+    /// Whether it is on either.
+    pub fn any(self) -> bool {
+        self.query || self.subscription
+    }
+}
+
 /// A query field for a table (e.g., users, userByPk).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -818,6 +977,12 @@ pub struct QueryField {
     /// The description given to that aggregate root, if one was. `Some("")`
     /// means metadata said it has none.
     pub aggregate_description: Option<String>,
+    /// The name of this table's `_stream` subscription root, where it has
+    /// one: a list root this role reads rows of, not left off the
+    /// subscription root by `subscription_root_fields`. Named after the table
+    /// as the schema calls it, not after the `select` root: `Person_stream`
+    /// beside `people`, as in Hasura.
+    pub stream_name: Option<String>,
     /// Whether the aggregate root is built at all.
     ///
     /// The one thing a role's view of the schema cache cannot say. Dropping a
@@ -836,6 +1001,16 @@ pub struct QueryField {
     /// type to hang a list root on. The field is still carried so that the
     /// aggregate root beside it is built.
     pub rows: bool,
+    /// Which roots this field is on, by the role's `query_root_fields` and
+    /// `subscription_root_fields`.
+    ///
+    /// Separate from `rows`, which says the table has a row type at all: a
+    /// field withheld from both roots leaves the type behind for the
+    /// relationships that point at it.
+    pub exposed: RootExposure,
+    /// The same for the aggregate root beside it, which a permission lists on
+    /// its own. Means nothing where `aggregates` is false.
+    pub aggregate_exposed: RootExposure,
 }
 
 impl QueryField {
@@ -871,8 +1046,11 @@ impl QueryField {
             description: Some(format!("fetch data from the table: \"{}\"", table.name)),
             aggregate_name: None,
             aggregate_description: None,
+            stream_name: None,
             aggregates: true,
             rows: true,
+            exposed: RootExposure::ALL,
+            aggregate_exposed: RootExposure::ALL,
         }
     }
 
@@ -919,8 +1097,11 @@ impl QueryField {
             )),
             aggregate_name: None,
             aggregate_description: None,
+            stream_name: None,
             aggregates: true,
             rows: true,
+            exposed: RootExposure::ALL,
+            aggregate_exposed: RootExposure::ALL,
         })
     }
 }
@@ -1241,6 +1422,23 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         type_names.insert(key, type_name);
     }
 
+    // Whether this role may aggregate the rows of a table, however it reaches
+    // them. Asked here for the table's own root, for every relationship to it
+    // and for every function returning its rows, so that the three cannot
+    // disagree. The unrestricted schema aggregates whatever the database will.
+    //
+    // `count(*)` names no column and still needs SELECT on one, so a table the
+    // database lets this role read nothing of is not one it may count.
+    let may_aggregate =
+        |schema: &str, table: &str| {
+            config.role.as_deref().is_none_or(|role| {
+                crate::role::allows_aggregations(&config.names, schema, table, role)
+            }) && config
+                .names
+                .listed_columns(schema, table)
+                .is_none_or(|columns| !columns.is_empty())
+        };
+
     // The tables this role may read. Needed after the loop, by
     // anything that would answer with a row of one.
     let mut readable_tables: HashSet<QualifiedIdentifier> = HashSet::new();
@@ -1271,15 +1469,20 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // Asked of the permission rather than of the fields, because the
         // fields are not split into the readable and the writable half until
         // every rewrite below has been applied to both.
-        let readable = config.role.as_deref().is_none_or(|role| {
-            config
-                .names
-                .permissions(&table.schema, &table.name, role)
-                .is_none_or(|granted| crate::role::reads_anything(granted, table))
-        });
+        let role = config.role.as_deref();
+        let readable = crate::grants::reads_anything(&config.names, role, table);
         if readable {
             readable_tables.insert(table.qualified_identifier());
         }
+        // Whether a row can be addressed by its key: `WHERE id = 1` reads `id`
+        // whatever is done with the row, so a key this role may only write is
+        // no way to find one -- and answering whether it is there would be
+        // reading it.
+        let key_readable = has_whole_key(table)
+            && table
+                .pk_cols
+                .iter()
+                .all(|column| crate::grants::reads_column(&config.names, role, table, column));
         // What each computed field takes from the caller. Read from the
         // routine, for the reason `caller_arguments` gives.
         for field in &mut obj_type.fields {
@@ -1326,29 +1529,56 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             .names
             .root_comment(&table.schema, &table.name, "select_aggregate")
             .map(str::to_string);
-        // Whether this role may count what it can read. Only asked where a
-        // role is building its own schema; the unrestricted one aggregates
-        // whatever the database will.
-        if let Some(role) = &config.role {
-            list.aggregates =
-                crate::role::allows_aggregations(&config.names, &table.schema, &table.name, role);
-        }
+        // Whether this role may count what it can read.
+        list.aggregates = may_aggregate(&table.schema, &table.name);
+        // Which of the three the permission leaves on each root. A field left
+        // on neither is kept in the list all the same: its name stays taken,
+        // so a function that shares it does not appear in its place for the
+        // one role the table was hidden from.
+        use crate::names::{QueryRootField, SubscriptionRootField};
+        let exposed = |query, subscription| match config.role.as_deref() {
+            None => RootExposure::ALL,
+            Some(role) => crate::role::exposed_on(
+                &config.names,
+                &table.schema,
+                &table.name,
+                role,
+                query,
+                subscription,
+            ),
+        };
+        list.exposed = exposed(QueryRootField::Select, SubscriptionRootField::Select);
+        list.aggregate_exposed = exposed(
+            QueryRootField::SelectAggregate,
+            SubscriptionRootField::SelectAggregate,
+        );
+        let by_pk_exposed = exposed(
+            QueryRootField::SelectByPk,
+            SubscriptionRootField::SelectByPk,
+        );
         // A table with no readable field still gets its list entry when the
         // role may count it: the aggregate root is built beside that entry
         // rather than being one of its own, and `rows` is what says the list
         // root itself is not there. By key there is nothing to answer with at
         // all.
         list.rows = readable;
+        list.stream_name = (readable
+            && exposed(QueryRootField::Select, SubscriptionRootField::SelectStream).subscription)
+            .then(|| config.root_field_name(&format!("{}_stream", base_name)));
         if readable || list.aggregates {
             query_fields.push(list);
         }
-        if readable {
+        // A view has no key of its own: the one worked out for it from its
+        // tables is not a field where Hasura's metadata says what is served.
+        let keyed = !(config.tracked_only && table.is_view);
+        if readable && key_readable && keyed {
             if let Some(mut by_pk) =
                 QueryField::by_pk_typed(table, &base_name, &type_name, &local_type_name)
             {
                 by_pk.name = format!("{}_by_pk", base_name);
                 rename(&mut by_pk, "select_by_pk");
                 by_pk.name = config.root_field_name(&by_pk.name);
+                by_pk.exposed = by_pk_exposed;
                 query_fields.push(by_pk);
             }
         }
@@ -1379,6 +1609,14 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                         MutationType::InsertOne
                             | MutationType::UpdateByPk
                             | MutationType::DeleteByPk
+                    )
+                });
+            }
+            if !key_readable {
+                fields.retain(|field| {
+                    !matches!(
+                        field.mutation_type,
+                        MutationType::UpdateByPk | MutationType::DeleteByPk
                     )
                 });
             }
@@ -1416,7 +1654,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // what the table has; otherwise reflection offers one per foreign
         // key, which is what a document saying nothing about a table has
         // always meant. See `TableNames::declared_relationships`.
-        let rels = match config
+        let mut rels = match config
             .names
             .declared_relationships(&table.schema, &table.name)
         {
@@ -1439,11 +1677,38 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             ),
         };
 
+        // A table no grant lets this role read has no type to answer with, and
+        // a join on a column it cannot read is one the database refuses. A
+        // permission document's own part in this was played when the cache was
+        // reduced, where a mapping onto a table it withholds finds no table.
+        if config.names.is_granted() {
+            rels.retain(|rel| {
+                config.names.database_joins(&rel.relationship)
+                    && schema_cache
+                        .get_table(rel.relationship.foreign_table())
+                        .is_some_and(|target| {
+                            crate::grants::reads_anything(&config.names, role, target)
+                        })
+            });
+        }
+
+        // The permission that decides is the one on the far side: it is those
+        // rows being counted.
+        for rel in &mut rels {
+            let target = rel.relationship.foreign_table();
+            rel.aggregates = may_aggregate(&target.schema, &target.name);
+        }
+
         if !rels.is_empty() {
             relationship_fields.insert(type_name.clone(), rels);
         }
 
-        if config.enable_federation && readable && has_whole_key(table) {
+        // `_entities` reads a row by its key from the query root, so it goes
+        // where `select_by_pk` goes. Stricter than Hasura, which resolves an
+        // entity whatever `query_root_fields` says -- but there a table is an
+        // entity only where its own metadata makes it one, and here federation
+        // is one switch for every table, so nobody decided it for this one.
+        if config.enable_federation && readable && by_pk_exposed.query && key_readable {
             let key_fields: Vec<String> = obj_type
                 .fields
                 .iter()
@@ -1606,12 +1871,10 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
         // write inputs are built from this list, and leaving it as it was when
         // the type was first made would leave it behind every rewrite since.
         object.writable_fields = object.fields.clone();
-        if let Some(role) = &config.role {
+        let role = config.role.as_deref();
+        if role.is_some() || config.names.is_granted() {
             let (schema_name, table_name) =
                 (object.table.schema.clone(), object.table.name.clone());
-            let Some(granted) = config.names.permissions(&schema_name, &table_name, role) else {
-                continue;
-            };
             let table = object.table.clone();
             object.fields.retain(|field| {
                 let column = config
@@ -1622,10 +1885,7 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                     // A computed field rather than a column, and those were
                     // reduced to the granted ones with the cache.
                     None => true,
-                    Some(_) => granted
-                        .select
-                        .as_ref()
-                        .is_some_and(|select| select.columns.allows(column)),
+                    Some(_) => crate::grants::reads_column(&config.names, role, &table, column),
                 }
             });
         }
@@ -1641,13 +1901,33 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             if !config.is_schema_exposed(&routine.schema) || routine.is_procedure {
                 continue;
             }
-            let postrust_core::schema_cache::RetType::SetOf(returned) = &routine.return_type else {
+            // Where only what the metadata names is served, that goes for a
+            // function as for a table, and for a role as for an
+            // administrator: a role's permission to call one is inferred from
+            // the rows it returns, so nothing else would keep a function
+            // Hasura never tracked from being a field of every role that
+            // reads its table.
+            if config.tracked_only && !config.names.tracks_function(&routine.schema, &routine.name)
+            {
                 continue;
+            }
+            // Rows of a table, or one row of one: `RETURNS project` is a
+            // function Hasura tracks too, and answers with that row or null.
+            let (returned, one) = match &routine.return_type {
+                postrust_core::schema_cache::RetType::SetOf(returned) => (returned, false),
+                postrust_core::schema_cache::RetType::Single(returned)
+                    if routine.returns_composite =>
+                {
+                    (returned, true)
+                }
+                _ => continue,
             };
             // A function taking a table's row is that table's computed field,
             // not a root field: `fetch_articles(author_row author)` is asked
             // of an author, and a row type is not something a client can send
             // as an argument. It is already exposed where it belongs.
+            // The functions of a table this schema does not show were taken
+            // out with it: see [`without_functions_of_hidden_tables`].
             if routine.params.iter().any(|param| {
                 let (_, named) = type_name_of(&param.param_type);
                 base_names.keys().any(|(_, table)| table == &named)
@@ -1722,8 +2002,19 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                 }
             }
 
+            // A function that writes is called once, by the mutation that
+            // names it. An aggregate of one would be a second way to call it,
+            // and Hasura has none.
+            let aggregates = !volatile && may_aggregate(target_schema, target_table);
             function_fields.push(FunctionField {
-                name: config.root_field_name(&routine.name),
+                // Named as a table is: bare in the default schema, and after
+                // its schema anywhere else. `crm.find_notes` is
+                // `crm_find_notes` in Hasura, and under its bare name it took
+                // the field of a `public.find_notes` beside it.
+                name: config.root_field_name(&match routine.schema == config.default_schema() {
+                    true => routine.name.clone(),
+                    false => format!("{}_{}", routine.schema, routine.name),
+                }),
                 schema_name: routine.schema.clone(),
                 function_name: routine.name.clone(),
                 returns: return_type.clone(),
@@ -1742,6 +2033,8 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                     .find(|param| is_session_argument(param))
                     .map(|param| param.name.clone()),
                 volatile,
+                aggregates,
+                one,
                 description: routine.description.clone(),
             });
         }
@@ -1891,6 +2184,7 @@ mod tests {
             media_handlers: HashMap::new(),
             pg_version: 150000,
             representations: Default::default(),
+            privileges: Default::default(),
         }
     }
 
@@ -1975,6 +2269,7 @@ mod tests {
                     type_max_length: (*ptype).into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 })
                 .collect(),
             return_type: RetType::SetOf("users".into()),

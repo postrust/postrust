@@ -3,11 +3,13 @@
 //! This module provides functionality to discover and cache database schema
 //! metadata including tables, columns, relationships, and functions.
 
+mod privileges;
 mod queries;
 mod relationship;
 mod routine;
 mod table;
 
+pub use privileges::{ColumnGrant, Privileges, RolePrivileges, TableGrant};
 pub use relationship::{
     Cardinality, Junction, MediaHandler, MediaHandlerMap, Relationship, RelationshipsMap,
 };
@@ -55,6 +57,14 @@ pub struct SchemaCache {
     /// written on the wire and how one written by a client is read back.
     #[serde(with = "pairs")]
     pub representations: std::collections::HashMap<(String, String), String>,
+    /// What each role the connection can become may do with each table and
+    /// column. Shared, because the cache is cloned per request and this does
+    /// not change between loads.
+    ///
+    /// A snapshot written before this existed reads as granting nothing, so
+    /// what depends on it is withheld until the cache is loaded again.
+    #[serde(with = "privileges::shared", default)]
+    pub privileges: Arc<Privileges>,
 }
 
 /// A map written as a list of `[key, value]` pairs, for keys a JSON object
@@ -135,6 +145,14 @@ impl SchemaCache {
 
         let failed = |e: crate::db::DbError| Error::SchemaCacheLoadFailed(e.to_string());
         let mut tx = db.begin().await.map_err(failed)?;
+
+        // One snapshot for every query below. Read committed gives each
+        // statement its own, so a table created or dropped meanwhile was in
+        // one answer and not in the next: a table without its columns, or a
+        // relationship to a table that is not there.
+        tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &[])
+            .await
+            .map_err(failed)?;
 
         // Get PostgreSQL version
         let pg_version = queries::get_pg_version(&mut tx).await?;
@@ -232,6 +250,11 @@ impl SchemaCache {
         let representations = queries::load_representations(&mut tx).await?;
         info!("Loaded {} data representations", representations.len());
 
+        // Over the schemas relationships were read from, not the exposed ones
+        // alone: a junction may live in one that is hidden, and following the
+        // relationship reads it.
+        let privileges = queries::load_privileges(&mut tx, &relationship_schemas).await?;
+
         tx.commit().await.map_err(failed)?;
 
         Ok(Self {
@@ -242,6 +265,7 @@ impl SchemaCache {
             pg_version,
             media_handlers,
             representations,
+            privileges: Arc::new(privileges),
         })
     }
 
@@ -1406,6 +1430,7 @@ mod key_and_hint_tests {
             pg_version: 160000,
             media_handlers: Default::default(),
             representations: Default::default(),
+            privileges: Default::default(),
         }
     }
 

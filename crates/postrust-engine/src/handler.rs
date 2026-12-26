@@ -1,6 +1,7 @@
 //! Request handling: from an HTTP request to the response the REST API gives
 //! it, with no web framework in between.
 
+use crate::openapi::Description;
 use crate::state::State;
 use bytes::Bytes;
 use http::{Response, StatusCode};
@@ -424,7 +425,8 @@ fn embed_span(
 /// `db.operation.name` and `db.collection.name` rather than the older
 /// `db.operation` and `db.sql.table`: the current conventions, and the names
 /// an exporter added later will expect. A plan that never reaches the
-/// database -- `OPTIONS`, the OpenAPI document -- gets no span.
+/// database -- `OPTIONS` -- gets no span, and the OpenAPI document, which is
+/// not a plan's, opens its own.
 ///
 /// `db.query.text` is declared empty and filled in by `execute_plan` only when
 /// `otel_db_statement` asks for it.
@@ -626,7 +628,17 @@ pub fn authorization(headers: &http::HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
 }
 
-/// Who a request is, from its `Authorization` header.
+/// A request's headers as `postrust_auth` takes them. Bytes, so that one
+/// cookie that is not ASCII does not take the rest of its header with it.
+pub fn header_pairs(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect()
+}
+
+/// Who a request is, from the token it carries: in `Authorization`, or where
+/// a Hasura JWT secret says.
 ///
 /// The one place a request is authenticated: REST calls this, and so does a
 /// host's own route that wants its caller to be who REST would say it is --
@@ -649,21 +661,36 @@ pub async fn authenticate<S: State>(
     state: &S,
     headers: &http::HeaderMap,
 ) -> Result<postrust_auth::AuthResult, postrust_core::Error> {
-    let header = authorization(headers);
-    postrust_auth::ensure_keys(header, state.jwt_config()).await;
+    let pairs = header_pairs(headers);
+    postrust_auth::ensure_keys_for(&pairs, state.jwt_config()).await;
     let auth_span = debug_span!("auth", role = Empty, "jwt.cache" = Empty);
     let auth_result = auth_span
         .in_scope(|| match state.jwt_cache() {
             Some(cache) => {
-                let (result, outcome) = cache.authenticate_with_outcome(header, state.jwt_config());
+                let (result, outcome) =
+                    cache.authenticate_request_with_outcome(&pairs, state.jwt_config());
                 auth_span.record("jwt.cache", outcome.as_str());
                 result
             }
-            None => postrust_auth::authenticate(header, state.jwt_config()),
+            None => postrust_auth::authenticate_request(&pairs, state.jwt_config()),
         })
-        .map_err(jwt_error)?;
+        .map_err(auth_failure)?;
     auth_span.record("role", auth_result.role.as_str());
     Ok(auth_result)
+}
+
+/// [`jwt_error`], for the refusals it has no variant for. A token that
+/// verified and claims the wrong thing is PGRST303, as any such token is, and
+/// one that is not a token this server takes is PGRST301.
+fn auth_failure(failure: postrust_auth::AuthFailure) -> postrust_core::Error {
+    use postrust_auth::AuthFailure;
+
+    match failure {
+        AuthFailure::Jwt(error) => jwt_error(error),
+        AuthFailure::HasuraClaims(error) => postrust_core::Error::JwtClaim(error.message),
+        AuthFailure::TokenType => postrust_core::Error::JwtClaim(failure.to_string()),
+        other => postrust_core::Error::InvalidJwt(other.to_string()),
+    }
 }
 
 /// Classify a JWT failure the way PostgREST reports it.
@@ -953,6 +980,21 @@ async fn execute_plan<'s, S: State>(
                 adjusted
             };
 
+            // CSV has no types to carry a value in, only text, and the text
+            // PostgREST writes is PostgreSQL's own: `t`, `{x,y}`, `12.50`.
+            // So the query leaves every column in its own type, and is wrapped
+            // below in one that writes them out -- see `write_as_text`.
+            let as_csv = negotiated_media == Some(postrust_core::api_request::MediaType::TextCsv)
+                && media_handler.is_none()
+                && declared_media_type(db_plan, api_request).is_none()
+                && (!is_mutation(db_plan) || wants_representation(api_request));
+            let mut db_plan = db_plan.clone();
+            let csv_columns = match as_csv {
+                true => native_columns(&mut db_plan),
+                false => None,
+            };
+            let db_plan = &db_plan;
+
             // Build SQL
             let query = postrust_core::query::build_query(&ActionPlan::Db(db_plan.clone()))?;
 
@@ -1001,6 +1043,7 @@ async fn execute_plan<'s, S: State>(
                     Some(_) => postrust_core::EmbedRendering::Normalised,
                     None => postrust_core::EmbedRendering::Verbatim,
                 },
+                spread_as_text: csv_columns.is_some(),
             };
 
             // The single-query form cannot express a spread, whose columns have
@@ -1212,6 +1255,7 @@ async fn execute_plan<'s, S: State>(
             // rather than a plain JSON body: the client asked for features,
             // and a list of objects with no geometry is not features.
             let wants_geojson = media_handler.is_none()
+                && !as_csv
                 && api_request
                     .accept_media_types
                     .iter()
@@ -1263,6 +1307,10 @@ async fn execute_plan<'s, S: State>(
                 debug!("Rendering {} via {}", media_type, aggregate);
             }
 
+            if let Some(columns) = csv_columns {
+                sql = write_as_text(&sql, &columns, &embed_level.expressions);
+            }
+
             // Onto the `db.query` span this runs in; see `db_span`.
             if state.config().otel_db_statement {
                 tracing::Span::current().record("db.query.text", sql.as_str());
@@ -1270,71 +1318,10 @@ async fn execute_plan<'s, S: State>(
             debug!("Executing SQL: {}", sql);
             debug!("With {} parameters", params.len());
 
-            // Everything for this request runs in one transaction.
-            //
-            // `SET LOCAL ROLE` and `set_config(..., true)` are scoped to a
-            // transaction. Sent on a bare pooled connection they apply to their
-            // own implicit single-statement transaction and are gone before the
-            // next statement runs, so the query executed as the pool's login
-            // role with no JWT claims set -- row-level security and role grants
-            // were not being applied at all. PostgreSQL says so in its log:
-            // "SET LOCAL can only be used in transaction blocks".
-            //
-            // Embedding runs on this same transaction, which also means a
-            // parent row and its children come from one snapshot rather than
-            // from two separate reads.
-            //
-            // A transaction that cannot be begun is logged here, at error,
-            // because nothing later will: the query's own logging below never
-            // runs. It is the pool running dry -- every connection busy for
-            // longer than `db_pool_timeout` -- or the database out of reach,
-            // and either is the operator's to fix, not the client's. The
-            // client is told only that the service is unavailable; the line
-            // carries the cause, and the request's `request_id` and
-            // `trace_id` with it.
-            //
-            // Timed for the pool's wait metric when a host is measuring it;
-            // see `crate::observe`. A failure is timed too: a wait that ended
-            // in `db_pool_timeout` is the one most worth seeing.
-            let begin_timer = crate::observe::begin_timer();
-            let begun = state.db().begin().await;
-            crate::observe::transaction_begun(begin_timer);
-            let mut tx = begun.map_err(|e| {
-                error!("Could not begin a transaction: {}", e);
-                postrust_core::Error::ConnectionPool(e.to_string())
-            })?;
-
-            // Make the transaction the caller's: its isolation level, read-only
-            // for a read, the role and every setting a policy or function reads
-            // back, and `db_pre_request`. See `Session` for each, and for the
-            // order they have to go in.
-            //
-            // They are queued rather than run: they go out with the query, in
-            // one flight where the driver can pipeline, and a failure among
-            // them is the query's.
-            postrust_core::Session::new(state.config(), auth.role.clone(), auth.claim_settings())
-                .schema(api_request.schema.clone())
-                .request(api_request.method.clone(), api_request.path.clone())
-                .headers(&api_request.headers)
-                .cookies(&api_request.cookies)
-                .trace_id(api_request.trace_id.map(|t| t.to_string()))
-                .timezone(api_request.preferences.timezone.clone())
-                .read_only(is_read_only(api_request))
-                .apply(&mut tx);
-
-            // The main query. A logged failure names the driver's account of
-            // it, which says more than the response is allowed to. Only faults
-            // are logged at error level; see `query_error_log`.
-            let log = |e: postrust_core::db::DbError| {
-                match query_error_log(&e) {
-                    QueryErrorLog::RefusedBefore => debug!("Refused before the query: {}", e),
-                    QueryErrorLog::Refused(status) => {
-                        debug!("Query refused with {}: {}", status.as_u16(), e)
-                    }
-                    QueryErrorLog::Fault => error!("Query error: {}", e),
-                }
-                postrust_core::Error::from(e)
-            };
+            // Everything for this request runs in one transaction, embedding
+            // included, which also means a parent row and its children come
+            // from one snapshot rather than from two separate reads.
+            let mut tx = begin_as_caller(state, api_request, auth).await?;
 
             // A rendered media type is a single value, not a row set: the
             // aggregate already produced the entire body.
@@ -1346,7 +1333,7 @@ async fn execute_plan<'s, S: State>(
                 let raw = tx
                     .fetch_raw(&sql, &params, MEDIA_ROW_COUNT_COLUMN)
                     .await
-                    .map_err(log)?;
+                    .map_err(query_failed)?;
 
                 // The value's type is a domain this side has no mapping for,
                 // so it arrives as PostgreSQL's text rendering of it. For
@@ -1467,22 +1454,25 @@ async fn execute_plan<'s, S: State>(
                 is_read_only(api_request) && !counts && two_query_parent.is_none();
             let (mut json_rows, response_settings, mut tx) =
                 if ends_with_the_query && !reads_response_settings {
-                    let rows = tx.fetch_json_and_commit(&sql, &params).await.map_err(log)?;
+                    let rows = tx
+                        .fetch_json_and_commit(&sql, &params)
+                        .await
+                        .map_err(query_failed)?;
                     (rows, None, None)
                 } else if ends_with_the_query {
                     let (rows, settings) = tx
                         .fetch_json_then_and_commit(&sql, &params, RESPONSE_SETTINGS)
                         .await
-                        .map_err(log)?;
+                        .map_err(query_failed)?;
                     (rows, Some(settings), None)
                 } else if reads_response_settings && two_query_parent.is_none() {
                     let (rows, settings) = tx
                         .fetch_json_then(&sql, &params, RESPONSE_SETTINGS)
                         .await
-                        .map_err(log)?;
+                        .map_err(query_failed)?;
                     (rows, Some(settings), Some(tx))
                 } else {
-                    let rows = tx.fetch_json(&sql, &params).await.map_err(log)?;
+                    let rows = tx.fetch_json(&sql, &params).await.map_err(query_failed)?;
                     (rows, None, Some(tx))
                 };
 
@@ -1779,34 +1769,8 @@ async fn execute_plan<'s, S: State>(
             // Return appropriate metadata based on the info type
             let response_data = match info_plan {
                 InfoPlan::OpenApiSpec => {
-                    // PostgREST's `inspectPlan` produces the document as
-                    // OpenAPI, JSON or anything, and refuses the rest. The
-                    // default-mode directory answers whatever is asked, so
-                    // this is compatibility mode only.
-                    use postrust_core::api_request::MediaType;
-                    if state.config().compat_mode
-                        && matches!(
-                            api_request.action,
-                            postrust_core::api_request::Action::Db(
-                                postrust_core::api_request::DbAction::SchemaRead { .. }
-                            )
-                        )
-                        && !api_request.accept_media_types.is_empty()
-                        && !api_request.accept_media_types.iter().any(|media| {
-                            matches!(
-                                media,
-                                MediaType::OpenApi | MediaType::ApplicationJson | MediaType::Any
-                            )
-                        })
-                    {
-                        return Err(postrust_core::Error::InvalidMediaType(
-                            api_request
-                                .accept_media_types
-                                .iter()
-                                .map(MediaType::to_mime)
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        ));
+                    if let Some(answer) = describe_schema(state, api_request, auth).await? {
+                        return Ok(answer);
                     }
                     // Return basic server info for root endpoint
                     serde_json::json!({
@@ -1841,6 +1805,151 @@ async fn execute_plan<'s, S: State>(
             ))
         }
     }
+}
+
+/// The OpenAPI document, where the request is one for it.
+///
+/// Only where `openapi_root` is on, since the document tells whoever asks what
+/// the schema holds. Then it is any `GET` of the root in compatibility mode, as
+/// in PostgREST, and by default one that asks for it by its media type. The
+/// root otherwise answers with a few words about this server.
+async fn describe_schema<'s, S: State>(
+    state: &'s S,
+    api_request: &ApiRequest,
+    auth: &postrust_auth::AuthResult,
+) -> Result<Option<(QueryResult, Option<<S::Db as Db>::Tx<'s>>)>, postrust_core::Error> {
+    use postrust_core::api_request::{Action, DbAction, MediaType};
+
+    let config = state.config();
+    let accepted = &api_request.accept_media_types;
+    if !matches!(api_request.action, Action::Db(DbAction::SchemaRead { .. }))
+        || !(config.compat_mode || (config.openapi_root && accepted.contains(&MediaType::OpenApi)))
+    {
+        return Ok(None);
+    }
+    if config.openapi_root && config.openapi_mode == postrust_core::OpenApiMode::Disabled {
+        return Err(postrust_core::Error::RootMetadataDisabled);
+    }
+    // PostgREST's `inspectPlan` produces the document as OpenAPI, JSON or
+    // anything, and refuses the rest. Whichever it was, it is labelled as what
+    // it is. Compatibility mode refuses the same with no document to serve.
+    if !accepted.is_empty()
+        && !accepted.iter().any(|media| {
+            matches!(
+                media,
+                MediaType::OpenApi | MediaType::ApplicationJson | MediaType::Any
+            )
+        })
+    {
+        return Err(postrust_core::Error::InvalidMediaType(
+            accepted
+                .iter()
+                .map(MediaType::to_mime)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if !config.openapi_root {
+        return Ok(None);
+    }
+
+    let schema = &api_request.schema;
+    let span = debug_span!(
+        "db.query",
+        "db.system" = "postgresql",
+        "db.operation.name" = "select",
+        "db.query.text" = Empty,
+    );
+    if config.otel_db_statement {
+        span.record("db.query.text", crate::openapi::statements());
+    }
+    let (described, tx) = async {
+        let mut tx = begin_as_caller(state, api_request, auth).await?;
+        let described = Description::fetch(&mut tx, config, schema)
+            .await
+            .map_err(query_failed)?;
+        Ok::<_, postrust_core::Error>((described, tx))
+    }
+    .instrument(span)
+    .await?;
+
+    let schema_cache = state.schema_cache().await;
+    let document = described.document(config, &schema_cache, schema, state.base_path());
+    let result = QueryResult {
+        status: StatusCode::OK,
+        rows: vec![document],
+        singular: true,
+        media_type: Some(MediaType::OpenApi),
+        ..Default::default()
+    };
+    Ok(Some((result, Some(tx))))
+}
+
+/// Begin a transaction and make it the caller's.
+async fn begin_as_caller<'s, S: State>(
+    state: &'s S,
+    api_request: &ApiRequest,
+    auth: &postrust_auth::AuthResult,
+) -> Result<<S::Db as Db>::Tx<'s>, postrust_core::Error> {
+    // `SET LOCAL ROLE` and `set_config(..., true)` are scoped to a
+    // transaction. Sent on a bare pooled connection they apply to their own
+    // implicit single-statement transaction and are gone before the next
+    // statement runs, so the query executed as the pool's login role with no
+    // JWT claims set -- row-level security and role grants were not being
+    // applied at all. PostgreSQL says so in its log: "SET LOCAL can only be
+    // used in transaction blocks".
+    //
+    // A transaction that cannot be begun is logged here, at error, because
+    // nothing later will: the query's own logging never runs. It is the pool
+    // running dry -- every connection busy for longer than `db_pool_timeout`
+    // -- or the database out of reach, and either is the operator's to fix,
+    // not the client's. The client is told only that the service is
+    // unavailable; the line carries the cause, and the request's `request_id`
+    // and `trace_id` with it.
+    //
+    // Timed for the pool's wait metric when a host is measuring it; see
+    // `crate::observe`. A failure is timed too: a wait that ended in
+    // `db_pool_timeout` is the one most worth seeing.
+    let begin_timer = crate::observe::begin_timer();
+    let begun = state.db().begin().await;
+    crate::observe::transaction_begun(begin_timer);
+    let mut tx = begun.map_err(|e| {
+        error!("Could not begin a transaction: {}", e);
+        postrust_core::Error::ConnectionPool(e.to_string())
+    })?;
+
+    // Make the transaction the caller's: its isolation level, read-only for a
+    // read, the role and every setting a policy or function reads back, and
+    // `db_pre_request`. See `Session` for each, and for the order they have to
+    // go in.
+    //
+    // They are queued rather than run: they go out with the query, in one
+    // flight where the driver can pipeline, and a failure among them is the
+    // query's.
+    postrust_core::Session::new(state.config(), auth.role.clone(), auth.claim_settings())
+        .schema(api_request.schema.clone())
+        .request(api_request.method.clone(), api_request.path.clone())
+        .headers(&api_request.headers)
+        .cookies(&api_request.cookies)
+        .trace_id(api_request.trace_id.map(|t| t.to_string()))
+        .timezone(api_request.preferences.timezone.clone())
+        .read_only(is_read_only(api_request))
+        .apply(&mut tx);
+    Ok(tx)
+}
+
+/// The error a failed query is answered with, once it has been logged.
+///
+/// A logged failure names the driver's account of it, which says more than the
+/// response is allowed to. Only faults are logged at error level; see
+/// [`query_error_log`].
+fn query_failed(e: postrust_core::db::DbError) -> postrust_core::Error {
+    match query_error_log(&e) {
+        QueryErrorLog::RefusedBefore => debug!("Refused before the query: {}", e),
+        QueryErrorLog::Refused(status) => debug!("Query refused with {}: {}", status.as_u16(), e),
+        QueryErrorLog::Fault => error!("Query error: {}", e),
+    }
+    postrust_core::Error::from(e)
 }
 
 /// How a failed query is logged.
@@ -2048,6 +2157,129 @@ fn unwrap_rpc_rows(
         .collect();
 
     (unwrapped, singular)
+}
+
+/// A column of the main query, for [`write_as_text`].
+struct CsvColumn {
+    name: String,
+    /// The cast the request asked of it.
+    cast: Option<String>,
+    /// Whether it is the whole row, taken for the embeds and not written.
+    is_row: bool,
+    /// Whether it is [`postrust_core::query::INSERTED_COLUMN`], which is read
+    /// by this process and not written.
+    is_inserted: bool,
+}
+
+/// Have the plan select every column in its own type, for [`write_as_text`] to
+/// write out, and say which columns those are, in order.
+///
+/// A column this process cannot decode is otherwise selected as JSON, whose
+/// text is not the value's. The builder does that by type, so a field without
+/// one is left alone; the casts are taken out here because the result of one
+/// may be such a type too.
+///
+/// `None` where the columns are not known before the query runs: a function
+/// returning a `record`, or a composite type that is no table's. Those rows
+/// are written from their JSON.
+fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
+    let tree = match plan {
+        DbActionPlan::Read(tree) => tree,
+        DbActionPlan::MutateRead { read, .. } => read.as_mut()?,
+        DbActionPlan::Call {
+            read: Some(tree), ..
+        } => tree,
+        DbActionPlan::Call { call, read: None } => {
+            let known = !call.returns_composite
+                && call.return_type.as_deref().is_some_and(|t| t != "record");
+            if !known {
+                return None;
+            }
+            call.return_type = None;
+            return Some(vec![CsvColumn {
+                name: call.function.name.clone(),
+                cast: None,
+                is_row: false,
+                is_inserted: false,
+            }]);
+        }
+    };
+
+    let select = &mut tree.root.select;
+    if select.is_empty() || select.iter().any(|field| field.field.name == "*") {
+        return None;
+    }
+    let columns = select.iter_mut().map(|field| {
+        field.field.ir_type.clear();
+        // What `Prefer: timezone` renders a `timestamptz` with. Its text is
+        // in the session's zone too.
+        if field.field.transform.as_deref() == Some("to_jsonb") {
+            field.field.transform = None;
+        }
+        // Inside an aggregate the cast is part of what is computed.
+        let cast = match field.aggregate {
+            Some(_) => None,
+            None => field.cast.take(),
+        };
+        CsvColumn {
+            name: postrust_core::query::QueryBuilder::output_name(field),
+            cast,
+            is_row: field.field.full_row,
+            is_inserted: field.field.name == postrust_core::query::INSERTED_COLUMN,
+        }
+    });
+    Some(columns.collect())
+}
+
+/// A value as its type writes it, which is what PostgREST's CSV holds.
+///
+/// That is not always the cast to `text`: `true::text` is `true` where a
+/// boolean writes `t`, a `char(4)` loses its padding, and an `inet` gains a
+/// netmask. `format` uses the type's own output, but turns a null into empty
+/// text, so a null is kept apart. `IS DISTINCT FROM` because `IS NULL` is true
+/// of a composite whose fields are all null.
+fn as_text(value: &str) -> String {
+    format!("CASE WHEN {value} IS DISTINCT FROM NULL THEN pg_catalog.format('%s', {value}) END")
+}
+
+/// Wrap the main query in one that writes its columns as PostgreSQL's text.
+///
+/// The columns are taken by position, since a request may select the same name
+/// twice. The embeds come after the query's own columns and stay JSON, which
+/// is what they are in PostgREST's CSV too.
+///
+/// `OFFSET 0` keeps PostgreSQL from merging the two queries. Merged, a column
+/// that is an expression is worked out for each mention of it, and [`as_text`]
+/// has two: a computed column would be called twice for every row.
+fn write_as_text(sql: &str, columns: &[CsvColumn], embeds: &[(String, String)]) -> String {
+    let mut projection = Vec::new();
+    for (index, column) in columns.iter().enumerate() {
+        if column.is_row {
+            continue;
+        }
+        let value = match &column.cast {
+            _ if column.is_inserted => format!("c{index}"),
+            Some(cast) => as_text(&format!("c{index}::{cast}")),
+            None => as_text(&format!("c{index}")),
+        };
+        let name = postrust_sql::escape_ident(&column.name);
+        projection.push(format!("{value} AS {name}"));
+    }
+    for (index, (name, _)) in embeds.iter().enumerate() {
+        let name = postrust_sql::escape_ident(name);
+        projection.push(format!("c{} AS {name}", columns.len() + index));
+    }
+    let names: Vec<String> = (0..columns.len() + embeds.len())
+        .map(|index| format!("c{index}"))
+        .collect();
+
+    let (with_clause, inner) = split_leading_cte(sql);
+    format!(
+        "{with_clause}SELECT {} FROM (SELECT * FROM ({inner}) AS pgrst_rows OFFSET 0) \
+         AS pgrst_csv({})",
+        projection.join(", "),
+        names.join(", ")
+    )
 }
 
 /// The table a read targets, if the request is a read.
@@ -2740,6 +2972,10 @@ struct EmbedFilters<'a> {
     /// renders exactly as written where PostgREST's `jsonb` one renders
     /// normalised. See [`postrust_core::EmbedRendering`].
     rendering: postrust_core::EmbedRendering,
+    /// Whether the columns of a spread are written as text, for CSV, where
+    /// they become columns of the parent's row. Off inside anything that stays
+    /// JSON: a plain embed, or a to-many spread, which gives arrays.
+    spread_as_text: bool,
 }
 
 /// Renumber the placeholders in `sql` so they start after `offset`.
@@ -3514,6 +3750,8 @@ fn build_embed_expressions(
 
         // Deeper relations first: they become part of this level's SELECT list.
         let child_row = postrust_sql::escape_ident(&child_alias);
+        let parent_as_text = ctx.spread_as_text;
+        ctx.spread_as_text = parent_as_text && is_spread && !plan.is_list;
         let nested = build_embed_expressions(
             schema_cache,
             &child_qi,
@@ -3524,6 +3762,11 @@ fn build_embed_expressions(
             &child_path,
             &child_names,
         )?;
+        let is_text = std::mem::replace(&mut ctx.spread_as_text, parent_as_text);
+        let written = |value: String| match is_text {
+            true => as_text(&value),
+            false => value,
+        };
 
         // A nested `!inner` is written against this child's alias, which is
         // only in scope inside this child's own subselect -- so it narrows the
@@ -3597,9 +3840,10 @@ fn build_embed_expressions(
                         .as_ref()
                         .is_some_and(|table| table.get_column("count").is_none()) =>
                 {
+                    let count = format!("{}.\"count\"", postrust_sql::escape_ident(&child_alias));
                     parts.push(format!(
-                        "{}.\"count\" AS {}",
-                        postrust_sql::escape_ident(&child_alias),
+                        "{} AS {}",
+                        written(count),
                         postrust_sql::escape_ident(alias.as_deref().unwrap_or("count"))
                     ));
                 }
@@ -3617,7 +3861,7 @@ fn build_embed_expressions(
                     let name = alias.as_deref().unwrap_or(&field.name);
                     parts.push(format!(
                         "{} AS {}",
-                        rendered,
+                        written(rendered),
                         postrust_sql::escape_ident(name)
                     ));
                 }
@@ -3630,7 +3874,8 @@ fn build_embed_expressions(
             // `*` is every column, and a column whose schema declared how it
             // is written on the wire is written that way wherever it appears
             // -- so with any such column the star is spelled out, each one
-            // through its own function. Without one it stays `alias.*`.
+            // through its own function. So it is where each is written as
+            // text. Otherwise it stays `alias.*`.
             let alias = postrust_sql::escape_ident(&child_alias);
             let rendered: Vec<(String, Option<&str>)> = child_table
                 .map(|table| {
@@ -3646,18 +3891,16 @@ fn build_embed_expressions(
                         .collect()
                 })
                 .unwrap_or_default();
-            if rendered.iter().any(|(_, function)| function.is_some()) {
+            let spelled_out = is_text || rendered.iter().any(|(_, function)| function.is_some());
+            if spelled_out && !rendered.is_empty() {
                 for (name, function) in rendered {
-                    let column = format!("{}.{}", alias, postrust_sql::escape_ident(&name));
-                    parts.push(match function {
-                        Some(function) => format!(
-                            "{}({}) AS {}",
-                            function,
-                            column,
-                            postrust_sql::escape_ident(&name)
-                        ),
+                    let name = postrust_sql::escape_ident(&name);
+                    let column = format!("{alias}.{name}");
+                    let value = match function {
+                        Some(function) => format!("{function}({column})"),
                         None => column,
-                    });
+                    };
+                    parts.push(format!("{} AS {name}", written(value)));
                 }
             } else {
                 parts.push(format!("{}.*", alias));
@@ -4324,7 +4567,8 @@ fn sanitize_error_message(error: &postrust_core::Error) -> String {
         // Says nothing about the schema beyond that one RAISE is malformed,
         // which is what the author has to fix.
         | Error::RaiseNotUnderstood(_)
-        | Error::InvalidResourcePath => return error.to_string(),
+        | Error::InvalidResourcePath
+        | Error::RootMetadataDisabled => return error.to_string(),
         Error::InvalidPath(_) => "Invalid request path",
         // What the token failed on is the client's own token, so naming it
         // costs nothing and is the only way it can tell a bad signature from
@@ -4340,6 +4584,16 @@ fn sanitize_error_message(error: &postrust_core::Error) -> String {
         // says, which is what a client branching on it will be matching.
         Error::AggregatesNotAllowed => "Use of aggregate functions is not allowed",
         Error::InvalidHeader(_) | Error::InvalidQueryParam(_) => "Invalid request",
+        // The token's own claim, which its holder can read: saying so tells
+        // them nothing new, and "Database error" beside a 401 tells them
+        // nothing at all.
+        Error::Database(db) if db.is_missing_role() => {
+            "The role this token names is not one the server has"
+        }
+        // The status says as much already. Which table or column it was
+        // stays in the log: the database names one the request may not have,
+        // a view's underlying table for instance.
+        Error::Database(db) if db.is_missing_grant() => "Permission denied",
         Error::Database(_) => "Database error",
         Error::ConnectionPool(_) => "Service temporarily unavailable",
         Error::Internal(_) => "Internal server error",
@@ -4407,6 +4661,35 @@ mod tests {
         assert_ne!(unlisted["code"], "23505");
         let default = body(&postrust_core::AppConfig::default(), "P0001");
         assert_eq!(default["message"], "Database error");
+    }
+
+    /// A missing grant is told apart from a fault of the server's, and comes
+    /// with the one thing a caller can do about it; what the database said is
+    /// still not repeated.
+    #[test]
+    fn a_missing_grant_says_so_and_how_to_ask_for_less() {
+        let error =
+            postrust_core::Error::from(reported("42501", "permission denied for table notes"));
+        let response = super::error_response_for(&postrust_core::AppConfig::default(), error);
+        let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(body["message"], "Permission denied");
+        assert!(body["hint"].as_str().unwrap().contains("select"), "{body}");
+        assert!(!body.to_string().contains("notes"), "{body}");
+
+        // The same SQLSTATE for a row a policy turned away, or a function the
+        // role may not call: still a refusal, and not one that asking for
+        // fewer columns gets past.
+        for message in [
+            "new row violates row-level security policy for table \"notes\"",
+            "permission denied for function publish",
+            "permission denied for schema app",
+        ] {
+            let error = postrust_core::Error::from(reported("42501", message));
+            let response = super::error_response_for(&postrust_core::AppConfig::default(), error);
+            let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+            assert_eq!(body["message"], "Permission denied", "{message}");
+            assert!(body["hint"].is_null(), "{message}: {body}");
+        }
     }
 
     /// The status a configuration gives an error raised with `code`, and the

@@ -1,0 +1,60 @@
+[package]
+name = "postrust-actions"
+# Versioned on its own and unpublished while the configuration settles.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Hasura actions for Postrust: GraphQL fields answered by an HTTP webhook"
+homepage.workspace = true
+publish = false
+
+[features]
+default = []
+# Metrics, through OpenTelemetry's global meter. The server's feature comes with
+# it because that is what installs a meter provider: without one, everything here
+# would compile and record nothing.
+otel = ["dep:opentelemetry", "postrust-server/otel"]
+
+[dependencies]
+postrust-server = { workspace = true, features = ["graphql"] }
+# What an administrator is called.
+postrust-auth.workspace = true
+# Identifier quoting for the generated DDL.
+postrust-sql.workspace = true
+# Request and response transforms, which event triggers have too.
+postrust-webhook-transform = { version = "0.1.0", path = "../postrust-webhook-transform" }
+# The query as it was written has variables in it, and async-graphql re-exports
+# only the value type that cannot. The same major version it uses itself.
+async-graphql-value = "7"
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+# The log of asynchronous actions, and the task that works it off.
+sqlx.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+uuid.workspace = true
+chrono.workspace = true
+# What `Plugin::init` returns.
+anyhow.workspace = true
+
+# The server's version, by way of the workspace: with another one there would be
+# two global meters, and these would record into the one nobody reads.
+opentelemetry = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Reads the metrics back in unit tests.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+postrust-core.workspace = true
+pretty_assertions.workspace = true
+axum.workspace = true
+tower.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[[test]]
+name = "metrics"
+required-features = ["otel"]

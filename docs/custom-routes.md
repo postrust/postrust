@@ -776,6 +776,7 @@ async fn handler() -> impl IntoResponse {
 
 ## Next Steps
 
+- See [Plugins](./plugins.md) for routes that come with a layer, background work, a start-up check or a schema reload hook
 - See [Deployment](./deployment.md) for building and deploying your own binary
 - See [Authentication](./authentication.md) for JWT configuration
 - See [Configuration](./configuration.md) for all available options

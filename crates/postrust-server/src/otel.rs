@@ -650,13 +650,12 @@ fn observed() -> Option<Arc<AppState>> {
         .and_then(Weak::upgrade)
 }
 
-/// The JWKS refresher's state, where `PGRST_JWT_JWKS_URL` is set.
+/// The JWKS refresher's state, where keys are fetched. Of several key sets,
+/// the one worst off: never loaded, or else confirmed longest ago.
 fn jwks_status() -> Option<postrust_auth::jwks::JwksStatus> {
-    observed()?
-        .jwt_config
-        .jwks
-        .as_ref()
+    crate::jwks::fetched(&observed()?.jwt_config)
         .map(postrust_auth::Jwks::status)
+        .min_by_key(|status| (status.loaded, status.last_success))
 }
 
 /// Read the pool and token cache metrics from `state`. Called by `build`.

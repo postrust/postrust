@@ -1,0 +1,46 @@
+[package]
+name = "postrust-storage"
+# Versioned on its own and unpublished while the routes settle.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "File storage for Postrust: bytes in an S3-compatible bucket, access by the permissions of a table"
+homepage.workspace = true
+publish = false
+
+[dependencies]
+# `graphql`, because every decision about who may do what is a GraphQL
+# operation the server answers; see `caller`.
+postrust-server = { workspace = true, features = ["graphql"] }
+# Identifier quoting for the generated DDL.
+postrust-sql.workspace = true
+axum.workspace = true
+http.workspace = true
+tower.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "macros"] }
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# What `Plugin::init` returns.
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+# Signature Version 4, which is an HMAC and a hash. Both are already in the
+# tree, at these versions, through sqlx.
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
+
+[dev-dependencies]
+postrust-core.workspace = true
+pretty_assertions.workspace = true
+jsonwebtoken.workspace = true
+tokio = { workspace = true, features = ["full"] }

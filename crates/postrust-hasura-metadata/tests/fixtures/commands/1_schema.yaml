@@ -1,0 +1,52 @@
+- type: run_sql
+  args:
+    sql: create table author (id int primary key)
+- type: bulk
+  args:
+    - type: track_table
+      args: author
+    - type: pg_track_table
+      args:
+        source: default
+        table: {schema: public, name: article}
+    - type: track_function
+      args: {name: search}
+    - type: pg_track_function
+      args:
+        function: {schema: public, name: publish}
+        configuration: {exposed_as: mutation}
+    - type: track_function
+      args: withdrawn
+- type: create_array_relationship
+  args:
+    table: author
+    name: posts
+    using:
+      foreign_key_constraint_on: {table: article, column: author_id}
+- type: create_object_relationship
+  args:
+    table: article
+    name: writer
+    using: {foreign_key_constraint_on: author_id}
+- type: add_computed_field
+  args:
+    table: author
+    name: upper_name
+    definition: {function: author_upper_name}
+    comment: Shouted
+- type: create_select_permission
+  args:
+    table: article
+    role: user
+    permission: {columns: "*", filter: {}}
+- type: create_select_permission
+  args:
+    table: article
+    role: anonymous
+    permission: {columns: [id], filter: {}}
+- type: create_function_permission
+  args: {function: publish, role: user}
+- type: create_function_permission
+  args: {function: publish, role: editor}
+- type: create_function_permission
+  args: {function: withdrawn, role: user}

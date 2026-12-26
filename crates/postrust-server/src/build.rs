@@ -119,6 +119,7 @@ pub struct Builder {
     host: Host,
     nests: Vec<(String, Router<Arc<AppState>>)>,
     layers: Vec<Wrap>,
+    plugins: crate::plugin::Plugins,
 }
 
 /// A layer given to [`Builder::layer`], held until there is a router for it.
@@ -135,7 +136,20 @@ impl Builder {
             host,
             nests: Vec::new(),
             layers: Vec::new(),
+            plugins: Vec::new(),
         }
+    }
+
+    /// Add a [`Plugin`](crate::plugin::Plugin). May be called more than once.
+    ///
+    /// Its routes are nested after the ones given to [`Builder::nest`], under
+    /// the same checks, and its background work starts once the database is
+    /// connected and the schema cache loaded. [`Builder::build`] refuses two
+    /// plugins of one name, and one that needs background work on a host that
+    /// runs none.
+    pub fn plugin(mut self, plugin: impl crate::plugin::Plugin) -> Self {
+        self.plugins.push(Arc::new(plugin));
+        self
     }
 
     /// Serve `router` under `prefix`. May be called more than once.
@@ -185,13 +199,28 @@ impl Builder {
     /// than as a panic from the router -- and without a database to find it.
     /// Otherwise as [`build`].
     pub async fn build(self) -> Result<App> {
-        let nests = mount_points(self.nests)?;
+        // The plugins first, and their routes with the caller's own, so a
+        // plugin that cannot run or a prefix it shares is reported the same
+        // way and as early.
+        crate::plugin::check(&self.plugins, self.host)?;
+        let mut nests = self.nests;
+        for plugin in &self.plugins {
+            if let Some((prefix, router)) = plugin.routes() {
+                nests.push((prefix, router));
+            }
+        }
+        let nests = mount_points(nests)?;
         // The JWT keys too, for the same reason: a key set that does not
         // parse, or a JWKS URL that would not be fetched, is a configuration
         // error, and is better reported before the database is connected to
         // than after. Made once, here, and handed to the state.
         let jwt = jwt_config(&self.config)?;
-        let mut app = assemble(self.config, self.host, nests, jwt).await?;
+        let mut app = assemble(self.config, self.host, nests, jwt, self.plugins.clone()).await?;
+        // The plugins' layers inside the caller's: a layer given to
+        // `Builder::layer` is the outermost, as it says it is.
+        for plugin in &self.plugins {
+            app.router = plugin.layer(app.router);
+        }
         for wrap in self.layers {
             app.router = wrap(app.router);
         }
@@ -329,10 +358,13 @@ fn overlaps(a: &str, b: &str) -> bool {
 }
 
 /// The keys and claims tokens are verified with: `PGRST_JWT_SECRET`, and the
-/// key set at `PGRST_JWT_JWKS_URL` when there is one (not yet fetched).
+/// key set at `PGRST_JWT_JWKS_URL` when there is one (not yet fetched); or
+/// what `HASURA_GRAPHQL_JWT_SECRET` says.
 fn jwt_config(config: &postrust_core::AppConfig) -> Result<postrust_auth::JwtConfig> {
-    let jwt = postrust_engine::jwt_config(config)
-        .map_err(|e| anyhow::anyhow!("PGRST_JWT_SECRET: {e}"))?;
+    let jwt = postrust_engine::jwt_config(config).map_err(|e| match e.names_its_setting() {
+        true => anyhow::anyhow!("{e}"),
+        false => anyhow::anyhow!("PGRST_JWT_SECRET: {e}"),
+    })?;
     // Its errors name `PGRST_JWT_JWKS_URL` themselves.
     crate::jwks::attach(jwt, config).map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -344,6 +376,7 @@ async fn assemble(
     host: Host,
     nests: Nests,
     jwt: postrust_auth::JwtConfig,
+    plugins: crate::plugin::Plugins,
 ) -> Result<App> {
     info!("Database: {}", mask_db_uri(&config.db_uri));
 
@@ -408,6 +441,11 @@ async fn assemble(
     if config.db_channel_enabled && host.background_tasks {
         spawn_schema_reloader(state.clone(), config.db_channel.clone(), reloaded);
     }
+    // The plugins hear of a reload from a receiver of their own, so neither
+    // they nor the GraphQL rebuilder can miss one the other consumed.
+    #[cfg(feature = "graphql")]
+    let graphql_plugins = plugins.clone();
+    crate::plugin::start(plugins, state.clone(), host, schema_reloads.clone()).await?;
     #[cfg(not(feature = "graphql"))]
     drop(schema_reloads);
 
@@ -464,6 +502,7 @@ async fn assemble(
     // Add admin routes and GraphQL endpoint if feature is enabled
     #[cfg(feature = "graphql")]
     {
+        use crate::observe::{Identity, Observers, Transport, Watch};
         use async_graphql_axum::GraphQLBatchRequest as GqlRequest;
         use axum::extract::State as AxumState;
         use axum::http::HeaderMap;
@@ -481,56 +520,9 @@ async fn assemble(
         let schema_cache_arc = Arc::new(schema_cache_snapshot);
         // What Hasura keeps in metadata and a schema cannot carry: the names,
         // and what each role may do. Absent, every name is derived exactly as
-        // before and there is no permission layer at all.
-        //
-        // Two spellings because the document outgrew the first one. `_NAMES`
-        // is what it was called when names were all it held, and a deployment
-        // already setting it should not have to change anything.
-        let names_var = ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
-            .into_iter()
-            .find_map(|name| std::env::var(name).ok().map(|value| (name, value)));
-
-        let graphql_names = match names_var {
-            Some((var, value)) => match postrust_graphql::names::NameOverrides::parse(&value) {
-                Ok(names) => {
-                    if !names.is_empty() {
-                        info!("GraphQL names given for {} tables", names.len());
-                    }
-                    if names.placed_functions() > 0 {
-                        info!(
-                            "GraphQL roots given for {} functions",
-                            names.placed_functions()
-                        );
-                    }
-                    if names.has_permissions() {
-                        info!(
-                            "GraphQL permissions given for {} roles, {} grants",
-                            names.roles().len(),
-                            names.granted()
-                        );
-                        if names.roles().contains(&postrust_auth::hasura::ADMIN_ROLE) {
-                            tracing::warn!(
-                                "{}: the permissions given to the role \"admin\" are not \
-                                 applied: a caller speaking as it is an administrator, \
-                                 whatever the document says. Rename the role to restrict it",
-                                var
-                            );
-                        }
-                    }
-                    names
-                }
-                Err(e) => {
-                    // Serving the derived names instead would answer every
-                    // request under a name the client does not send, which
-                    // reads as a broken server rather than a bad setting. A
-                    // permission read wrong is worse still: it would serve
-                    // rows a rule was written to withhold.
-                    tracing::error!("{}: {}", var, e);
-                    return Err(anyhow::anyhow!("{}: {}", var, e));
-                }
-            },
-            None => postrust_graphql::names::NameOverrides::default(),
-        };
+        // before and there is no permission layer at all. Read again on every
+        // reload; see `spawn_graphql_rebuilder`.
+        let graphql_names = load_graphql_names(&state.pool, true).await?;
 
         // An enum table's members are rows, not schema, so they are read here
         // rather than reflected, and again each time the schema is rebuilt:
@@ -566,6 +558,18 @@ async fn assemble(
         graphql_config.exposed_schemas = config.db_schemas.clone();
         graphql_config.enum_values = graphql_enum_values;
         graphql_config.names = graphql_names;
+        graphql_config.tracked_only = graphql_tracked_only();
+        if graphql_config.tracked_only {
+            info!("GraphQL serves only the tables the metadata names ({TRACKED_ONLY_VAR})");
+        }
+        // After `init`, which `start` above ran: an extension is asked for
+        // what it read there.
+        for plugin in &graphql_plugins {
+            if let Some(extension) = plugin.graphql() {
+                info!("GraphQL schema extended by plugin \"{}\"", plugin.name());
+                graphql_config.extensions.push(extension);
+            }
+        }
         // A schema that cannot be built is a reason to serve without GraphQL,
         // not a reason to exit. The REST surface, the admin UI and the health
         // endpoint do not depend on it, and taking the process down with it
@@ -591,6 +595,24 @@ async fn assemble(
                 Some(Arc::new(graphql_state))
             }
             Err(e) => {
+                // Unless it is a plugin's field that cannot be added. That is
+                // not a table a migration will fix: it is how the server was
+                // put together, it will fail the same way on every reload,
+                // and serving without GraphQL would hide it until someone
+                // asked why the endpoint has no schema. Told apart by building
+                // once more without the plugins' fields.
+                if !graphql_config.extensions.is_empty() {
+                    let mut plain = graphql_config.clone();
+                    plain.extensions = Default::default();
+                    if GraphQLState::new(state.pool.clone(), schema_cache_arc.clone(), plain)
+                        .is_ok()
+                    {
+                        anyhow::bail!(
+                            "the GraphQL schema cannot be built with the fields plugins add \
+                             to it: {e}"
+                        );
+                    }
+                }
                 tracing::error!(
                     "GraphQL schema could not be built, serving without it: {}",
                     e
@@ -604,11 +626,18 @@ async fn assemble(
             // operation is never answered half from one schema and half from
             // the next.
             let current = Arc::new(std::sync::RwLock::new(graphql_state));
+            // Bumped when a reload brings a metadata document that differs
+            // from the one in use, once the schema built from it is serving.
+            // A subscription is a query read again and again from the schema
+            // it started on, so without this one opened before a permission
+            // was taken away would go on being answered under it.
+            let (metadata_changed, metadata_changes) = tokio::sync::watch::channel(0u64);
             spawn_graphql_rebuilder(
                 state.clone(),
                 current.clone(),
                 graphql_config,
                 schema_reloads,
+                metadata_changed,
             );
 
             // Combined state for GraphQL routes (includes JWT config for auth)
@@ -625,6 +654,17 @@ async fn assemble(
                 /// One copy for the server's life, since the configuration is
                 /// read once at start-up and never changes under it.
                 config: Arc<postrust_core::AppConfig>,
+                /// Changes when the metadata document does; see where it is
+                /// made. A stream started before a change ends at it.
+                metadata_changes: tokio::sync::watch::Receiver<u64>,
+                /// Makes the calls a permission's `validate_input` asks for.
+                validator: Arc<crate::validate::HttpValidator>,
+                /// Asked who a caller is, where one is configured. Tokens are
+                /// then not read here at all.
+                auth_hook: Option<Arc<crate::auth_hook::AuthHook>>,
+                /// Whether a role other than an administrator may run only
+                /// what the metadata's allowlist names.
+                allowlist_enforced: bool,
             }
 
             impl GraphQLAppState {
@@ -662,7 +702,36 @@ async fn assemble(
                     unauthorized_role: config.hasura_unauthorized_role.clone(),
                 },
                 config: Arc::new(state.config.clone()),
+                metadata_changes,
+                validator: Arc::new(
+                    crate::validate::HttpValidator::new().map_err(|e| anyhow::anyhow!(e))?,
+                ),
+                auth_hook: crate::auth_hook::AuthHook::from_config(&config)
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .map(Arc::new),
+                allowlist_enforced: graphql_allowlist_enforced(),
             };
+            if graphql_app_state.allowlist_enforced {
+                let listed = graphql_app_state
+                    .gql()
+                    .map_or(0, |gql| gql.config.names.allowlist().len());
+                tracing::info!(
+                    "GraphQL runs only allowlisted operations for every role but admin \
+                     ({listed} listed)"
+                );
+                if listed == 0 {
+                    tracing::warn!(
+                        "{ALLOWLIST_VAR} is set and the metadata lists no query, so only an \
+                         administrator can run anything"
+                    );
+                }
+            }
+            if graphql_app_state.auth_hook.is_some() {
+                tracing::info!(
+                    "GraphQL callers are identified by the auth hook; tokens are not read \
+                     on /v1/graphql"
+                );
+            }
 
             // Wrapper handler that creates context from request with proper auth
             /// A body that is a JSON *array* is a batch: several operations
@@ -677,9 +746,10 @@ async fn assemble(
                 // nested, so the request's own path is `/` by the time it gets
                 // here and the original is the only thing that still says.
                 axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+                observers: Option<axum::Extension<Observers>>,
                 headers: HeaderMap,
                 req: GqlRequest,
-            ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+            ) -> (axum::http::StatusCode, HeaderMap, Json<serde_json::Value>) {
                 // The status a refused write is answered with belongs to the
                 // endpoint rather than to the refusal: `/v1alpha1/graphql`
                 // reports it in the transport and `/v1/graphql` does not.
@@ -687,27 +757,47 @@ async fn assemble(
                     true => postrust_graphql::hasura::Endpoint::Legacy,
                     false => postrust_graphql::hasura::Endpoint::Current,
                 };
+                let watch = || Watch::start(observers.as_deref(), Transport::GraphQl);
                 match req.0 {
                     async_graphql::BatchRequest::Single(request) => {
-                        let body = one_graphql(app_state, headers, request).await;
+                        let mut watch = watch();
+                        let (body, set) =
+                            one_graphql(app_state, headers, request, watch.as_mut()).await;
                         let status = axum::http::StatusCode::from_u16(
                             postrust_graphql::hasura::status_for(&body, endpoint),
                         )
                         .unwrap_or(axum::http::StatusCode::OK);
-                        (status, Json(body))
+                        if let Some(watch) = watch {
+                            watch.finish(Some(status.as_u16()), body.get("errors").is_some());
+                        }
+                        (status, set, Json(body))
                     }
                     async_graphql::BatchRequest::Batch(requests) => {
                         let mut answers = Vec::with_capacity(requests.len());
+                        let mut set = HeaderMap::new();
                         for request in requests {
-                            answers.push(
-                                one_graphql(app_state.clone(), headers.clone(), request).await,
-                            );
+                            let mut watch = watch();
+                            let (body, headers) = one_graphql(
+                                app_state.clone(),
+                                headers.clone(),
+                                request,
+                                watch.as_mut(),
+                            )
+                            .await;
+                            if let Some(watch) = watch {
+                                watch.finish(Some(200), body.get("errors").is_some());
+                            }
+                            answers.push(body);
+                            for (name, value) in &headers {
+                                set.append(name, value.clone());
+                            }
                         }
                         // A batch is answered 200 whatever its parts say: the
                         // transport carried every one of them, and which of
                         // them failed is in the array.
                         (
                             axum::http::StatusCode::OK,
+                            set,
                             Json(serde_json::Value::Array(answers)),
                         )
                     }
@@ -734,6 +824,16 @@ async fn assemble(
                 expires_at: Option<i64>,
             }
 
+            /// What an observer is told of an identity.
+            fn observed(identity: &GraphQLIdentity) -> Identity {
+                Identity::from_graphql(
+                    &identity.auth_result,
+                    identity.hasura_role.as_deref(),
+                    &identity.session,
+                    identity.elevated,
+                )
+            }
+
             /// Whether an identity's token has expired. Checked to the second,
             /// as `postrust_auth` checks `exp`: valid up to and including it.
             fn expired(identity: &GraphQLIdentity) -> bool {
@@ -743,6 +843,13 @@ async fn assemble(
             /// What a client is told once its token has expired, worded as
             /// the refusal of a new connection is.
             const JWT_EXPIRED: &str = "JWT expired";
+
+            /// What a stream is told when the metadata changed under it.
+            /// Said whether or not the change touched this role: working that
+            /// out would mean comparing two schemas per stream, and
+            /// subscribing again costs a client one message.
+            const PERMISSIONS_CHANGED: &str =
+                "the permissions this operation started under have changed; subscribe again";
 
             /// An operation ready to run against the schema its role answers
             /// from, and the transaction its writes will share.
@@ -756,49 +863,92 @@ async fn assemble(
             /// JWKS URL fetched, if the token needs them, before the
             /// synchronous [`graphql_identity`] verifies it.
             async fn ensure_keys(app_state: &GraphQLAppState, headers: &HeaderMap) {
-                let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
-                postrust_auth::ensure_keys(auth_header, &app_state.rest.jwt_config).await;
+                postrust_auth::ensure_keys_for(
+                    &postrust_engine::header_pairs(headers),
+                    &app_state.rest.jwt_config,
+                )
+                .await;
+            }
+
+            /// What the auth hook says about the caller, where there is a
+            /// hook and the admin secret has not already settled who it is.
+            /// Asked before the synchronous [`graphql_identity`], which is
+            /// handed the answer.
+            async fn ask_hook(
+                app_state: &GraphQLAppState,
+                headers: &HeaderMap,
+            ) -> Option<crate::auth_hook::Answer> {
+                let hook = app_state.auth_hook.as_ref()?;
+                let pairs: Vec<(&str, &str)> = headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        value.to_str().ok().map(|value| (name.as_str(), value))
+                    })
+                    .collect();
+                // A caller offering the secret is this server's to answer,
+                // right or wrong, and the hook is not told about it.
+                match postrust_auth::hasura::from_admin_secret(&app_state.hasura_auth, &pairs) {
+                    postrust_auth::SecretOutcome::Accepted(_)
+                    | postrust_auth::SecretOutcome::Rejected => None,
+                    _ => Some(hook.ask(headers).await),
+                }
+            }
+
+            /// A refusal in Hasura's shape, with this code.
+            fn refusal(message: &str, code: &str) -> serde_json::Value {
+                let mut refusal = postrust_graphql::hasura::denied(message);
+                if let Some(said) = refusal.pointer_mut("/errors/0/extensions/code") {
+                    *said = code.into();
+                }
+                refusal
             }
 
             /// The caller's identity, or the Hasura-shaped body refusing it.
             fn graphql_identity(
                 app_state: &GraphQLAppState,
                 headers: HeaderMap,
+                hooked: Option<crate::auth_hook::Answer>,
             ) -> Result<GraphQLIdentity, serde_json::Value> {
-                // Extract auth header and authenticate
-                let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
-
+                let sent = postrust_engine::header_pairs(&headers);
                 // Through the token cache where one is configured, as REST
                 // authenticates.
                 let jwt_config = &app_state.rest.jwt_config;
+                let offered = postrust_auth::token_offered(&sent, jwt_config);
+                let hook_in_force = app_state.auth_hook.is_some();
                 let token = match &app_state.rest.jwt_cache {
-                    Some(cache) => cache.authenticate(auth_header, jwt_config),
-                    None => postrust_auth::authenticate(auth_header, jwt_config),
+                    // With a hook, the credentials are the hook's to read. A
+                    // token this server could verify is not read beside it:
+                    // two authorities, and the caller picks which to satisfy.
+                    // Treated as a server with no secret treats one.
+                    _ if hook_in_force => Err(postrust_auth::JwtError::SecretMissing.into()),
+                    Some(cache) => cache.authenticate_request_with_outcome(&sent, jwt_config).0,
+                    None => postrust_auth::authenticate_request(&sent, jwt_config),
                 };
                 // A token that was offered and verified. Not the same as
                 // `token.is_ok()`, which is also true of the anonymous
                 // fallback -- and an anonymous request is precisely the one
                 // that has not been authenticated.
-                let token_verified = auth_header.is_some() && token.is_ok();
+                let token_verified = offered && token.is_ok();
                 // A token that was offered and is refused: REST answers each of
                 // these 401. Without a secret there is nothing to verify
-                // against, and the header is ignored as Hasura ignores it when
+                // against, and the token is ignored as Hasura ignores it when
                 // JWT mode is off -- a router forwarding `Authorization` to
-                // every subgraph relies on that. With no header at all, and no
+                // every subgraph relies on that. With no token at all, and no
                 // anonymous role, the request goes on as it always has.
-                let token_refusal = match (&token, auth_header) {
-                    (Ok(_) | Err(postrust_auth::JwtError::SecretMissing), _) | (Err(_), None) => {
-                        None
-                    }
+                use postrust_auth::{AuthFailure, JwtError};
+                let token_refusal = match &token {
+                    Ok(_) | Err(AuthFailure::Jwt(JwtError::SecretMissing)) => None,
+                    Err(_) if !offered => None,
                     // Verified, and naming no role, with no anonymous role to
                     // fall back to. Served as anyone, it would be served as a
                     // role nobody chose.
-                    (Err(postrust_auth::JwtError::NoIdentity), Some(_)) => Some(
+                    Err(AuthFailure::Jwt(JwtError::NoIdentity)) => Some(
                         postrust_graphql::hasura::missing_role_claim(&jwt_config.role_claim_key),
                     ),
-                    (Err(e), Some(_)) => {
-                        Some(postrust_graphql::hasura::invalid_jwt(&e.to_string()))
-                    }
+                    // Verified, and its claims not what the Hasura JWT secret
+                    // says they are: Hasura's words, and its code for each.
+                    Err(AuthFailure::HasuraClaims(e)) => Some(refusal(&e.message, e.code)),
+                    Err(e) => Some(postrust_graphql::hasura::invalid_jwt(&e.to_string())),
                 };
 
                 // The database role the transaction runs as. With no token
@@ -828,7 +978,12 @@ async fn assemble(
                 let token_expires_at = token_verified
                     .then(|| claims.get("exp").and_then(serde_json::Value::as_f64))
                     .flatten()
-                    .map(|seconds| seconds as i64);
+                    .map(|seconds| seconds as i64)
+                    // As long as the token would be accepted anew.
+                    .map(|exp| {
+                        let slack = postrust_auth::expiry_slack(&sent, jwt_config);
+                        exp.saturating_add(i64::try_from(slack).unwrap_or(i64::MAX))
+                    });
 
                 // Where the identity below came from, which decides whether it
                 // expires with the token and how a missing database role is
@@ -836,6 +991,8 @@ async fn assemble(
                 enum Settled {
                     Token,
                     HasuraAuth,
+                    /// By the auth hook, until when it said, if it said.
+                    Hook(Option<i64>),
                     Nothing,
                 }
 
@@ -876,6 +1033,28 @@ async fn assemble(
                     // -- and an administrator's secret beside it wins, as
                     // it does in Hasura.
                     (_, Some(refusal)) => return Err(refusal),
+                    // A hook is configured, so nothing below is asked: not a
+                    // token, and not the unauthorized role, which a hook that
+                    // wants strangers served names itself. No answer at all
+                    // means it was never asked, and that is refused rather
+                    // than read as anything.
+                    _ if hook_in_force => match hooked {
+                        Some(crate::auth_hook::Answer::Identity {
+                            role,
+                            session,
+                            expires_at,
+                        }) => (Some(role), session, false, Settled::Hook(expires_at)),
+                        Some(crate::auth_hook::Answer::Unauthorized) => {
+                            return Err(postrust_graphql::hasura::denied(
+                                "Authentication hook unauthorized this request",
+                            ));
+                        }
+                        Some(crate::auth_hook::Answer::Failed) | None => {
+                            return Err(postrust_graphql::hasura::unavailable(
+                                "Invalid response from authorization hook",
+                            ));
+                        }
+                    },
                     // Nothing settled by the secret. A verified token speaks
                     // next, and session variables come from its claims.
                     //
@@ -905,10 +1084,17 @@ async fn assemble(
                                 false,
                                 Settled::Token,
                             ),
+                            // Not allowed, and if that is because the list is
+                            // not a list, that is what to say.
                             postrust_auth::hasura::TokenRole::NotAllowed => {
-                                return Err(postrust_graphql::hasura::denied(
-                                    postrust_auth::hasura::ROLE_NOT_ALLOWED,
-                                ));
+                                return Err(
+                                    match postrust_auth::hasura::malformed_allowed_roles(claims) {
+                                        Some(fault) => refusal(&fault, "jwt-invalid-claims"),
+                                        None => postrust_graphql::hasura::denied(
+                                            postrust_auth::hasura::ROLE_NOT_ALLOWED,
+                                        ),
+                                    },
+                                );
                             }
                         }
                     }
@@ -942,6 +1128,7 @@ async fn assemble(
                 };
                 let expires_at = match settled {
                     Settled::Token => token_expires_at,
+                    Settled::Hook(until) => until,
                     Settled::HasuraAuth | Settled::Nothing => None,
                 };
 
@@ -957,7 +1144,9 @@ async fn assemble(
                 // rather than being told it is anonymous.
                 let Some(auth_result) = auth_result else {
                     return Err(match settled {
-                        Settled::HasuraAuth => postrust_graphql::hasura::no_database_role(),
+                        Settled::HasuraAuth | Settled::Hook(_) => {
+                            postrust_graphql::hasura::no_database_role()
+                        }
                         Settled::Token | Settled::Nothing => {
                             postrust_graphql::hasura::anonymous_disabled()
                         }
@@ -1022,6 +1211,23 @@ async fn assemble(
                     ));
                 }
 
+                // Before the document is read for anything else, as in
+                // Hasura: what is not listed is not validated, planned or
+                // explained to the caller. An administrator is never held to
+                // the list; a caller with no role is, since under enforcement
+                // "no role" must not be the way around it. Asked of the
+                // current metadata, so a reload changes the list.
+                if app_state.allowlist_enforced
+                    && hasura_role.as_deref() != Some(postrust_auth::hasura::ADMIN_ROLE)
+                    && !gql
+                        .config
+                        .names
+                        .allowlist()
+                        .allows(hasura_role.as_deref(), &req.query)
+                {
+                    return Err(postrust_graphql::hasura::not_allowed());
+                }
+
                 // A header Hasura reads itself, before it reads the
                 // document. `x-hasura-use-backend-only-permissions: random` is
                 // not false, and treating it as false would send a
@@ -1037,8 +1243,11 @@ async fn assemble(
                 // decides anything about a row: a role the document does not
                 // name has no schema at all, and is refused here rather than
                 // being answered from someone else's.
-                let Some(schema) = gql.schema_for(
+                // So does the role its requests run as in the database, whose
+                // own grants say which columns it may touch.
+                let Some(schema) = gql.schema_for_caller(
                     hasura_role.as_deref(),
+                    &auth_result.role,
                     postrust_auth::hasura::backend_only_requested(&pairs[..], elevated),
                 ) else {
                     return Err(postrust_graphql::hasura::denied(&format!(
@@ -1072,7 +1281,14 @@ async fn assemble(
                 .with_session(session)
                 .with_identity(hasura_role.clone(), elevated)
                 .with_write(Arc::clone(&write))
-                .with_config(Arc::clone(&app_state.config));
+                .with_config(Arc::clone(&app_state.config))
+                .with_validator(app_state.validator.clone())
+                .with_client_headers(Arc::new(
+                    pairs
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                ));
 
                 // A role may be told it cannot read the schema as data. Not a
                 // permission on a table, so it is not settled by which schema
@@ -1090,7 +1306,7 @@ async fn assemble(
                     .filter(|_| !elevated)
                     .filter(|role| gql.config.names.introspection_disabled(role));
                 let prepared = postrust_graphql::hasura::prepare(
-                    Some(schema),
+                    Some(&schema),
                     req,
                     introspection_disabled_for,
                 );
@@ -1109,7 +1325,7 @@ async fn assemble(
                     .data(gql.pool.clone())
                     .data(Arc::clone(&gql.broker));
                 Ok(PreparedOperation {
-                    schema: schema.clone(),
+                    schema,
                     request,
                     write,
                 })
@@ -1139,23 +1355,38 @@ async fn assemble(
                 }
             }
 
+            /// One operation's answer, and the response headers its resolvers
+            /// asked for (`Context::append_http_header`): a cookie an
+            /// action's handler set, say. Only of an operation with no error,
+            /// whose write was kept -- one that failed set nothing.
             async fn one_graphql(
                 app_state: GraphQLAppState,
                 headers: HeaderMap,
                 req: async_graphql::Request,
-            ) -> serde_json::Value {
+                mut watch: Option<&mut Watch>,
+            ) -> (serde_json::Value, HeaderMap) {
+                if let Some(watch) = &mut watch {
+                    watch.graphql(&req);
+                }
                 ensure_keys(&app_state, &headers).await;
-                let identity = match graphql_identity(&app_state, headers) {
+                let hooked = ask_hook(&app_state, &headers).await;
+                let identity = match graphql_identity(&app_state, headers, hooked) {
                     Ok(identity) => identity,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return (refusal, HeaderMap::new()),
                 };
+                if let Some(watch) = watch {
+                    watch.identified(observed(&identity));
+                    if let Err(refusal) = watch.admit() {
+                        return (refusal.graphql(), HeaderMap::new());
+                    }
+                }
                 let PreparedOperation {
                     schema,
                     request,
                     write,
                 } = match prepare_operation(&app_state, &identity, req) {
                     Ok(operation) => operation,
-                    Err(refusal) => return refusal,
+                    Err(refusal) => return (refusal, HeaderMap::new()),
                 };
                 // One span for the operation, beneath the request's, named by
                 // the operation as the GraphQL conventions have it. A span
@@ -1168,7 +1399,11 @@ async fn assemble(
                 );
                 let mut response = schema.execute(request).instrument(span).await;
                 settle_write(&write, &mut response).await;
-                postrust_graphql::hasura::envelope(response)
+                let set = match response.errors.is_empty() {
+                    true => std::mem::take(&mut response.http_headers),
+                    false => HeaderMap::new(),
+                };
+                (postrust_graphql::hasura::envelope(response), set)
             }
 
             /// A Hasura-shaped body as the response a WebSocket carries, so a
@@ -1237,11 +1472,50 @@ async fn assemble(
                 headers
             }
 
+            /// Whether a page of another origin is opening this WebSocket with
+            /// the token in the browser's cookie.
+            ///
+            /// A browser applies CORS to neither the opening of a WebSocket
+            /// nor to what is read from it, and sends the cookie along, so
+            /// any site a signed-in user visits could read as them. Hasura
+            /// refuses an origin outside its CORS list, and with no list
+            /// allows any. This one refuses without a list too: a browser
+            /// would not give such a page the answer to an HTTP request made
+            /// with the cookie either.
+            fn cookie_from_elsewhere(headers: &HeaderMap, state: &AppState) -> bool {
+                use axum::http::header::{COOKIE, HOST, ORIGIN};
+                // Not a browser, or not one that would say.
+                let Some(origin) = headers.get(ORIGIN) else {
+                    return false;
+                };
+                let cookies: Vec<(&str, &[u8])> = headers
+                    .get_all(COOKIE)
+                    .iter()
+                    .map(|value| ("cookie", value.as_bytes()))
+                    .collect();
+                if !state.jwt_config.reads_cookies()
+                    || !postrust_auth::token_offered(&cookies, &state.jwt_config)
+                {
+                    return false;
+                }
+                let origin = origin.to_str().unwrap_or_default();
+                let own = origin
+                    .split_once("://")
+                    .zip(headers.get(HOST).and_then(|host| host.to_str().ok()))
+                    .is_some_and(|((_, authority), host)| authority.eq_ignore_ascii_case(host));
+                let listed = state
+                    .config
+                    .server_cors_origins
+                    .iter()
+                    .any(|allowed| allowed == origin);
+                !own && !listed
+            }
+
             /// Runs every WebSocket operation -- query, mutation or
             /// subscription -- as the identity its connection was initialised
             /// with, through the same preparation an HTTP request gets.
             #[derive(Clone)]
-            struct WebSocketExecutor(GraphQLAppState);
+            struct WebSocketExecutor(GraphQLAppState, Option<Observers>);
 
             impl async_graphql::Executor for WebSocketExecutor {
                 async fn execute(
@@ -1264,6 +1538,10 @@ async fn assemble(
                 ) -> async_graphql::futures_util::stream::BoxStream<'static, async_graphql::Response>
                 {
                     use async_graphql::futures_util::{stream, StreamExt};
+                    let mut watch = Watch::start(self.1.as_ref(), Transport::GraphQlWebSocket);
+                    if let Some(watch) = &mut watch {
+                        watch.graphql(&request);
+                    }
                     let identity = session_data
                         .as_deref()
                         .and_then(|data| data.get(&std::any::TypeId::of::<GraphQLIdentity>()))
@@ -1274,13 +1552,34 @@ async fn assemble(
                     // protocol let through before initialising. Refused rather
                     // than run as nobody in particular.
                     let Some(identity) = identity else {
+                        if let Some(watch) = watch {
+                            watch.finish(None, true);
+                        }
                         let refusal =
                             postrust_graphql::hasura::denied("the connection was not initialised");
                         return stream::once(async move { hasura_response(refusal) }).boxed();
                     };
+                    if let Some(watch) = &mut watch {
+                        watch.identified(observed(&identity));
+                    }
+                    if let Some(Err(refusal)) = watch.as_mut().map(Watch::admit) {
+                        if let Some(watch) = watch {
+                            watch.finish(None, true);
+                        }
+                        let refusal = refusal.graphql();
+                        return stream::once(async move { hasura_response(refusal) }).boxed();
+                    }
                     let expires_at = identity.expires_at;
+                    // Marked as seen before the schema is taken, so a change
+                    // landing between the two ends this stream rather than
+                    // slipping past it.
+                    let mut superseded = self.0.metadata_changes.clone();
+                    superseded.borrow_and_update();
                     match prepare_operation(&self.0, &identity, request) {
                         Err(refusal) => {
+                            if let Some(watch) = watch {
+                                watch.finish(None, true);
+                            }
                             stream::once(async move { hasura_response(refusal) }).boxed()
                         }
                         Ok(PreparedOperation {
@@ -1295,39 +1594,68 @@ async fn assemble(
                             )
                             .then(move |mut response| {
                                 let write = Arc::clone(&write);
+                                // With the first answer, which is a query's
+                                // or a mutation's only one.
+                                let watch = watch.take();
                                 async move {
                                     settle_write(&write, &mut response).await;
+                                    if let Some(watch) = watch {
+                                        watch.finish(None, !response.errors.is_empty());
+                                    }
                                     hasura_response(postrust_graphql::hasura::envelope(response))
                                 }
                             });
-                            let Some(exp) = expires_at else {
-                                return responses.boxed();
-                            };
                             // A subscription outlives the token it started
-                            // under. It stops when the token expires, with one
-                            // last message saying why, rather than pushing rows
-                            // to an identity that is no longer valid.
-                            let deadline =
-                                Box::pin(tokio::time::sleep(until_expired(exp, unix_now())));
+                            // under, and the permissions too. It stops when
+                            // the token expires or the metadata changes, with
+                            // one last message saying why, rather than pushing
+                            // rows to an identity that is no longer valid or
+                            // under a rule that no longer stands. A client
+                            // that subscribes again is answered from the
+                            // schema now in use.
+                            let deadline = expires_at.map(|exp| {
+                                Box::pin(tokio::time::sleep(until_expired(exp, unix_now())))
+                            });
                             stream::unfold(
-                                (responses.boxed(), deadline, false),
-                                |(mut responses, mut deadline, over)| async move {
+                                (responses.boxed(), deadline, superseded, false),
+                                |(mut responses, mut deadline, mut superseded, over)| async move {
                                     if over {
                                         return None;
                                     }
-                                    tokio::select! {
-                                        // The deadline first: when a row and the
-                                        // expiry are both ready, the row is not sent.
+                                    let expired = async {
+                                        match deadline.as_mut() {
+                                            Some(deadline) => deadline.await,
+                                            None => std::future::pending().await,
+                                        }
+                                    };
+                                    let changed = async {
+                                        // A sender that is gone will never
+                                        // announce a change.
+                                        if superseded.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    };
+                                    let last = tokio::select! {
+                                        // The endings first: when a row and an
+                                        // ending are both ready, the row is not sent.
                                         biased;
-                                        _ = &mut deadline => Some((
-                                            hasura_response(postrust_graphql::hasura::invalid_jwt(
-                                                JWT_EXPIRED,
-                                            )),
-                                            (responses, deadline, true),
+                                        _ = expired => Some(hasura_response(
+                                            postrust_graphql::hasura::invalid_jwt(JWT_EXPIRED),
                                         )),
-                                        next = responses.next() => next
-                                            .map(|response| (response, (responses, deadline, false))),
-                                    }
+                                        _ = changed => Some(hasura_response(
+                                            postrust_graphql::hasura::denied(PERMISSIONS_CHANGED),
+                                        )),
+                                        next = responses.next() => match next {
+                                            Some(response) => {
+                                                return Some((
+                                                    response,
+                                                    (responses, deadline, superseded, false),
+                                                ))
+                                            }
+                                            None => None,
+                                        },
+                                    };
+                                    last.map(|last| (last, (responses, deadline, superseded, true)))
                                 },
                             )
                             .boxed()
@@ -1344,9 +1672,18 @@ async fn assemble(
             async fn graphql_ws(
                 AxumState(app_state): AxumState<GraphQLAppState>,
                 protocol: async_graphql_axum::GraphQLProtocol,
+                observers: Option<axum::Extension<Observers>>,
                 headers: HeaderMap,
                 ws: axum::extract::ws::WebSocketUpgrade,
             ) -> axum::response::Response {
+                if cookie_from_elsewhere(&headers, &app_state.rest) {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        "the token is in a cookie and the origin is not one of \
+                         PGRST_SERVER_CORS_ORIGINS",
+                    )
+                        .into_response();
+                }
                 ws.protocols(async_graphql::http::ALL_WEBSOCKET_PROTOCOLS)
                     .on_upgrade(move |socket| async move {
                         use async_graphql::futures_util::{SinkExt, StreamExt};
@@ -1369,13 +1706,14 @@ async fn assemble(
                         let protocol_served = async_graphql_axum::GraphQLWebSocket::new_with_pair(
                             sink,
                             socket_stream,
-                            WebSocketExecutor(app_state),
+                            WebSocketExecutor(app_state, observers.map(|o| o.0)),
                             protocol,
                         )
                         .on_connection_init(move |payload| async move {
                             let headers = connection_headers(headers, &payload);
                             ensure_keys(&init_state, &headers).await;
-                            match graphql_identity(&init_state, headers) {
+                            let hooked = ask_hook(&init_state, &headers).await;
+                            match graphql_identity(&init_state, headers, hooked) {
                                 Ok(identity) => {
                                     if let Some(exp) = identity.expires_at {
                                         let _ = expiry_known.send(exp);
@@ -1609,6 +1947,234 @@ async fn assemble(
     Ok(App { router: app, state })
 }
 
+/// The GraphQL metadata document, from wherever the environment says it is.
+///
+/// `PGRST_GRAPHQL_HASURA_METADATA` where that is set, and otherwise
+/// `PGRST_GRAPHQL_METADATA` -- or `PGRST_GRAPHQL_NAMES`, which is what it was
+/// called when names were all it held, and which a deployment already setting
+/// it should not have to change. With none of them, no names and no
+/// permission layer.
+///
+/// An error is a document that was asked for and cannot be used, and is never
+/// answered by going without: serving the derived names instead would answer
+/// every request under a name the client does not send, and serving without
+/// the permissions would answer with rows a rule was written to withhold. At
+/// start-up that stops the server; on a reload the caller keeps the document
+/// it has.
+///
+/// `announce` logs what was read, which is wanted once and not on every
+/// reload.
+#[cfg(feature = "graphql")]
+async fn load_graphql_names(
+    pool: &sqlx::PgPool,
+    announce: bool,
+) -> Result<postrust_graphql::names::NameOverrides> {
+    let found = match graphql_metadata_document(pool, announce).await? {
+        Some(found) => Some(found),
+        None => ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+    };
+    let Some((var, value)) = found else {
+        if graphql_tracked_only() {
+            anyhow::bail!(
+                "{TRACKED_ONLY_VAR} is set and there is no metadata to say which tables                  are tracked; set PGRST_GRAPHQL_METADATA or {HASURA_METADATA_VAR}"
+            );
+        }
+        return Ok(postrust_graphql::names::NameOverrides::default());
+    };
+    let names = postrust_graphql::names::NameOverrides::parse(&value)
+        .map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
+    // A document that names no table would serve nothing to anyone, which is
+    // more likely a document that was emptied by mistake than one meant.
+    if graphql_tracked_only() && names.tracks_nothing() {
+        anyhow::bail!(
+            "{var}: {TRACKED_ONLY_VAR} is set and the document names no table, so nothing              would be served"
+        );
+    }
+    crate::validate::check_document(&names).map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
+    if !announce {
+        return Ok(names);
+    }
+
+    if !names.is_empty() {
+        info!("GraphQL names given for {} tables", names.len());
+    }
+    if names.placed_functions() > 0 {
+        info!(
+            "GraphQL roots given for {} functions",
+            names.placed_functions()
+        );
+    }
+    if names.has_permissions() {
+        info!(
+            "GraphQL permissions given for {} roles, {} grants",
+            names.roles().len(),
+            names.granted()
+        );
+        if names.roles().contains(&postrust_auth::hasura::ADMIN_ROLE) {
+            tracing::warn!(
+                "{var}: the permissions given to the role \"admin\" are not \
+                 applied: a caller speaking as it is an administrator, \
+                 whatever the document says. Rename the role to restrict it"
+            );
+        }
+    }
+    Ok(names)
+}
+
+/// Serve an administrator only the tables the metadata names, as Hasura
+/// serves only what it tracks.
+#[cfg(feature = "graphql")]
+const TRACKED_ONLY_VAR: &str = "PGRST_GRAPHQL_TRACKED_ONLY";
+
+/// Whether `PGRST_GRAPHQL_TRACKED_ONLY` asks for that. Anything but a plain
+/// yes is no, as for the other boolean settings.
+#[cfg(feature = "graphql")]
+fn graphql_tracked_only() -> bool {
+    std::env::var(TRACKED_ONLY_VAR)
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false)
+}
+
+/// Hold every role but an administrator to the metadata's allowlist. Hasura's
+/// `HASURA_GRAPHQL_ENABLE_ALLOWLIST`, which is read too.
+#[cfg(feature = "graphql")]
+const ALLOWLIST_VAR: &str = "PGRST_GRAPHQL_ENABLE_ALLOWLIST";
+
+/// Whether either spelling asks for that; ours wins where both are set.
+/// Anything but a plain yes is no, as for the other boolean settings.
+#[cfg(feature = "graphql")]
+fn graphql_allowlist_enforced() -> bool {
+    [ALLOWLIST_VAR, "HASURA_GRAPHQL_ENABLE_ALLOWLIST"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok())
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+}
+
+/// Hasura's own metadata, read where it is and translated into the document
+/// `PGRST_GRAPHQL_METADATA` would have held.
+#[cfg(feature = "graphql")]
+const HASURA_METADATA_VAR: &str = "PGRST_GRAPHQL_HASURA_METADATA";
+
+/// Refuse metadata this server would enforce less of than Hasura did.
+#[cfg(feature = "hasura-metadata")]
+const HASURA_METADATA_STRICT_VAR: &str = "PGRST_GRAPHQL_HASURA_METADATA_STRICT";
+
+/// Whether `PGRST_GRAPHQL_HASURA_METADATA_STRICT` asks for that. Anything but
+/// a plain yes is no, as for the other boolean settings.
+#[cfg(feature = "hasura-metadata")]
+fn hasura_metadata_strict() -> bool {
+    std::env::var(HASURA_METADATA_STRICT_VAR)
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false)
+}
+
+/// The document from `PGRST_GRAPHQL_HASURA_METADATA`, as the variable's name
+/// and the JSON it stands for, or `None` when the variable is not set.
+///
+/// The value is a path -- to an export, or to a metadata directory as the
+/// Hasura CLI lays one out -- or the word `database`, for the row Hasura keeps
+/// in `hdb_catalog.hdb_metadata` of the database this server is connected to.
+///
+/// Everything that could go wrong here stops the start rather than falling
+/// back to no document, because no document means no permission layer:
+/// metadata that cannot be read, a build without the feature that reads it,
+/// and the variable set beside `PGRST_GRAPHQL_METADATA`, where which of the
+/// two decides what a role may see would otherwise be an accident of order.
+#[cfg(feature = "graphql")]
+async fn graphql_metadata_document(
+    pool: &sqlx::PgPool,
+    announce: bool,
+) -> Result<Option<(&'static str, String)>> {
+    let Ok(value) = std::env::var(HASURA_METADATA_VAR) else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Some(other) = ["PGRST_GRAPHQL_METADATA", "PGRST_GRAPHQL_NAMES"]
+        .into_iter()
+        .find(|name| std::env::var(name).is_ok())
+    {
+        anyhow::bail!(
+            "{HASURA_METADATA_VAR} and {other} are both set; each says what a role may \
+             see, so set one"
+        );
+    }
+
+    #[cfg(not(feature = "hasura-metadata"))]
+    {
+        let _ = (pool, announce);
+        anyhow::bail!(
+            "{HASURA_METADATA_VAR} is set, and this build cannot read Hasura metadata: \
+             it was compiled without the `hasura-metadata` feature. Convert the metadata \
+             with scripts/hasura-names.py and set PGRST_GRAPHQL_METADATA instead"
+        );
+    }
+
+    #[cfg(feature = "hasura-metadata")]
+    {
+        use postrust_hasura_metadata as hasura;
+
+        const DEFAULT_SCHEMA: &str = "public";
+        let converted = if value.eq_ignore_ascii_case("database") {
+            hasura::load_from_database(pool, DEFAULT_SCHEMA).await
+        } else {
+            hasura::load(&hasura::Source::from_path(value), DEFAULT_SCHEMA)
+        }
+        .map_err(|e| anyhow::anyhow!("{HASURA_METADATA_VAR}: {e}"))?;
+
+        // Each of these is something Hasura enforced that this server will
+        // not. Said once at start-up rather than left to be found -- or, where
+        // the deployment asked for it, a reason not to serve at all.
+        if hasura_metadata_strict() && !converted.warnings.is_empty() {
+            let listed: Vec<String> = converted
+                .warnings
+                .iter()
+                .map(|warning| format!("{}: {}", warning.at, warning.message))
+                .collect();
+            anyhow::bail!(
+                "{HASURA_METADATA_VAR}: {} thing(s) in the metadata would not be enforced, and \
+                 {HASURA_METADATA_STRICT_VAR} is set: {}",
+                listed.len(),
+                listed.join("; ")
+            );
+        }
+        if announce {
+            for warning in &converted.warnings {
+                tracing::warn!("{HASURA_METADATA_VAR}: {}: {}", warning.at, warning.message);
+            }
+            info!(
+                "Hasura metadata read from {}",
+                if value.eq_ignore_ascii_case("database") {
+                    "hdb_catalog.hdb_metadata"
+                } else {
+                    value
+                }
+            );
+        }
+        let document = converted.document.to_string();
+        // Metadata that tracks nothing converts to a document with no
+        // permissions in it, and a document with no permissions is no
+        // permission layer: every role would be answered by its database
+        // grants alone. In Hasura the same metadata shows such a role nothing,
+        // so starting would turn "nothing" into "everything granted".
+        let declares = postrust_graphql::names::NameOverrides::parse(&document)
+            .map(|names| names.has_permissions())
+            .unwrap_or(true);
+        if !declares {
+            anyhow::bail!(
+                "{HASURA_METADATA_VAR}: the metadata tracks no tables, so it would be served \
+                 with no permission layer at all. Unset the variable to serve by database \
+                 grants alone, or point it at metadata that tracks the tables"
+            );
+        }
+        Ok(Some((HASURA_METADATA_VAR, document)))
+    }
+}
+
 /// Reload the REST schema cache on `NOTIFY <channel>`.
 ///
 /// Reconnects on its own: a listening connection is dropped by a restart of
@@ -1679,8 +2245,8 @@ fn spawn_schema_reloader(
 /// The new state is built beside the old one and swapped in only once it is
 /// whole: a schema that cannot be built leaves the previous one serving, as a
 /// failed reload of the REST cache does. Enum tables are read again, since a
-/// migration may add a value; the permission document is kept from start-up,
-/// since it is not part of what a migration notifies about. The subscription
+/// migration may add a value, and so is the metadata document, since what a
+/// role may see changes without the schema changing. The subscription
 /// broker carries over to the new state, so a subscription opened on the old
 /// schema keeps receiving notifications, and listens on any table the new
 /// one adds.
@@ -1690,12 +2256,35 @@ fn spawn_graphql_rebuilder(
     current: Arc<std::sync::RwLock<Option<Arc<postrust_graphql::handler::GraphQLState>>>>,
     mut config: postrust_graphql::schema::SchemaConfig,
     mut reloads: tokio::sync::watch::Receiver<u64>,
+    metadata_changed: tokio::sync::watch::Sender<u64>,
 ) {
     use postrust_graphql::handler::GraphQLState;
 
     tokio::spawn(async move {
+        // Whether a document read since the last schema that was built
+        // differs from the one that schema was built from. Kept across
+        // reloads: if the rebuild fails, the old schema and its permissions
+        // go on serving, and the streams started on it are told only once a
+        // schema with the new ones actually is.
+        let mut metadata_differs = false;
         while reloads.changed().await.is_ok() {
             let cache = Arc::new(state.schema_cache().await.clone());
+            // The document is read again, so a permission changed in it takes
+            // a notification and not a restart. One that can no longer be
+            // read, or that would now grant by saying nothing, is not a
+            // reason to serve without it: the one in use stays in use.
+            match load_graphql_names(&state.pool, false).await {
+                Ok(names) => {
+                    if names != config.names {
+                        info!("GraphQL metadata changed and was read again");
+                        metadata_differs = true;
+                    }
+                    config.names = names;
+                }
+                Err(e) => error!(
+                    "GraphQL metadata could not be read again, keeping the previous one: {e}"
+                ),
+            }
             config.enum_values = read_enum_values(&state.pool, &cache, &config.names).await;
             let mut next = match GraphQLState::new(state.pool.clone(), cache, config.clone()) {
                 Ok(next) => next,
@@ -1715,6 +2304,9 @@ fn spawn_graphql_rebuilder(
             }
             *current.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(next));
             info!("GraphQL schema rebuilt");
+            if std::mem::take(&mut metadata_differs) {
+                metadata_changed.send_modify(|n| *n += 1);
+            }
         }
     });
 }

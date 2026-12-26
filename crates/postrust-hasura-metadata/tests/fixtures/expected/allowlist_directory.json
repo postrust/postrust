@@ -1,0 +1,70 @@
+{
+  "allowlist": [
+    {
+      "name": "allowed-queries/articles",
+      "query": "{ article { id } }"
+    },
+    {
+      "name": "staff/titles",
+      "query": "{ article { title } }",
+      "roles": [
+        "editor"
+      ]
+    }
+  ],
+  "tables": {
+    "public.article": {
+      "declared_relationships": [],
+      "permissions": {
+        "editor": {
+          "select": {
+            "columns": [
+              "id",
+              "title"
+            ],
+            "filter": {
+              "editor_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "manager": {
+          "select": {
+            "columns": [
+              "id",
+              "title"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "editor_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "author_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "user": {
+          "select": {
+            "columns": [
+              "id",
+              "title"
+            ],
+            "filter": {
+              "author_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

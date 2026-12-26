@@ -38,6 +38,11 @@ use async_graphql::{Response, ServerError};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+/// What an error PostgreSQL raised carries as its source, so that it is not
+/// taken for anything else.
+#[derive(Debug)]
+pub(crate) struct FromDatabase;
+
 /// Hasura's `extensions.code` for a server error.
 ///
 /// The code is inferred from the error's own extensions where the resolver
@@ -68,6 +73,9 @@ fn code_for(error: &ServerError) -> &'static str {
                 "data-exception" => "data-exception",
                 "not-supported" => "not-supported",
                 "parse-failed" => "parse-failed",
+                // Another server's fault, or its refusal: Hasura's code for
+                // what a remote schema answered.
+                "remote-schema-error" => "remote-schema-error",
                 _ => "unexpected",
             };
         }
@@ -102,6 +110,14 @@ fn code_for(error: &ServerError) -> &'static str {
         // database error sends a client looking in the wrong place.
         || message.starts_with("variable \"")
     {
+        "validation-failed"
+    } else if error.path.is_empty() && error.source::<FromDatabase>().is_none() {
+        // Refused before any field was resolved: the document was checked
+        // against the schema and found wanting -- a required argument left
+        // out, a selection with no fields, two answers under one name, a
+        // directive nobody defined. No statement was sent, so it is not the
+        // database's error, whatever the words are; an error a resolver
+        // raises says where in the answer it was.
         "validation-failed"
     } else {
         "postgres-error"
@@ -155,6 +171,33 @@ fn path_for(error: &ServerError) -> String {
     rendered
 }
 
+/// An extension a resolver sets to `true` on an error whose extensions are
+/// another party's words and are passed on as they are: an action's handler
+/// refusing a request with a code of its own. Without it a code this server
+/// does not know is answered as `unexpected` and every other extension is
+/// dropped, which is right for an error of this server's making.
+pub const EXTENSIONS_VERBATIM: &str = "postrust:verbatim";
+
+/// The extensions of an error marked [`EXTENSIONS_VERBATIM`], with the path
+/// and the code Hasura always gives filled in where they are missing.
+fn verbatim(error: &ServerError) -> Option<Value> {
+    let extensions = error.extensions.as_ref()?;
+    if extensions.get(EXTENSIONS_VERBATIM).map(value_of) != Some(Value::Bool(true)) {
+        return None;
+    }
+    let Value::Object(mut passed) = serde_json::to_value(extensions).ok()? else {
+        return None;
+    };
+    passed.remove(EXTENSIONS_VERBATIM);
+    if !passed.get("code").is_some_and(Value::is_string) {
+        passed.insert("code".to_string(), json!("unexpected"));
+    }
+    if !passed.get("path").is_some_and(Value::is_string) {
+        passed.insert("path".to_string(), json!(path_for(error)));
+    }
+    Some(Value::Object(passed))
+}
+
 /// Convert an async-graphql response into Hasura's envelope.
 pub fn envelope(response: Response) -> Value {
     if !response.errors.is_empty() {
@@ -162,6 +205,9 @@ pub fn envelope(response: Response) -> Value {
             .errors
             .iter()
             .map(|error| {
+                if let Some(extensions) = verbatim(error) {
+                    return json!({"message": error.message, "extensions": extensions});
+                }
                 json!({
                     "message": error.message,
                     "extensions": {
@@ -297,6 +343,15 @@ fn refused(message: &str, code: &str) -> Value {
     let mut response = Response::new(async_graphql::Value::Null);
     response.errors = vec![error];
     envelope(response)
+}
+
+/// An operation that is not on an enforced allowlist. Hasura's words and
+/// code for it.
+//
+// Hidden for the reason `denied` is.
+#[doc(hidden)]
+pub fn not_allowed() -> Value {
+    refused("query is not allowed", "validation-failed")
 }
 
 /// Whether the request is an Apollo persisted-query handshake.
@@ -492,6 +547,28 @@ mod tests {
         assert_eq!(code_for(&error), "validation-failed");
     }
 
+    /// What decides it, where the words do not: whether any field had been
+    /// reached. Hasura says `validation-failed` of a document it refused, and
+    /// this said `postgres-error` of one no statement was ever sent for.
+    #[test]
+    fn a_refusal_before_any_field_is_resolved_is_a_failed_validation() {
+        let unresolved =
+            ServerError::new("Field \"widgets\" must have a selection of subfields", None);
+        assert_eq!(code_for(&unresolved), "validation-failed");
+        let mut resolving = ServerError::new("division by zero", None);
+        resolving.path = vec![async_graphql::PathSegment::Field("widgets".to_string())];
+        assert_eq!(code_for(&resolving), "postgres-error");
+        // And what the database said is the database's, wherever it is
+        // reported from.
+        let raised = async_graphql::Error {
+            message: "operator does not exist: jsonb = text".to_string(),
+            source: Some(std::sync::Arc::new(FromDatabase)),
+            extensions: None,
+        }
+        .into_server_error(async_graphql::Pos::default());
+        assert_eq!(code_for(&raised), "postgres-error");
+    }
+
     #[test]
     fn a_constraint_message_is_coded_as_one() {
         let error = ServerError::new("duplicate key value violates unique constraint", None);
@@ -547,6 +624,9 @@ pub fn prepare(
     introspection_disabled_for: Option<&str>,
 ) -> Result<async_graphql::Request, (async_graphql::Request, Vec<ServerError>)> {
     let mut request = rewrite_document(schema, request);
+    for value in request.variables.values_mut() {
+        number_variables(value);
+    }
     // Parsed again rather than threaded through: `set_parsed_query` takes the
     // document by value and gives nothing back, and re-parsing a document that
     // has already parsed once is not where the time goes.
@@ -570,10 +650,50 @@ pub fn prepare(
             ))
         }
     };
+    if let Some(error) = second_subscription_root(&doc, request.operation_name.as_deref()) {
+        return Err((request, vec![error]));
+    }
     if let Some(schema) = schema {
         if let Some(role) = introspection_disabled_for {
             if let Some(error) = introspection_refusal(&doc, role) {
                 return Err((request, vec![error]));
+            }
+        }
+        // The document as `rewrite_document` left its declarations: this is
+        // the source text parsed again, where `float8` is still `float8`.
+        let mut doc = doc;
+        {
+            use async_graphql::parser::types::DocumentOperations;
+            let rename = |operation: &mut async_graphql::Positioned<
+                async_graphql::parser::types::OperationDefinition,
+            >| {
+                for definition in &mut operation.node.variable_definitions {
+                    hasura_scalar_name(&mut definition.node.var_type.node, &|name| {
+                        schema.registry().types.contains_key(name)
+                    });
+                }
+            };
+            match &mut doc.operations {
+                DocumentOperations::Single(operation) => rename(operation),
+                DocumentOperations::Multiple(operations) => {
+                    operations.values_mut().for_each(rename)
+                }
+            }
+        }
+        {
+            use async_graphql::parser::types::DocumentOperations;
+            let operations: Vec<_> = match &doc.operations {
+                DocumentOperations::Single(operation) => vec![operation],
+                DocumentOperations::Multiple(operations) => operations.values().collect(),
+            };
+            for definition in operations
+                .iter()
+                .flat_map(|operation| &operation.node.variable_definitions)
+            {
+                let declared = definition.node.var_type.node.to_string();
+                if let Some(given) = request.variables.get_mut(&definition.node.name.node) {
+                    coerce_given(schema.registry(), given, &declared, false);
+                }
             }
         }
         let mut errors = variable_errors(&doc, schema.registry(), &request.variables);
@@ -596,6 +716,48 @@ pub fn prepare(
     }
     let _ = &mut request;
     Ok(request)
+}
+
+/// The refusal of a subscription that selects more than one root field.
+///
+/// The specification allows a subscription one, and Hasura refuses a second.
+/// Run, the two were two streams answered one at a time under one operation
+/// id, each message holding half of what was asked for.
+///
+/// Counted over the fields written in the operation itself. A fragment spread
+/// at the root is left to run as it did: what it holds is not known without
+/// resolving it, and one root behind a fragment is an ordinary subscription.
+fn second_subscription_root(
+    doc: &async_graphql::parser::types::ExecutableDocument,
+    named: Option<&str>,
+) -> Option<ServerError> {
+    use async_graphql::parser::types::{DocumentOperations, OperationType, Selection};
+
+    let operation = match &doc.operations {
+        DocumentOperations::Single(one) => one,
+        DocumentOperations::Multiple(many) => match named {
+            Some(name) => many.get(name)?,
+            None if many.len() == 1 => many.values().next()?,
+            None => return None,
+        },
+    };
+    if operation.node.ty != OperationType::Subscription {
+        return None;
+    }
+    let mut fields = operation
+        .node
+        .selection_set
+        .node
+        .items
+        .iter()
+        .filter(|item| matches!(item.node, Selection::Field(_)));
+    fields.next()?;
+    let second = fields.next()?;
+    Some(coded(
+        "subscriptions must select one top level field".to_string(),
+        second.pos,
+        "$.selectionSet",
+    ))
 }
 
 /// Whether a document asks the schema about itself, and the refusal if so.
@@ -714,6 +876,33 @@ fn rewrite_document(
         }
     }
 
+    let mut edited = false;
+
+    // `query @cached(ttl: 60) { ... }` asks Hasura's paid edition to answer
+    // from a cache. The edition anyone runs for nothing accepts the directive
+    // and answers as it would have; so does this, rather than refusing a
+    // document for a hint it has no use for. Only on a query, where it means
+    // something: anywhere else it is still a directive nobody declared.
+    {
+        let mut uncache = |operation: &mut async_graphql::Positioned<
+            async_graphql::parser::types::OperationDefinition,
+        >| {
+            if operation.node.ty != async_graphql::parser::types::OperationType::Query {
+                return;
+            }
+            let before = operation.node.directives.len();
+            operation
+                .node
+                .directives
+                .retain(|directive| directive.node.name.node != "cached");
+            edited |= operation.node.directives.len() != before;
+        };
+        match &mut doc.operations {
+            DocumentOperations::Single(operation) => uncache(operation),
+            DocumentOperations::Multiple(operations) => operations.values_mut().for_each(uncache),
+        }
+    }
+
     // Every variable named anywhere in the document, rather than per operation.
     // Over-counting only keeps a declaration that would have been kept before,
     // and a variable declared by one operation and used by another is exactly
@@ -731,7 +920,6 @@ fn rewrite_document(
         from_selection_set(&fragment.node.selection_set.node, &mut used);
     }
 
-    let mut edited = false;
     {
         let mut prune = |operation: &mut async_graphql::Positioned<
             async_graphql::parser::types::OperationDefinition,
@@ -746,6 +934,29 @@ fn rewrite_document(
         match &mut doc.operations {
             DocumentOperations::Single(operation) => prune(operation),
             DocumentOperations::Multiple(operations) => operations.values_mut().for_each(prune),
+        }
+    }
+
+    // A variable declared by the name Hasura gives a type this schema calls
+    // something else. A `double precision` column is `float8` there and
+    // `Float` here, so `query ($x: float8!)` -- which is what a client written
+    // against Hasura sends, and what its code generator writes -- named a type
+    // that does not exist. Read as the type this schema has for it, unless
+    // the schema has one of that name after all.
+    if let Some(schema) = schema {
+        let registry = schema.registry();
+        let mut rename = |operation: &mut async_graphql::Positioned<
+            async_graphql::parser::types::OperationDefinition,
+        >| {
+            for definition in &mut operation.node.variable_definitions {
+                edited |= hasura_scalar_name(&mut definition.node.var_type.node, &|name| {
+                    registry.types.contains_key(name)
+                });
+            }
+        };
+        match &mut doc.operations {
+            DocumentOperations::Single(operation) => rename(operation),
+            DocumentOperations::Multiple(operations) => operations.values_mut().for_each(rename),
         }
     }
 
@@ -801,6 +1012,62 @@ fn rewrite_document(
     request
 }
 
+/// Make a number of each variable that arrived as the text of one.
+///
+/// `serde_json` is built here with `arbitrary_precision`, and with it a
+/// fractional number read into async-graphql's value type arrives as a
+/// one-key object holding its digits -- the generic path cannot know it is
+/// looking at a number. An integer is unaffected. So `{"x": 0.5}` for a
+/// `$x: Float!` was an object where a `Float` was expected, and the request
+/// was refused: `Invalid value for argument ..., expected type "Float"`.
+/// Every fractional number in a variable was, for any column that is typed.
+fn number_variables(value: &mut async_graphql::Value) {
+    use async_graphql::Value;
+    const NUMBER_AS_TEXT: &str = "$serde_json::private::Number";
+    match value {
+        Value::List(items) => items.iter_mut().for_each(number_variables),
+        Value::Object(fields) => {
+            let number = match (fields.len(), fields.get(NUMBER_AS_TEXT)) {
+                // Parsed as a number, not through a float: the digits are kept
+                // as written, which is what a `numeric` and a forwarded
+                // document both need.
+                (1, Some(Value::String(text))) => text.parse::<async_graphql::Number>().ok(),
+                _ => None,
+            };
+            match number {
+                Some(number) => *value = Value::Number(number),
+                None => fields.values_mut().for_each(number_variables),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rename a type Hasura calls by its PostgreSQL name to what it is called
+/// here, wherever in a list it sits. Returns whether anything was renamed.
+fn hasura_scalar_name(
+    declared: &mut async_graphql::parser::types::Type,
+    exists: &dyn Fn(&str) -> bool,
+) -> bool {
+    use async_graphql::parser::types::BaseType;
+    match &mut declared.base {
+        BaseType::List(inner) => hasura_scalar_name(inner, exists),
+        BaseType::Named(name) => {
+            let ours = match name.as_str() {
+                "float8" => "Float",
+                "smallint" => "Int",
+                "bpchar" => "String",
+                _ => return false,
+            };
+            if exists(name.as_str()) {
+                return false;
+            }
+            *name = async_graphql::Name::new(ours);
+            true
+        }
+    }
+}
+
 /// Coerce the written values of one selection set, and of everything under it.
 ///
 /// Type-directed, the same walk [`Usage`] makes: a field names its arguments,
@@ -834,7 +1101,7 @@ fn coerce_selection_set(
                         continue;
                     };
                     let ty = argument.ty.clone();
-                    edited |= coerce_value(registry, &mut value.node, &ty);
+                    edited |= coerce_value(registry, &mut value.node, &ty, false);
                 }
                 if let Some(meta) = meta {
                     let inner = MetaTypeName::concrete_typename(&meta.ty).to_string();
@@ -863,6 +1130,9 @@ fn coerce_value(
     registry: &async_graphql::registry::Registry,
     value: &mut async_graphql_value::Value,
     expected: &str,
+    // Whether this is a column being written, where an array may be given as
+    // PostgreSQL writes one.
+    column: bool,
 ) -> bool {
     use async_graphql::registry::{MetaType, MetaTypeName};
     use async_graphql_value::Value;
@@ -877,7 +1147,7 @@ fn coerce_value(
             };
             let mut edited = false;
             for item in items {
-                edited |= coerce_value(registry, item, &inner);
+                edited |= coerce_value(registry, item, &inner, column);
             }
             edited
         }
@@ -896,13 +1166,24 @@ fn coerce_value(
                 .collect();
             let mut edited = false;
             for (key, ty) in types {
+                let array = array_place(name, key.as_str());
                 if let Some(item) = fields.get_mut(&key) {
-                    edited |= coerce_value(registry, item, &ty);
+                    edited |= coerce_value(registry, item, &ty, array);
                 }
             }
             edited
         }
         Value::String(text) => {
+            // `numbers: "{5,6}"` for an array column: Hasura hands the text to
+            // PostgreSQL, which reads it as the array it spells.
+            if column {
+                if let MetaTypeName::List(item) = MetaTypeName::create(expected).unwrap_non_null() {
+                    if let Some(list) = array_as_written(text, item) {
+                        *value = list;
+                        return true;
+                    }
+                }
+            }
             let Some(coerced) = as_written(text, MetaTypeName::concrete_typename(expected)) else {
                 return false;
             };
@@ -911,6 +1192,132 @@ fn coerce_value(
         }
         _ => false,
     }
+}
+
+/// Whether a key of an input object is where an array column's value goes:
+/// a row being written, or an array compared with one. `_in` is not, since
+/// its list is of values to compare with.
+fn array_place(input: &str, key: &str) -> bool {
+    input.ends_with("_insert_input")
+        || input.ends_with("_set_input")
+        || (input.ends_with("_array_comparison_exp") && !matches!(key, "_in" | "_nin"))
+}
+
+/// What a variable was given, read as what it was declared: `"1"` for an
+/// `Int!` is 1, as it is where the document writes it. A value with no place
+/// in the document cannot be rewritten there, so it is rewritten here.
+fn coerce_given(
+    registry: &async_graphql::registry::Registry,
+    value: &mut async_graphql::Value,
+    expected: &str,
+    column: bool,
+) {
+    use async_graphql::registry::{MetaType, MetaTypeName};
+    use async_graphql::Value;
+
+    match value {
+        Value::List(items) => {
+            let inner = match MetaTypeName::create(expected).unwrap_non_null() {
+                MetaTypeName::List(inner) => inner.to_string(),
+                _ => expected.to_string(),
+            };
+            for item in items {
+                coerce_given(registry, item, &inner, column);
+            }
+        }
+        Value::Object(fields) => {
+            let name = MetaTypeName::concrete_typename(expected);
+            let Some(MetaType::InputObject { input_fields, .. }) = registry.types.get(name) else {
+                return;
+            };
+            for (key, item) in fields.iter_mut() {
+                if let Some(field) = input_fields.get(key.as_str()) {
+                    coerce_given(registry, item, &field.ty, array_place(name, key.as_str()));
+                }
+            }
+        }
+        Value::String(text) => {
+            let read = match MetaTypeName::create(expected).unwrap_non_null() {
+                MetaTypeName::List(item) if column => array_as_written(text, item),
+                _ => as_written(text, MetaTypeName::concrete_typename(expected)),
+            };
+            if let Some(read) = read.and_then(|read| read.into_const()) {
+                *value = read;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// PostgreSQL's text for an array, read as the list it spells: `{5,6}`,
+/// `{"a b",c}`, `{{1,2},{3,4}}`, with `NULL` for an absent item. Nothing if it
+/// is not that, and then it is refused as the string it is.
+fn array_as_written(text: &str, item: &str) -> Option<async_graphql_value::Value> {
+    use async_graphql::registry::MetaTypeName;
+    use async_graphql_value::Value;
+    type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+    fn items(chars: &mut Chars<'_>, item: &str) -> Option<Value> {
+        if chars.next()? != '{' {
+            return None;
+        }
+        let mut found = Vec::new();
+        if chars.peek() == Some(&'}') {
+            chars.next();
+            return Some(Value::List(found));
+        }
+        loop {
+            match chars.peek()? {
+                '{' => found.push(items(chars, item)?),
+                '"' => {
+                    chars.next();
+                    let mut quoted = String::new();
+                    loop {
+                        match chars.next()? {
+                            '\\' => quoted.push(chars.next()?),
+                            '"' => break,
+                            other => quoted.push(other),
+                        }
+                    }
+                    found.push(Value::String(quoted));
+                }
+                _ => {
+                    let mut bare = String::new();
+                    while let Some(&next) = chars.peek() {
+                        match next {
+                            ',' | '}' => break,
+                            '\\' => {
+                                chars.next();
+                                bare.push(chars.next()?);
+                            }
+                            other => {
+                                bare.push(other);
+                                chars.next();
+                            }
+                        }
+                    }
+                    let bare = bare.trim();
+                    if bare.is_empty() {
+                        return None;
+                    }
+                    found.push(match bare.eq_ignore_ascii_case("null") {
+                        true => Value::Null,
+                        false => as_written(bare, MetaTypeName::concrete_typename(item))
+                            .unwrap_or_else(|| Value::String(bare.to_string())),
+                    });
+                }
+            }
+            match chars.next()? {
+                ',' => continue,
+                '}' => return Some(Value::List(found)),
+                _ => return None,
+            }
+        }
+    }
+
+    let mut chars = text.trim().chars().peekable();
+    let list = items(&mut chars, item)?;
+    chars.next().is_none().then_some(list)
 }
 
 /// A string read as the type it was written where, if it can be.
@@ -1323,9 +1730,11 @@ impl Usage<'_> {
                     self.enumerated(&given, expected, pos, path, true);
                     self.label_path(&given, expected, pos, path);
                     self.raster_hex(&given, expected, pos, path);
+                    self.unreadable_within(&given, expected, pos, path);
                 }
             }
             Value::Enum(_) | Value::String(_) => {
+                self.unreadable(value, expected, pos, path);
                 self.enumerated(value, expected, pos, path, false);
                 self.label_path(value, expected, pos, path);
                 self.raster_hex(value, expected, pos, path);
@@ -1401,6 +1810,132 @@ impl Usage<'_> {
 }
 
 impl Usage<'_> {
+    /// Text written where a number or a boolean belongs, which is not one.
+    ///
+    /// Hasura hands a column's value to PostgreSQL as text, so `id: {_eq:
+    /// "one"}` is PostgreSQL's to refuse, and what a client is told is a
+    /// `data-exception` in PostgreSQL's words. Text that does read as the type
+    /// has been rewritten to it before this walk, for a written value; here it
+    /// is only passed over.
+    fn unreadable(
+        &mut self,
+        value: &async_graphql_value::Value,
+        expected: &str,
+        pos: async_graphql::Pos,
+        path: &str,
+    ) {
+        use async_graphql::registry::MetaTypeName;
+        let async_graphql_value::Value::String(text) = value else {
+            return;
+        };
+        // The engine's own Int, and it says so itself.
+        if path.ends_with(".args.limit") {
+            return;
+        }
+        let named = MetaTypeName::concrete_typename(expected);
+        let read_as = match named {
+            "Int" => "integer",
+            "Float" => "double precision",
+            "Boolean" => "boolean",
+            _ => return,
+        };
+        // Rows to skip are the engine's too, with a wider Int.
+        if path.ends_with(".args.offset") {
+            if text.parse::<i64>().is_err() {
+                self.errors.push(coded(
+                    "expected a 32-bit integer, or a 64-bit integer represented as a string \
+                     for type 'Int', but found a string"
+                        .to_string(),
+                    pos,
+                    path,
+                ));
+            }
+            return;
+        }
+        // Text where an array column's value belongs is PostgreSQL's text for
+        // an array. `_in` takes a list of values instead, and one value
+        // written there is a list of one.
+        if let MetaTypeName::List(item) = MetaTypeName::create(expected).unwrap_non_null() {
+            if !(path.ends_with("._in") || path.ends_with("._nin")) {
+                fn first_text(value: &async_graphql_value::Value) -> Option<&str> {
+                    match value {
+                        async_graphql_value::Value::String(text) => Some(text),
+                        async_graphql_value::Value::List(items) => {
+                            items.iter().find_map(first_text)
+                        }
+                        _ => None,
+                    }
+                }
+                let message = match array_as_written(text, item) {
+                    None => format!("malformed array literal: \"{}\"", text),
+                    Some(list) => match first_text(&list) {
+                        Some(item) => {
+                            format!("invalid input syntax for type {}: \"{}\"", read_as, item)
+                        }
+                        None => return,
+                    },
+                };
+                self.errors
+                    .push(coded_as("data-exception", message, pos, "$"));
+                return;
+            }
+        }
+        if as_written(text, named).is_some() {
+            return;
+        }
+        self.errors.push(coded_as(
+            "data-exception",
+            format!("invalid input syntax for type {}: \"{}\"", read_as, text),
+            pos,
+            "$",
+        ));
+    }
+
+    /// The same, for what a variable was given: a value with no place in the
+    /// document, so it is walked here by the type of where the variable is.
+    fn unreadable_within(
+        &mut self,
+        given: &async_graphql_value::Value,
+        expected: &str,
+        pos: async_graphql::Pos,
+        path: &str,
+    ) {
+        use async_graphql::registry::{MetaType, MetaTypeName};
+        use async_graphql_value::Value;
+        match given {
+            Value::String(_) => self.unreadable(given, expected, pos, path),
+            Value::List(items) => {
+                let inner = match MetaTypeName::create(expected).unwrap_non_null() {
+                    MetaTypeName::List(inner) => inner.to_string(),
+                    _ => expected.to_string(),
+                };
+                for item in items {
+                    self.unreadable_within(item, &inner, pos, path);
+                }
+            }
+            Value::Object(fields) => {
+                let name = MetaTypeName::concrete_typename(expected);
+                let Some(MetaType::InputObject { input_fields, .. }) =
+                    self.registry.types.get(name)
+                else {
+                    return;
+                };
+                let types: Vec<(&Value, String)> = fields
+                    .iter()
+                    .filter_map(|(key, item)| {
+                        input_fields
+                            .get(key.as_str())
+                            .map(|field| (item, field.ty.clone()))
+                    })
+                    .collect();
+                for (item, ty) in types {
+                    self.unreadable_within(item, &ty, pos, path);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `null` written where an object is required.
     ///
     /// `update_author(where: null)` says nothing about which rows, and `where`
@@ -1853,6 +2388,92 @@ fn coded_as(
 #[cfg(test)]
 mod variable_position_tests {
     use super::*;
+
+    /// A fractional number sent as a variable is a number by the time the
+    /// request is validated, wherever in the variable it sits.
+    #[test]
+    fn a_fractional_variable_is_a_number() {
+        // Out of text, so that a trailing zero is there to be kept.
+        let variables: serde_json::Value =
+            serde_json::from_str(r#"{"x": 0.5, "o": {"a": [1.250, 2], "s": "0.5"}}"#)
+                .expect("parses");
+        let request = async_graphql::Request::new("query ($x: Float, $o: jsonb) { a }")
+            .variables(async_graphql::Variables::from_json(variables.clone()));
+        let request = allow_unused_variables(request);
+        let read = serde_json::to_value(&request.variables).expect("serialises");
+        assert_eq!(read.to_string(), variables.to_string());
+        assert!(matches!(
+            request.variables.get("x"),
+            Some(async_graphql::Value::Number(_))
+        ));
+    }
+
+    /// `@cached` on a query is a hint this has no use for, and is dropped;
+    /// anywhere else it is left to be refused.
+    #[test]
+    fn a_query_asked_to_be_cached_is_a_query() {
+        let directives = |query: &str| {
+            let mut request = allow_unused_variables(async_graphql::Request::new(query));
+            request
+                .parsed_query()
+                .expect("parses")
+                .operations
+                .iter()
+                .map(|(_, operation)| operation.node.directives.len())
+                .sum::<usize>()
+        };
+        assert_eq!(directives("query @cached(ttl: 60) { a }"), 0);
+        assert_eq!(directives("query @cached @other { a }"), 1);
+        assert_eq!(directives("mutation @cached { a }"), 1);
+    }
+
+    /// A variable of a type Hasura names after PostgreSQL is one of the type
+    /// this schema has for it, unless the schema has that name itself.
+    #[test]
+    fn a_variable_declared_by_hasuras_name_for_a_type_is_read_as_ours() {
+        let renamed = |declared: &str, taken: &[&str]| {
+            let doc = async_graphql::parser::parse_query(format!("query ($x: {declared}) {{ a }}"))
+                .expect("parses");
+            let async_graphql::parser::types::DocumentOperations::Single(operation) =
+                doc.operations
+            else {
+                panic!("one operation");
+            };
+            let mut declared = operation.node.variable_definitions[0]
+                .node
+                .var_type
+                .node
+                .clone();
+            hasura_scalar_name(&mut declared, &|name| taken.contains(&name));
+            declared.to_string()
+        };
+        assert_eq!(renamed("float8!", &[]), "Float!");
+        assert_eq!(renamed("[smallint!]", &[]), "[Int!]");
+        assert_eq!(renamed("bpchar", &[]), "String");
+        assert_eq!(renamed("numeric!", &[]), "numeric!");
+        assert_eq!(renamed("float8!", &["float8"]), "float8!");
+    }
+
+    /// A subscription is one root field. A second is refused before anything
+    /// runs; a query or a mutation may have as many as it likes.
+    #[test]
+    fn a_subscription_with_a_second_root_is_refused() {
+        let refusal = |document: &str, named: Option<&str>| {
+            let doc = async_graphql::parser::parse_query(document).expect("parses");
+            second_subscription_root(&doc, named).map(|error| error.message)
+        };
+        assert_eq!(
+            refusal("subscription { a: x { id } b: x { id } }", None).as_deref(),
+            Some("subscriptions must select one top level field")
+        );
+        assert_eq!(refusal("subscription { x { id } }", None), None);
+        assert_eq!(refusal("{ a: x { id } b: x { id } }", None), None);
+        assert_eq!(refusal("mutation { a: x { id } b: x { id } }", None), None);
+        // Of two operations, the one that was asked for.
+        let both = "query q { a b } subscription s { a b }";
+        assert_eq!(refusal(both, Some("q")), None);
+        assert!(refusal(both, Some("s")).is_some());
+    }
     use async_graphql::dynamic::*;
 
     /// A schema with the shapes the rule has to reason about: a scalar
@@ -2597,6 +3218,33 @@ mod variable_position_tests {
 
 #[cfg(test)]
 mod coercion_tests {
+    #[test]
+    fn extensions_marked_verbatim_are_passed_on_whole() {
+        let error = |verbatim: bool| {
+            let mut error = super::ServerError::new("no", None);
+            let mut extensions = async_graphql::ErrorExtensionValues::default();
+            extensions.set("code", "out-of-stock");
+            extensions.set("left", 0);
+            if verbatim {
+                extensions.set(super::EXTENSIONS_VERBATIM, true);
+            }
+            error.extensions = Some(extensions);
+            let mut response = super::Response::new(async_graphql::Value::Null);
+            response.errors = vec![error];
+            super::envelope(response)
+        };
+        assert_eq!(
+            error(true),
+            serde_json::json!({"errors": [{"message": "no", "extensions": {
+                "code": "out-of-stock", "left": 0, "path": "$"}}]})
+        );
+        assert_eq!(
+            error(false),
+            serde_json::json!({"errors": [{"message": "no", "extensions": {
+                "code": "unexpected", "path": "$"}}]})
+        );
+    }
+
     use super::*;
     use async_graphql::dynamic::*;
 

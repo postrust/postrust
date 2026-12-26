@@ -1,0 +1,25 @@
+{
+  "functions": {
+    "app.reset": {
+      "roles": [
+        "user",
+        "editor"
+      ]
+    },
+    "public.plain": {},
+    "public.search": {
+      "exposed_as": "query"
+    }
+  },
+  "tables": {
+    "app.user address": {
+      "declared_relationships": [],
+      "name": "user_address",
+      "permissions": {}
+    },
+    "public.author": {
+      "declared_relationships": [],
+      "permissions": {}
+    }
+  }
+}

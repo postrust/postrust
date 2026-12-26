@@ -410,8 +410,8 @@ impl EmbedPlan {
     /// this again. Only the caller knows the shape of its own selection tree, so
     /// the recursion lives there and the SQL assembly lives here.
     ///
-    /// What is done with those rows is the caller's: [`embed_expression`]
-    /// renders them as JSON, [`aggregate_expression`] summarises them.
+    /// What is done with those rows is the caller's: [`Self::embed_expression`]
+    /// renders them as JSON, [`Self::aggregate_expression`] summarises them.
     #[allow(clippy::too_many_arguments)] // one parameter per SQL clause
     pub fn correlated_rows(
         &self,
@@ -537,7 +537,7 @@ impl EmbedPlan {
 
     /// A correlated subselect that yields this relationship as one JSON column.
     ///
-    /// The rows come from [`correlated_rows`]; this decides how they are
+    /// The rows come from [`Self::correlated_rows`]; this decides how they are
     /// rendered -- an array for a to-many relationship, one object or null for
     /// a to-one.
     #[allow(clippy::too_many_arguments)] // one parameter per SQL clause

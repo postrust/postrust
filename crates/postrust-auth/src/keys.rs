@@ -121,6 +121,18 @@ pub enum JwtKeyError {
     #[error("the JWT secret looks like a JSON Web Key but is not valid JSON: {0}")]
     NotJson(String),
 
+    /// The secret is a PEM block: a key or a certificate in the form Hasura's
+    /// `key` takes, and this does not.
+    ///
+    /// Not read as an HMAC secret, which is what its bytes would otherwise
+    /// be: a public key is public, and anyone holding it could then sign a
+    /// token this server believes.
+    #[error(
+        "the JWT secret is a PEM block ({0}), which would be used as an HMAC secret that \
+         anyone holding it can sign with; give the key as a JWK, or a JWKS URL"
+    )]
+    Pem(String),
+
     /// A JSON object that is neither a JWK nor a JWK Set.
     #[error("the JWT secret is a JSON object but neither a JWK (no \"kty\") nor a JWK Set (no \"keys\" array)")]
     NotAKey,
@@ -142,6 +154,44 @@ pub enum JwtKeyError {
     /// [`crate::jwks::check_url`].
     #[error("PGRST_JWT_JWKS_URL: {0}")]
     JwksUrl(String),
+
+    /// `PGRST_JWT_ROLE_CLAIM_KEY` is a path that does not parse; see
+    /// [`crate::check_role_claim_key`].
+    #[error("PGRST_JWT_ROLE_CLAIM_KEY: {key:?} is not a path to a claim: {reason}")]
+    RoleClaimKey {
+        /// The setting, as given.
+        key: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// A Hasura JWT secret that cannot be used; see [`crate::hasura_jwt`].
+    #[error("{variable}: {reason}")]
+    HasuraSecret {
+        /// `HASURA_GRAPHQL_JWT_SECRET`, or `HASURA_GRAPHQL_JWT_SECRETS` and
+        /// which entry.
+        variable: String,
+        /// What is wrong with it. Never any part of a key.
+        reason: String,
+    },
+
+    /// Two settings say different things about the same tokens.
+    #[error("{0}")]
+    Conflict(String),
+}
+
+impl JwtKeyError {
+    /// Whether the message already says which setting it is about. The rest
+    /// are about `PGRST_JWT_SECRET`, which a host puts in front of them.
+    pub fn names_its_setting(&self) -> bool {
+        matches!(
+            self,
+            Self::JwksUrl(_)
+                | Self::RoleClaimKey { .. }
+                | Self::HasuraSecret { .. }
+                | Self::Conflict(_)
+        )
+    }
 }
 
 /// One key, and what it may verify.
@@ -162,6 +212,10 @@ struct Key {
     /// Kept for the `Debug` output; the key material never is.
     kty: &'static str,
     key: DecodingKey,
+    /// The key's own numbers in one spelling, to tell whether two settings
+    /// give the same key: a [`DecodingKey`] cannot be compared. As secret as
+    /// the key.
+    material: String,
 }
 
 impl Key {
@@ -208,6 +262,40 @@ impl std::fmt::Debug for KeySet {
     }
 }
 
+/// What a PEM block in `text` says it holds, if `text` has one: the label of
+/// its first `-----BEGIN ...-----` line, cut short.
+fn pem_label(text: &str) -> Option<String> {
+    let after = text.split_once("-----BEGIN ")?.1;
+    let label = after.split_once("-----")?.0;
+    let known = label
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ');
+    (known && !label.is_empty()).then(|| label.chars().take(40).collect())
+}
+
+/// Whether `text` is a JWK or a set of them.
+fn is_jwk(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text)
+        .is_ok_and(|object| object.contains_key("kty") || object.contains_key("keys"))
+}
+
+/// A key's numbers in one spelling, whatever padding or leading zeros they
+/// were written with.
+fn material(kind: &str, parts: &[&[u8]]) -> String {
+    let mut text = kind.to_string();
+    for part in parts {
+        text.push(':');
+        text.push_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part));
+    }
+    text
+}
+
+/// A big-endian number without leading zeros.
+fn trimmed(bytes: &[u8]) -> &[u8] {
+    let zeros = bytes.iter().take_while(|b| **b == 0).count();
+    bytes.get(zeros..).unwrap_or_default()
+}
+
 /// How long a plain secret should be, in bytes. Shorter ones are warned about.
 const MIN_SECRET_BYTES: usize = 32;
 
@@ -238,6 +326,11 @@ impl KeySet {
             if text.trim_start().starts_with('{') {
                 return Self::from_jwk_json(text);
             }
+            // A PEM block is a key in another form, and never a secret
+            // somebody made up. See `JwtKeyError::Pem`.
+            if let Some(label) = pem_label(text) {
+                return Err(JwtKeyError::Pem(label));
+            }
         }
 
         // Not refused: a deployment already running on one would not start.
@@ -263,8 +356,90 @@ impl KeySet {
                         at: "the JWT secret".into(),
                         reason,
                     })?,
+                material: material("oct", &[&bytes]),
             }],
         })
+    }
+
+    /// The one key of a Hasura JWT secret: `kind` is its `type`, `text` its
+    /// `key`.
+    ///
+    /// `kind` names one algorithm and the key admits that one alone, where
+    /// Hasura accepts any its kind of key can do (an `RS256` secret verifies
+    /// an RS512 token there). A key of another kind than `kind` is refused:
+    /// in particular a PEM block with an `HS*` type, which Hasura takes as the
+    /// bytes of a secret that everybody who has the public key then knows.
+    ///
+    /// Whatever `kid` a token names, this is the key it is checked against, as
+    /// in Hasura, which gives the key none.
+    pub(crate) fn from_hasura(kind: &str, text: &str) -> Result<Self, String> {
+        let hmac = |algorithms: &'static [Algorithm], bits: usize| {
+            if let Some(label) = pem_label(text) {
+                return Err(format!(
+                    "\"type\" is {kind}, a shared secret, and \"key\" is a PEM {label}, which \
+                     is not one: anyone holding it could sign tokens; set \"type\" to the \
+                     algorithm the key is for"
+                ));
+            }
+            if is_jwk(text) {
+                return Err(format!(
+                    "\"type\" is {kind}, a shared secret, and \"key\" is a JSON Web Key; give \
+                     it in PGRST_JWT_SECRET instead"
+                ));
+            }
+            if text.len() < bits / 8 {
+                return Err(format!(
+                    "\"key\" is too short; {kind} needs at least {} bytes",
+                    bits / 8
+                ));
+            }
+            Ok(Key {
+                kid: None,
+                any_kid: true,
+                algorithms,
+                kty: "secret",
+                key: DecodingKey::from_secret(text.as_bytes()).secret_key()?,
+                material: material("oct", &[text.as_bytes()]),
+            })
+        };
+        let public = |alg: &str| {
+            let mut jwk = crate::pem::public_jwk(text).map_err(|e| format!("\"key\": {e}"))?;
+            if let Some(jwk) = jwk.as_object_mut() {
+                jwk.insert("alg".into(), alg.into());
+            }
+            match parse_jwk(&jwk) {
+                Ok(Parsed::Key(key)) => Ok(Key {
+                    any_kid: true,
+                    ..key
+                }),
+                Ok(Parsed::SetAside(reason)) | Err(reason) => Err(format!(
+                    "\"key\" is not a key for \"type\" {kind}: {reason}"
+                )),
+            }
+        };
+        let key = match kind {
+            "HS256" => hmac(&[Algorithm::HS256], 256),
+            "HS384" => hmac(&[Algorithm::HS384], 384),
+            "HS512" => hmac(&[Algorithm::HS512], 512),
+            "RS256" | "RS384" | "RS512" | "ES256" | "ES384" => public(kind),
+            // Hasura's name for it, and the algorithm's own.
+            "Ed25519" | "EdDSA" => public("EdDSA"),
+            "ES512" => Err("\"type\" ES512 is not one this server verifies".into()),
+            other => Err(format!("\"type\" {other:?} is not supported")),
+        }?;
+        Ok(Self { keys: vec![key] })
+    }
+
+    /// Whether `other` holds the same one key as this, and lets it verify at
+    /// least what this does.
+    pub fn is_within(&self, other: &KeySet) -> bool {
+        match (self.keys.as_slice(), other.keys.as_slice()) {
+            ([mine], [theirs]) => {
+                mine.material == theirs.material
+                    && mine.algorithms.iter().all(|alg| theirs.admits(*alg))
+            }
+            _ => false,
+        }
     }
 
     /// Read a JWK, or a JWK Set (`{"keys": [...]}`), from its JSON.
@@ -531,13 +706,15 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Parsed, String> {
         },
     };
 
-    let (kty, family, key): (&'static str, &'static [Algorithm], DecodingKey) = match kty {
+    type Read = (&'static str, &'static [Algorithm], DecodingKey, String);
+    let (kty, family, key, material): Read = match kty {
         "oct" => {
             let k = base64url(required("k")?, "k")?;
             if k.is_empty() {
                 return Err("\"k\" is empty".into());
             }
-            ("oct", HMAC, DecodingKey::from_secret(&k).secret_key()?)
+            let key = DecodingKey::from_secret(&k).secret_key()?;
+            ("oct", HMAC, key, material("oct", &[&k]))
         }
         "RSA" => {
             let (n, e) = (required("n")?, required("e")?);
@@ -548,9 +725,10 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Parsed, String> {
                     "the RSA modulus is {bits} bits; at least {MIN_RSA_BITS} are required"
                 ));
             }
-            base64url(e, "e")?;
+            let exponent = base64url(e, "e")?;
             let key = DecodingKey::from_rsa_components(n, e).map_err(|e| e.to_string())?;
-            ("RSA", RSA, key)
+            let numbers = material("RSA", &[trimmed(&modulus), trimmed(&exponent)]);
+            ("RSA", RSA, key, numbers)
         }
         "EC" => {
             let (family, size): (&'static [Algorithm], usize) = match required("crv")? {
@@ -563,13 +741,16 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Parsed, String> {
                 }
             };
             let (x, y) = (required("x")?, required("y")?);
+            let mut point = Vec::with_capacity(2 * size);
             for (name, coordinate) in [("x", x), ("y", y)] {
-                if base64url(coordinate, name)?.len() != size {
+                let coordinate = base64url(coordinate, name)?;
+                if coordinate.len() != size {
                     return Err(format!("\"{name}\" must be {size} bytes for this curve"));
                 }
+                point.extend(coordinate);
             }
             let key = DecodingKey::from_ec_components(x, y).map_err(|e| e.to_string())?;
-            ("EC", family, key)
+            ("EC", family, key, material("EC", &[&point]))
         }
         "OKP" => {
             match required("crv")? {
@@ -581,11 +762,12 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Parsed, String> {
                 }
             }
             let x = required("x")?;
-            if base64url(x, "x")?.len() != 32 {
+            let point = base64url(x, "x")?;
+            if point.len() != 32 {
                 return Err("\"x\" must be 32 bytes for Ed25519".into());
             }
             let key = DecodingKey::from_ed_components(x).map_err(|e| e.to_string())?;
-            ("OKP", &[Algorithm::EdDSA], key)
+            ("OKP", &[Algorithm::EdDSA], key, material("OKP", &[&point]))
         }
         other => {
             return Ok(Parsed::SetAside(format!(
@@ -612,6 +794,7 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Parsed, String> {
         algorithms,
         kty,
         key,
+        material,
     }))
 }
 
@@ -965,6 +1148,30 @@ mod tests {
             &EncodingKey::from_secret(secret).secret_key().unwrap(),
         );
         assert!(matches!(refusal(&hs256, &config), JwtError::NoSuitableKey));
+    }
+
+    /// A public key is not a secret: anyone has it.
+    #[test]
+    fn a_pem_block_is_refused_and_not_taken_for_a_secret() {
+        let public = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----\n";
+        assert_eq!(
+            KeySet::from_secret(public, false).unwrap_err(),
+            JwtKeyError::Pem("PUBLIC KEY".to_string())
+        );
+        let certificate = format!("  \n{}", public.replace("PUBLIC KEY", "CERTIFICATE"));
+        assert!(matches!(
+            KeySet::from_secret(&certificate, false),
+            Err(JwtKeyError::Pem(_))
+        ));
+        // In base64 too, since that is undone before the secret is read.
+        let encoded = base64::engine::general_purpose::STANDARD.encode(public);
+        assert!(matches!(
+            KeySet::from_secret(&encoded, true),
+            Err(JwtKeyError::Pem(_))
+        ));
+        // Dashes alone do not make one.
+        let plain = "-----BEGIN at the beginning, a secret of more than 32 bytes-----";
+        assert!(KeySet::from_secret(plain, false).is_ok());
     }
 
     #[test]

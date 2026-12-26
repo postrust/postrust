@@ -5,6 +5,7 @@
 //! here is what only a router has: the handler signature, and the `OPTIONS`
 //! layer that has to see paths before the mount is stripped off.
 
+use crate::observe::{Transport, Watch};
 use crate::state::AppState;
 use axum::{
     body::Body,
@@ -16,10 +17,29 @@ use std::sync::Arc;
 
 /// Main request handler.
 pub async fn handle_request(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let mut watch = Watch::start(request.extensions().get(), Transport::Rest);
+    if let Some(watch) = &mut watch {
+        // Taken out of the request, which cannot be borrowed across an await.
+        let (method, uri) = (request.method().clone(), request.uri().clone());
+        let headers = request.headers().clone();
+        watch.rest(&state, &method, uri.path(), &headers).await;
+    }
+    // A gate's refusal is the answer, and the request goes no further.
+    if let Some(Err(refusal)) = watch.as_mut().map(Watch::admit) {
+        if let Some(watch) = watch {
+            watch.finish(Some(refusal.status), true);
+        }
+        return refusal.rest();
+    }
     #[cfg(not(feature = "pg-socket"))]
     let response = postrust_engine::handle(state.as_ref(), request).await;
     #[cfg(feature = "pg-socket")]
     let response = postrust_engine::handle(&via_socket::ViaSocket(state), request).await;
+    if let Some(watch) = watch {
+        let status = response.status();
+        let failed = status.is_client_error() || status.is_server_error();
+        watch.finish(Some(status.as_u16()), failed);
+    }
     response.map(Body::from)
 }
 
@@ -153,6 +173,10 @@ mod via_socket {
 
         fn jwt_cache(&self) -> Option<&JwtCache> {
             self.0.jwt_cache.as_ref()
+        }
+
+        fn base_path(&self) -> &str {
+            self.0.base_path()
         }
     }
 }

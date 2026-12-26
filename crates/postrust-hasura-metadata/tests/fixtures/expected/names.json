@@ -1,0 +1,78 @@
+{
+  "labels.tag_kind": {
+    "declared_relationships": [],
+    "enum": true,
+    "permissions": {}
+  },
+  "public.article": {
+    "declared_relationships": [
+      {
+        "name": "author",
+        "to_one": true,
+        "using": "author_id"
+      },
+      {
+        "name": "issue",
+        "to_one": true,
+        "using": "number,year"
+      },
+      {
+        "after_parent": true,
+        "columns": {
+          "id": "article_id"
+        },
+        "name": "tags",
+        "table": "labels.tag",
+        "to_one": false
+      },
+      {
+        "name": "revisions",
+        "to_one": false,
+        "using": "revision.a,b"
+      }
+    ],
+    "permissions": {}
+  },
+  "public.author": {
+    "columns": {
+      "born": "birthday",
+      "id": "AuthorId"
+    },
+    "comments": {
+      "columns": {
+        "bio": "In their own words",
+        "born": ""
+      },
+      "computed_fields": {
+        "author_upper_name": "Shouted"
+      },
+      "roots": {
+        "insert": "",
+        "select_by_pk": "One author"
+      },
+      "table": "Everyone who has written something"
+    },
+    "computed_fields": {
+      "author_upper_name": "upper_name"
+    },
+    "declared_relationships": [
+      {
+        "name": "posts",
+        "to_one": false,
+        "using": "article.author_id"
+      }
+    ],
+    "name": "Authors",
+    "permissions": {
+      "user": {
+        "select": {
+          "columns": "*",
+          "filter": {}
+        }
+      }
+    },
+    "roots": {
+      "select_by_pk": "Author"
+    }
+  }
+}

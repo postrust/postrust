@@ -1,0 +1,45 @@
+# An allowlist with every kind of scope, one collection it does not name and
+# one it names that is not there.
+version: 3
+sources:
+  - name: default
+    kind: postgres
+    tables:
+      - table: {schema: public, name: article}
+        select_permissions:
+          - role: user
+            permission: {columns: [id, title], filter: {}}
+query_collections:
+  - name: app
+    definition:
+      queries:
+        - name: articles
+          query: "{ article { id } }"
+        - name: titles
+          query: |
+            query Titles($n: Int) {
+              article(limit: $n) { title }
+            }
+        - name: no_text
+  - name: staff
+    definition:
+      queries:
+        - name: all
+          query: "{ article { id title } }"
+  - name: closed
+    definition:
+      queries:
+        - query: "{ article { title } }"
+  - name: unlisted
+    definition:
+      queries:
+        - name: never
+          query: "{ article { secret } }"
+allowlist:
+  - collection: app
+  - collection: staff
+    scope: {global: false, roles: [editor, reviewer]}
+  - collection: closed
+    scope: {global: false}
+  - collection: gone
+    scope: {global: true}

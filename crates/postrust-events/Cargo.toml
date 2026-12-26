@@ -1,0 +1,65 @@
+[package]
+name = "postrust-events"
+# Versioned on its own and unpublished while the delivery contract settles.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Event triggers for Postrust: row changes delivered to webhooks from a durable outbox"
+homepage.workspace = true
+publish = false
+
+[features]
+default = []
+# Metrics, through OpenTelemetry's global meter. The server's feature comes with
+# it because that is what installs a meter provider: without one, everything here
+# would compile and record nothing.
+otel = ["dep:opentelemetry", "postrust-server/otel"]
+
+[dependencies]
+postrust-server.workspace = true
+# What an administrator is: Hasura's admin secret.
+postrust-auth.workspace = true
+# Identifier and literal quoting for the generated DDL.
+postrust-sql.workspace = true
+# Request and response transforms, which actions have too.
+postrust-webhook-transform = { version = "0.1.0", path = "../postrust-webhook-transform" }
+tokio = { workspace = true, features = ["full"] }
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# What `Plugin::init` returns.
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+reqwest.workspace = true
+# The admin routes.
+axum.workspace = true
+
+# Cron expressions. Only its five-field subset is let through; see `schedule`.
+croner = { version = "5.0.1", default-features = false, features = ["std", "chrono"] }
+
+# The server's version, by way of the workspace: with another one there would be
+# two global meters, and these would record into the one nobody reads.
+opentelemetry = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Reads the metrics back in unit tests.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+# The documentation example reads a configuration.
+postrust-core.workspace = true
+pretty_assertions.workspace = true
+# Tokens for the admin routes to accept and refuse.
+jsonwebtoken.workspace = true
+
+[[test]]
+name = "metrics"
+required-features = ["otel"]
+
+[[test]]
+name = "metrics_order"
+required-features = ["otel"]

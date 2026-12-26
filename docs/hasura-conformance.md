@@ -152,9 +152,9 @@ one suppressed item, the cases stay open. A conformance percentage is a
 measurement, not a target to be reached by making the server describe itself
 falsely.
 
-**`_stream` subscriptions.** The cursor-based half of Hasura's subscription
-surface. The live queries beside it are done; this is a second shape with its
-own cursor types.
+**`_stream` subscriptions** are here, with Hasura's arguments and cursor
+types, on one cursor column as there. A custom name given to the root
+(`custom_root_fields.select_stream`) is not read: the root is `<table>_stream`.
 
 **An enum value beginning with `null`, `true` or `false`** was a gap until
 3.4.0. One line of async-graphql's grammar excluded any name that *starts with*
@@ -169,6 +169,17 @@ A crate installed from crates.io still gets the upstream parser, since Cargo
 does not publish a `[patch]`, so the fix belongs upstream. It matters beyond
 conformance: any schema with a constraint or enum member named `nullable_x` or
 `truestore` hit it.
+
+**A document in a `json` column's `_in`** is refused, as Hasura refuses it:
+`invalid input syntax for type json`. A document written as text there is
+compared, which Hasura refuses too.
+
+**Found by running both servers on one database** (see
+[`scripts/hasura-diff`](../scripts/hasura-diff/README.md), from Hasura's own
+export of a schema built around permissions): an insert through a manual
+relationship into a view is not here; `float8`, `smallint` and
+`bpchar` are called `Float`, `Int` and `String` in the schema; a variable
+declared by Hasura's name is accepted.
 
 **Generated descriptions** are this server's wording rather than Hasura's, and
 arguments come back in declaration order where Hasura sorts them. Nothing

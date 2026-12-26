@@ -40,7 +40,7 @@ warning naming the route and saying the table is still served at `/api/<table>`.
 | Behaviour | Default mode | Compatibility mode | Take it alone with |
 |---|---|---|---|
 | REST paths | `/api/<table>`, `/api/rpc/<fn>` | The same, and also `/<table>`, `/rpc/<fn>`: the REST API is the router's fallback, so any path nothing else claims is read as a table | Nothing; `/api` is the only prefix without compat mode |
-| `GET /` | A JSON directory of this server's endpoints (`name`, `version`, `api`, `custom`, `health`, `admin`, `docs`) | The REST API's own answer for `/`: the schema description, or the refusal for an `Accept-Profile` naming a schema that is not exposed | Nothing |
+| `GET /` | A JSON directory of this server's endpoints (`name`, `version`, `api`, `custom`, `health`, `admin`, `docs`) | The REST API's own answer for `/`: a few words about the server, or the [OpenAPI document](configuration.md#openapi) with `PGRST_OPENAPI_ROOT=true`; or the refusal for an `Accept-Profile` naming a schema that is not exposed | Nothing |
 | RPC response shape | `[{"<fn>": ...}]` | A bare object or scalar for a function that returns one row, a top-level array for a set-returning one | `PGRST_RPC_UNWRAP=true` |
 | Database errors | Sanitised message and a Postrust code | PostgreSQL's SQLSTATE, message, details and hint | `PGRST_DB_ERRORS_VERBATIM` |
 | Error statuses | Mapped by SQLSTATE, with `P0002` a 404 | The same, except that `P0002` is a 500 | `PGRST_DB_ERROR_STATUS` |
@@ -51,7 +51,8 @@ warning naming the route and saying the table is still served at `/api/<table>`.
 | `Allow` on a CORS preflight | Sent | Not sent: the preflight is answered without looking the resource up | Nothing |
 | Response type for `Accept: application/vnd.pgrst.array+json` | That type | `application/json`, or `application/vnd.pgrst.array+json;nulls=stripped` when that was asked for | Nothing |
 | `GET /` with an `Accept` other than JSON, OpenAPI or `*/*` | The directory, as JSON | 406 `PGRST107` | Nothing |
-| OpenAPI document | Paths with the `/api` prefix | Paths without it | Nothing |
+| PostgREST's OpenAPI document, with `PGRST_OPENAPI_ROOT=true` | At `/api`, when `Accept` names `application/openapi+json`; `basePath` is `/api` | At `/`, for any `Accept` it can answer; `basePath` is `/` | `Accept: application/openapi+json` |
+| The admin UI's OpenAPI document | Paths with the `/api` prefix | Paths without it | Nothing |
 | `OPTIONS` preflight | Answers for paths under `/api` | Also answers for the REST paths at the root | Nothing |
 | Object key order | Alphabetical | Alphabetical, unless built with `compat-key-order` | The build feature; independent of the mode |
 
@@ -150,7 +151,10 @@ Going on, from a default deployment:
 
 - **Paths.** Clients can drop the `/api` prefix; `/api/...` keeps working. Anything
   that used `GET /` as a directory of endpoints now gets the REST API's answer;
-  use `/_/health` for health checks.
+  use `/_/health` for health checks, or `/live` and `/ready` on
+  `PGRST_ADMIN_SERVER_PORT`, which are PostgREST's.
+- **OpenAPI.** PostgREST describes the schema at `/` unless told not to. Here it
+  takes `PGRST_OPENAPI_ROOT=true`.
 - **RPC shape.** `[{"<fn>": ...}]` becomes a bare value or an array. Change the
   clients before the switch, or set `PGRST_RPC_UNWRAP` first and move them in
   step.

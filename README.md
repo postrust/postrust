@@ -57,7 +57,7 @@ Postrust is one Rust binary that serves a PostgreSQL schema as a REST API in Pos
 | Feature | Status | Description |
 |---------|--------|-------------|
 | **Admin UI** | ✅ | Dashboard at `/admin` (requires `admin-ui` feature) |
-| **OpenAPI Spec** | ✅ | OpenAPI 3.0 specification at `/admin/openapi.json` |
+| **OpenAPI Spec** | ✅ | PostgREST's Swagger 2.0 document at the API's root with `PGRST_OPENAPI_ROOT=true`, and OpenAPI 3.0 at `/admin/openapi.json` |
 | **Swagger UI** | ✅ | Interactive API docs at `/admin/swagger` |
 | **Scalar** | ✅ | Modern API docs at `/admin/scalar` |
 | **GraphQL Playground** | ✅ | Interactive GraphQL IDE at `/admin/graphql` |
@@ -658,7 +658,7 @@ answer, not how fast.
 | Binary Size | ~5 MB (~3 MB without `admin-ui`) | ~20 MB |
 | Serverless Support | Native | Via containers |
 | Configuration | Env vars | Config file + env |
-| OpenAPI | ✅ (admin-ui feature) | ✅ |
+| OpenAPI | ✅ (2.0, and 3.0 with the admin-ui feature) | ✅ (2.0) |
 | GraphQL | ✅ | ❌ |
 | Admin UI | ✅ (Swagger, Scalar) | ❌ |
 | Object key order | Alphabetical, or select order with `compat-key-order` | Select order |
@@ -680,7 +680,7 @@ the rest are documented here so you don't assume bit-for-bit compatibility.
 | REST base path | `/` (e.g. `POST /rpc/foo`) | Nested under `/api` (e.g. `POST /api/rpc/foo`) — leaves room for `/v1/graphql`, `/admin` on the same server | Also served at `/` |
 | RPC response shape | Bare result: `{...}` for a single/scalar return, a top-level array for set-returning functions | Array-wrapped, function-name-keyed: `[{"foo": {...}}]` | Un-wrapped to match PostgREST |
 | Config source | Config file **and** env vars | Environment variables only | — |
-| Root endpoint `/` | OpenAPI spec | Small JSON server-info document | Serves neither yet — see below |
+| Root endpoint `/` | OpenAPI spec | Small JSON server-info document; with `PGRST_OPENAPI_ROOT=true`, the OpenAPI spec at `/api`, by `Accept` | The same OpenAPI spec with `PGRST_OPENAPI_ROOT=true`; server info otherwise |
 | Object key order | Select order | Alphabetical, or select order with the `compat-key-order` build feature | Unchanged — it is a build-time choice |
 | `Prefer: tx=rollback` | Honoured | Not implemented, and not reported as applied | — |
 | JWT `exp` / `nbf` | All checked to the second | `exp` to the second; 30s clock skew on `nbf` and `iat` | — |
@@ -691,10 +691,7 @@ The differences that are deliberate — including cases where PostgREST is the
 one that is wrong — are listed with their evidence in
 [PostgREST conformance](docs/postgrest-conformance.md).
 
-The largest gap is the OpenAPI document. PostgREST serves Swagger 2.0 at `/`;
-Postrust serves OpenAPI 3.0 for its own surface under `/admin`, behind the
-`admin-ui` feature, and does not yet generate PostgREST's. Not every PostgREST
-config knob is implemented either. Contributions welcome.
+Not every PostgREST config knob is implemented. Contributions welcome.
 
 ### PostgREST compatibility
 
@@ -739,6 +736,7 @@ where the two disagree on purpose, and what is still open.
 ## Roadmap
 
 - [x] OpenAPI 3.0 specification generation (via `admin-ui` feature)
+- [x] PostgREST's OpenAPI document at the API's root
 - [x] GraphQL adapter (queries, mutations, filtering, relationships)
 - [x] Admin UI with Swagger, Scalar, and GraphQL Playground
 - [x] GraphQL subscriptions (live queries over LISTEN/NOTIFY)

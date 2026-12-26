@@ -1,4 +1,5 @@
-//! Keys from `PGRST_JWT_JWKS_URL`, fetched with reqwest.
+//! Keys from `PGRST_JWT_JWKS_URL`, or a Hasura JWT secret's `jwk_url`, fetched
+//! with reqwest.
 //!
 //! What to fetch, when, and what to make of the answer is decided in
 //! [`postrust_auth::jwks`], for every host alike. This is the native half:
@@ -118,21 +119,47 @@ impl Fetch for ReqwestFetch {
     }
 }
 
-/// `jwt` with keys from `PGRST_JWT_JWKS_URL` attached, when it is set.
-pub(crate) fn attach(jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, JwtKeyError> {
-    if config.jwt_jwks_url.is_none() {
+/// `jwt` with the keys at every URL it names attached: `PGRST_JWT_JWKS_URL`,
+/// or the `jwk_url` of each Hasura JWT secret.
+pub(crate) fn attach(mut jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, JwtKeyError> {
+    for other in &mut jwt.alternatives {
+        *other = attach_one(std::mem::take(other), config)?;
+    }
+    attach_one(jwt, config)
+}
+
+fn attach_one(jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, JwtKeyError> {
+    let hasura = jwt.hasura_claims.is_some();
+    if jwt.jwks_url.is_none() && (hasura || config.jwt_jwks_url.is_none()) {
         return Ok(jwt);
     }
     let fetch = ReqwestFetch::new().map_err(|e| {
         JwtKeyError::JwksUrl(format!("no HTTP client: {}", describe(&e, FETCH_TIMEOUT)))
     })?;
-    let Some(builder) = postrust_engine::jwks_builder(config, jwt.keys.as_ref(), fetch) else {
+    let builder = match &jwt.jwks_url {
+        Some(url) if hasura => Some(
+            postrust_auth::Jwks::builder(url.as_str(), fetch)
+                .refresh(Duration::from_secs(config.jwt_jwks_refresh))
+                .setting(match config.hasura_jwt_secrets {
+                    Some(_) => "HASURA_GRAPHQL_JWT_SECRETS",
+                    None => "HASURA_GRAPHQL_JWT_SECRET",
+                }),
+        ),
+        _ => postrust_engine::jwks_builder(config, jwt.keys.as_ref(), fetch),
+    };
+    let Some(builder) = builder else {
         return Ok(jwt);
     };
     let jwks = builder
         .build()
         .map_err(|e| JwtKeyError::JwksUrl(e.to_string()))?;
     Ok(jwt.with_jwks(jwks))
+}
+
+/// The key sets a configuration fetches: one at most for the `PGRST_JWT_*`
+/// settings, and up to one for each Hasura JWT secret.
+pub(crate) fn fetched(jwt: &JwtConfig) -> impl Iterator<Item = &postrust_auth::Jwks> {
+    jwt.all().filter_map(|config| config.jwks.as_ref())
 }
 
 /// Fetch the keys before the server answers anything, and keep them fresh
@@ -146,20 +173,29 @@ pub(crate) fn attach(jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, Jw
 /// lasts as long as the sandbox, and the request that finds it due for a
 /// refresh fetches it.
 pub(crate) async fn start(state: &Arc<AppState>, host: Host) {
-    let Some(jwks) = state.jwt_config.jwks.clone() else {
-        return;
-    };
-    if jwks.refresh().await.is_ok() {
-        let status = jwks.status();
-        tracing::info!(
-            "PGRST_JWT_JWKS_URL: {} key(s) from {}, refreshed every {} s",
-            status.keys,
-            jwks.url(),
-            status.refresh_interval.as_secs()
-        );
+    let sets: Vec<postrust_auth::Jwks> = fetched(&state.jwt_config).cloned().collect();
+    // At once, so that one provider not answering costs start-up one timeout
+    // and not one for each.
+    let mut fetches = tokio::task::JoinSet::new();
+    for jwks in sets.clone() {
+        fetches.spawn(async move {
+            if jwks.refresh().await.is_ok() {
+                let status = jwks.status();
+                tracing::info!(
+                    "{}: {} key(s) from {}, refreshed every {} s",
+                    jwks.setting(),
+                    status.keys,
+                    jwks.url(),
+                    status.refresh_interval.as_secs()
+                );
+            }
+        });
     }
+    while fetches.join_next().await.is_some() {}
     if host.background_tasks {
-        tokio::spawn(async move { jwks.refresh_forever(tokio::time::sleep).await });
+        for jwks in sets {
+            tokio::spawn(async move { jwks.refresh_forever(tokio::time::sleep).await });
+        }
     }
 }
 

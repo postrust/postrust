@@ -30,10 +30,10 @@ impl AppState {
     /// State for `config`, serving `schema_cache` through `pool`.
     ///
     /// The JWT configuration and token cache are derived from `config`, as
-    /// [`build`](crate::build) derives them. Fails when the configured JWT
+    /// [`build`](crate::build()) derives them. Fails when the configured JWT
     /// secret does not parse; see [`postrust_engine::jwt_config`]. With
     /// `PGRST_JWT_JWKS_URL` set the keys are fetched when first needed, by
-    /// the request that needs them; [`build`](crate::build) also fetches them
+    /// the request that needs them; [`build`](crate::build()) also fetches them
     /// before serving, and keeps them fresh in the background.
     pub fn new(
         pool: PgPool,
@@ -238,5 +238,14 @@ impl State for AppState {
 
     fn jwt_cache(&self) -> Option<&JwtCache> {
         self.jwt_cache.as_ref()
+    }
+
+    fn base_path(&self) -> &str {
+        // Compatibility mode serves the API under both, and the root is where
+        // PostgREST has it.
+        match self.config.compat_mode {
+            true => "",
+            false => "/api",
+        }
     }
 }

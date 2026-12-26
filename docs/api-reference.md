@@ -90,7 +90,7 @@ GraphQL is served at both addresses whether or not compatibility mode is on.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/` | Server info document (the OpenAPI spec is served under `/admin` with the `admin-ui` feature) |
+| `GET` | `/api` | A few words about the server; with `PGRST_OPENAPI_ROOT=true`, and `Accept: application/openapi+json` or [compatibility mode](compat-mode.md), the [OpenAPI document](configuration.md#openapi) PostgREST serves at its root |
 
 ### Admin UI (requires `admin-ui` feature)
 
@@ -412,9 +412,17 @@ Accept: text/csv
 # GeoJSON
 Accept: application/geo+json
 
-# OpenAPI
+# OpenAPI (the API's root only, with PGRST_OPENAPI_ROOT=true)
 Accept: application/openapi+json
 ```
+
+A CSV cell holds what PostgreSQL writes for the value: `t` for true, `{x,y}` for
+an array, `2026-01-02 03:04:05+00` for a `timestamptz`. An embedded resource is
+its JSON.
+
+The response can be sent back as a `text/csv` body, embeds left out. A `json` or
+`jsonb` column is the exception: a CSV body holds text, so `{"k": 1}` is stored
+as a JSON string, as in PostgREST.
 
 ## Response Headers
 
@@ -539,7 +547,10 @@ unless Apollo Federation is enabled, where the root types are `Query`,
 `Mutation` and `Subscription`. The subscription root mirrors the query root —
 `author`, `author_by_pk` and `author_aggregate`, with the same arguments — and
 each of its fields is a live query: the answer now, and the answer again
-whenever it changes. See [Realtime](./realtime.md).
+whenever it changes. Functions of the query root are there too. Beside them,
+`author_stream(batch_size: 10, cursor: {initial_value: {id: 0}, ordering:
+ASC}, where: {…})` is not a live query but a stream: the rows past the cursor,
+a batch at a time, each sent once. See [Realtime](./realtime.md).
 
 ### Queries
 
@@ -598,6 +609,7 @@ by validation rather than by the database.
 | Group | Operators |
 |---|---|
 | Any column | `_eq` `_neq` `_gt` `_gte` `_lt` `_lte` `_in` `_nin` `_is_null` |
+| Array columns | `_eq` `_neq` `_gt` `_gte` `_lt` `_lte` `_contains` `_contained_in`, each against a list; `_in` `_nin` against a list of lists; `_is_null` |
 | Text | `_like` `_nlike` `_ilike` `_nilike` `_similar` `_nsimilar` `_regex` `_iregex` `_nregex` `_niregex` |
 | `json`/`jsonb` | `_contains` `_contained_in` `_has_key` `_has_keys_any` `_has_keys_all` `_jsonb_path_exists` `_jsonb_path_match` `_cast: { String: … }` |
 | `ltree` | `_ancestor` `_descendant` `_matches` `_matches_fulltext` and their `_any` forms |
@@ -729,7 +741,9 @@ The same applies to a function returning rows of another table, which is a
 relationship rather than a column: `get_articles(args: {search: "rust"}) { id }`,
 and `get_articles_aggregate(args: {search: "rust"})` beside it. A `hasura_session
 json` parameter is filled by the server from the caller's verified claims and is
-not an argument the client can write.
+not an argument the client can write. One called anything else has to be named
+as the function's `session_argument` in the metadata document; see
+[Configuration](./configuration.md#where-a-function-is-exposed).
 
 ### Mutations
 

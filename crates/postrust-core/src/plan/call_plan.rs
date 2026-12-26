@@ -462,6 +462,7 @@ mod tests {
                     type_max_length: "uuid".into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 },
                 crate::schema_cache::RoutineParam {
                     name: "p_ts".into(),
@@ -469,6 +470,7 @@ mod tests {
                     type_max_length: "timestamp with time zone".into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 },
             ],
             ..make_routine()
@@ -476,17 +478,25 @@ mod tests {
 
         let plan = CallPlan::from_request(&request, &routine).unwrap();
         match &plan.params {
-            CallParams::Named(params) => assert_eq!(
-                params,
-                &vec![("p_ts".to_string(), None), ("p_uuid".to_string(), None),]
-            ),
+            CallParams::Named(params) => {
+                // Named, so their order means nothing -- and it is the
+                // body's under `compat-key-order`, sorted without it.
+                let mut params = params.clone();
+                params.sort();
+                assert_eq!(
+                    params,
+                    vec![("p_ts".to_string(), None), ("p_uuid".to_string(), None)]
+                );
+            }
             other => panic!("expected named null parameters, got {other:?}"),
         }
 
         let fragment = crate::query::QueryBuilder::build_call(&plan, None).unwrap();
         let sql = fragment.sql();
-        assert!(sql.contains("$1::timestamp with time zone"), "got {sql}");
-        assert!(sql.contains("$2::uuid"), "got {sql}");
+        // Each is cast to its own type, whichever placeholder it is given.
+        assert!(sql.contains("::timestamp with time zone"), "got {sql}");
+        assert!(sql.contains("::uuid"), "got {sql}");
+        assert!(sql.contains("$1::") && sql.contains("$2::"), "got {sql}");
         assert!(fragment.params().iter().all(|p| p.is_null()));
         assert!(!sql.contains("''"), "got {sql}");
     }

@@ -48,10 +48,28 @@
 //! roots, `insert_one`, the `_by_pk` writes, a relationship pointing at it, a
 //! function returning it) is left out with the type.
 //!
-//! What is left over goes on [`SchemaConfig`]: `allow_aggregations`, which is
-//! a fact about a permission rather than about a table.
+//! What is left over is asked where the fields are generated, of the role
+//! named by [`SchemaConfig`]: `allow_aggregations`, `query_root_fields` and
+//! `subscription_root_fields`, which are facts about a permission rather than
+//! about a table.
+//!
+//! `allow_aggregations` is the one with several places to be right in, since
+//! a table is aggregated from its own root, through every relationship to it,
+//! by a predicate over one, and by every function returning its rows. It is
+//! asked once, in [`build_schema`], and written on each generated field that
+//! has an aggregate beside it; and the aggregate types of a table that may not
+//! be aggregated are never registered, so a place that forgot to look would
+//! name a type that is not there and the role's schema would not build.
+//!
+//! A table whose root fields are all withheld is still a
+//! table the role reads -- through a relationship -- so it stays in the cache
+//! with its type, and only the root fields are not built. The two roots are
+//! answered in one place, on [`QueryField`], and each root's builder leaves
+//! out what is not exposed on it.
 //!
 //! [`SchemaConfig`]: crate::schema::SchemaConfig
+//! [`QueryField`]: crate::schema::QueryField
+//! [`build_schema`]: crate::schema::build_schema
 
 use crate::names::NameOverrides;
 use postrust_core::schema_cache::{SchemaCache, Table};
@@ -89,8 +107,16 @@ pub fn cache_for_role(
                 .insert
                 .as_ref()
                 .is_some_and(|insert| backend || !insert.backend_only);
-        table.updatable = table.updatable && granted.update.is_some();
-        table.deletable = table.deletable && granted.delete.is_some();
+        table.updatable = table.updatable
+            && granted
+                .update
+                .as_ref()
+                .is_some_and(|update| backend || !update.backend_only);
+        table.deletable = table.deletable
+            && granted
+                .delete
+                .as_ref()
+                .is_some_and(|delete| backend || !delete.backend_only);
         let writes = table.insertable || table.updatable || table.deletable;
 
         // Reading is not what makes a table exist here, and that is the whole
@@ -118,17 +144,25 @@ pub fn cache_for_role(
         // The write inputs are built from the union instead and narrowed again
         // by the write permission that names them.
         let (insertable, updatable) = (table.insertable, table.updatable);
+        let (schema_name, table_name) = (table.schema.clone(), table.name.clone());
         table.columns.retain(|name, _| {
-            let read = granted
-                .select
-                .as_ref()
-                .is_some_and(|select| select.columns.allows(name));
+            // Each verb by the document and by the database's own grants, not
+            // by the union of either: a column the database lets this role read
+            // and the document lets it only write is one it may do neither to.
+            let database = |verb| names.database_allows(&schema_name, &table_name, verb, name);
+            let read = database(Verb::Select)
+                && granted
+                    .select
+                    .as_ref()
+                    .is_some_and(|select| select.columns.allows(name));
             let written = insertable
+                && database(Verb::Insert)
                 && granted
                     .insert
                     .as_ref()
                     .is_some_and(|insert| insert.columns.allows(name))
                 || updatable
+                    && database(Verb::Update)
                     && granted
                         .update
                         .as_ref()
@@ -180,11 +214,7 @@ pub fn cache_for_role(
     let readable: std::collections::HashSet<_> = view
         .tables
         .iter()
-        .filter(|(_, table)| {
-            names
-                .permissions(&table.schema, &table.name, role)
-                .is_some_and(|granted| reads_anything(granted, table))
-        })
+        .filter(|(_, table)| crate::grants::reads_anything(names, Some(role), table))
         .map(|(key, _)| key.clone())
         .collect();
     // A table whose rows are a generated enum is the exception. A column with
@@ -208,6 +238,34 @@ pub fn cache_for_role(
         !links.is_empty()
     });
 
+    crate::schema::without_functions_of_hidden_tables(cache, &mut view);
+    view
+}
+
+/// Reduce a schema cache to the tables the document names.
+///
+/// For the schema nobody's permissions narrow -- an administrator's, and
+/// everyone's where the document has no permissions. Hasura serves only the
+/// tables it tracks, to an administrator as to anyone, and a project moved
+/// from it can have tables in the same schema that were never meant to be
+/// served. A role's own schema needs none of this: a role is granted nothing
+/// on a table the document does not name.
+///
+/// Tables only. A function is kept, and one that returns the rows of a table
+/// that has gone has no type to answer with, so its field goes with the
+/// table.
+pub fn tracked(cache: &SchemaCache, names: &NameOverrides) -> SchemaCache {
+    let mut view = cache.clone();
+    view.tables
+        .retain(|_, table| names.tracks(&table.schema, &table.name));
+    view.relationships.retain(|(source, _), links| {
+        if !view.tables.contains_key(source) {
+            return false;
+        }
+        links.retain(|link| view.tables.contains_key(link.foreign_table()));
+        !links.is_empty()
+    });
+    crate::schema::without_functions_of_hidden_tables(cache, &mut view);
     view
 }
 
@@ -236,6 +294,14 @@ pub fn has_backend_only(names: &NameOverrides, role: &str) -> bool {
             .insert
             .as_ref()
             .is_some_and(|insert| insert.backend_only)
+            || granted
+                .update
+                .as_ref()
+                .is_some_and(|update| update.backend_only)
+            || granted
+                .delete
+                .as_ref()
+                .is_some_and(|delete| delete.backend_only)
     })
 }
 
@@ -298,6 +364,27 @@ impl Fault {
             Self::MissingSessionVariable(_) => "not-found",
         }
     }
+
+    /// What to tell a caller that was asking under this grant.
+    ///
+    /// The fault does not carry the verb, and every write used to be refused
+    /// for having "no permission to read" as a result -- an upsert by a role
+    /// that reads the table perfectly well included. `Display` can only say
+    /// that something is missing; this says which grant.
+    pub(crate) fn for_verb(&self, verb: Verb) -> String {
+        match self {
+            Self::NoPermission { role, table } => {
+                let grant = match verb {
+                    Verb::Select => "select",
+                    Verb::Insert => "insert",
+                    Verb::Update => "update",
+                    Verb::Delete => "delete",
+                };
+                format!("role \"{role}\" has no {grant} permission on \"{table}\"")
+            }
+            Self::MissingSessionVariable(message) => message.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for Fault {
@@ -305,7 +392,7 @@ impl std::fmt::Display for Fault {
         match self {
             Self::NoPermission { role, table } => write!(
                 f,
-                "role \"{}\" has no permission to read \"{}\"",
+                "role \"{}\" has no permission for this operation on \"{}\"",
                 role, table
             ),
             Self::MissingSessionVariable(message) => f.write_str(message),
@@ -389,6 +476,26 @@ impl Grant<'_> {
             Self::Select(_) | Self::Delete(_) => None,
         }
     }
+}
+
+/// The webhook a role's permission has asked before one kind of write, if it
+/// names one. `Ok(None)` for an unrestricted caller, which no permission
+/// applies to.
+pub fn input_check<'a>(
+    caller: &Caller<'_>,
+    names: &'a NameOverrides,
+    schema: &str,
+    table: &str,
+    verb: Verb,
+) -> Result<Option<&'a crate::names::ValidateInput>, Fault> {
+    Ok(
+        grant_for(caller, names, schema, table, verb)?.and_then(|grant| match grant {
+            Grant::Insert(p) => p.validate_input.as_ref(),
+            Grant::Update(p) => p.validate_input.as_ref(),
+            Grant::Delete(p) => p.validate_input.as_ref(),
+            Grant::Select(_) => None,
+        }),
+    )
 }
 
 fn grant_for<'a>(
@@ -818,6 +925,28 @@ pub fn allows_aggregations(names: &NameOverrides, schema: &str, table: &str, rol
         .is_some_and(|select| select.allow_aggregations)
 }
 
+/// The roots a role's select permission leaves one of a table's fields on.
+///
+/// Each kind of root field is asked about separately: a role may be granted a
+/// table by key and not as a list. A role with no select permission is exposed
+/// nothing.
+pub(crate) fn exposed_on(
+    names: &NameOverrides,
+    schema: &str,
+    table: &str,
+    role: &str,
+    query: crate::names::QueryRootField,
+    subscription: crate::names::SubscriptionRootField,
+) -> crate::schema::RootExposure {
+    let select = names
+        .permissions(schema, table, role)
+        .and_then(|granted| granted.select.as_ref());
+    crate::schema::RootExposure {
+        query: select.is_some_and(|select| select.on_query_root(query)),
+        subscription: select.is_some_and(|select| select.on_subscription_root(subscription)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,6 +1005,7 @@ mod tests {
             media_handlers: HashMap::new(),
             pg_version: 150000,
             representations: Default::default(),
+            privileges: Default::default(),
         }
     }
 
@@ -1521,6 +1651,35 @@ mod tests {
         assert!(of(true));
     }
 
+    /// Hasura has the flag on all three writes. Only the insert's was read,
+    /// so a role's backend-only delete was a delete anyone naming the role
+    /// could make.
+    #[test]
+    fn a_backend_only_update_or_delete_is_absent_until_a_backend_asks() {
+        let names = NameOverrides::parse(
+            &serde_json::json!({"tables": {"public.article": {"permissions": {"user": {
+                "select": {"columns": "*", "filter": {}},
+                "update": {"columns": "*", "filter": {}, "backend_only": true},
+                "delete": {"filter": {}, "backend_only": true},
+            }}}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(has_backend_only(&names, "user"));
+        let of = |backend| {
+            let view = cache_for_role(
+                &cache(vec![table("article", &["id"])]),
+                &names,
+                "user",
+                backend,
+            );
+            let article = &view.tables[&QualifiedIdentifier::new("public", "article")];
+            (article.updatable, article.deletable)
+        };
+        assert_eq!(of(false), (false, false));
+        assert_eq!(of(true), (true, true));
+    }
+
     #[test]
     fn aggregates_are_asked_for_separately_from_rows() {
         let names = names();
@@ -1530,6 +1689,24 @@ mod tests {
         assert!(!allows_aggregations(
             &names, "public", "article", "stranger"
         ));
+    }
+
+    /// A refusal names the grant that is missing, not always the one to read.
+    #[test]
+    fn a_refusal_names_the_grant_that_is_missing() {
+        let names = names();
+        let session = HashMap::new();
+        let caller = Caller {
+            role: Some("narrow"),
+            session: &session,
+        };
+        // `narrow` reads and inserts `article`, and does not update it.
+        let fault = presets(&caller, &names, "public", "article", Verb::Update).unwrap_err();
+        assert_eq!(fault.code(), "permission-error");
+        assert_eq!(
+            fault.for_verb(Verb::Update),
+            "role \"narrow\" has no update permission on \"article\""
+        );
     }
 
     /// A caller with no Hasura role is unrestricted only where there is no

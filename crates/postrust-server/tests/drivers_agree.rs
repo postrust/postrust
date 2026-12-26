@@ -194,7 +194,12 @@ async fn every_type_decodes_alike() {
     // Spot checks on the rules themselves, so agreeing on a wrong answer is
     // not enough.
     let row = &rows(&answer)[0];
-    assert_eq!(row["n1"].to_string(), "0.1000");
+    assert_eq!(row["n1"].to_string(), "0.1");
+    assert_eq!(row["n4"].to_string(), "0.1000");
+    assert_eq!(row["nzero"].to_string(), "0");
+    assert_eq!(row["ntiny"].to_string(), "0.00000000000000000001");
+    assert_eq!(row["nhuge"].to_string(), format!("1{}", "0".repeat(30)));
+    assert_eq!(row["domain_numeric"].to_string(), "12.50");
     assert_eq!(row["f4"].to_string(), "0.10000000149011612");
     assert_eq!(row["i8"].to_string(), "9007199254740993");
     assert_eq!(row["tz"], "2015-12-08T04:22:57.472738+00:00");
@@ -302,6 +307,50 @@ async fn parameters_are_typed_alike() {
     for (sql, params) in cases {
         let answer = agree("", sql, &params).await;
         rows(&answer);
+    }
+}
+
+/// One statement, sent again on the same connection with a value of another
+/// type: `total: 5` and then `total: 5.5` in the same GraphQL mutation, which
+/// is the same SQL text with an `int8` and then a `float8` behind `$1`. A
+/// driver that keeps the statement it prepared the first time has the server
+/// read the second value's bytes as the first one's type, and stores a number
+/// nobody sent.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL database"]
+async fn a_statement_sent_again_with_another_type_reads_the_new_value() {
+    let (_, socket) = drivers().await;
+    // One connection, so that every statement finds what the last one left.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url())
+        .await
+        .expect("connect (sqlx)");
+
+    let sql = "SELECT ($1::numeric)::text AS v, $2 AS w";
+    let sent = [
+        (SqlParam::Int(5), SqlParam::Text("a".into()), "5"),
+        (SqlParam::Float(5.5), SqlParam::Null, "5.5"),
+        (
+            SqlParam::Text("12345678".into()),
+            SqlParam::Text("b".into()),
+            "12345678",
+        ),
+        (SqlParam::Int(5), SqlParam::Null, "5"),
+        (SqlParam::Float(0.25), SqlParam::Text("c".into()), "0.25"),
+    ];
+    for round in 0..2 {
+        for (value, beside, wanted) in &sent {
+            let params = [value.clone(), beside.clone()];
+            let sqlx = answer(&pool, "", sql, &params).await;
+            let tokio = answer(&socket, "", sql, &params).await;
+            assert_eq!(
+                rows(&sqlx)[0]["v"],
+                json!(wanted),
+                "sqlx, round {round}: {value:?}"
+            );
+            assert_eq!(sqlx, tokio, "the drivers disagree on {value:?}");
+        }
     }
 }
 
