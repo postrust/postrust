@@ -17,6 +17,37 @@ PostgreSQL through [Hyperdrive](https://developers.cloudflare.com/hyperdrive/).
   that would break a `wrangler.toml` that is not touched needs 2.0.0. See
   [stability.md](stability.md#what-the-worker-promises).
 
+## What each serves
+
+| | Server | Cloudflare Worker |
+|---|---|---|
+| REST API (PostgREST dialect) | Yes | Yes |
+| Where REST answers | `/api`, or the root in [compatibility mode](compat-mode.md) | The root, always |
+| GraphQL, Federation and subscriptions | Yes | No |
+| JWT, roles and row-level security | Yes | Yes, the same pipeline |
+| OpenAPI document at the REST root | Yes | Yes |
+| Admin UI, Swagger, custom routes | Yes | No |
+| Database connections | A pool, kept open | One per request, to Hyperdrive |
+| Schema cache | Loaded at start-up; reloaded on `NOTIFY` when the channel is enabled | Kept in Workers KV; reloaded by cron or `POST /_/reload` |
+| Rows returned when `PGRST_DB_MAX_ROWS` is unset | No ceiling | At most 1000 |
+
+For GraphQL without a server to run, use the
+[AWS Lambda adapter](deployment.md#aws-lambda): it serves REST and GraphQL,
+Federation included, but not subscriptions.
+
+## Where the answers differ
+
+Asked the same thing, the Worker answers as the server does, except that:
+
+- **Reads stop at 1000 rows by default**, because an isolate has 128 MB.
+  `PGRST_DB_MAX_ROWS=unlimited` makes the Worker match the server.
+- **The REST API is at the root**: `/todos`, not `/api/todos`.
+- **Prepared statements are never named.** The connection does not outlive the
+  request, so there is nothing to keep. Only a function that reads
+  `pg_prepared_statements` can tell.
+- **Compression is Cloudflare's.** The runtime may gzip a response, even an
+  empty one, when the client accepts it. Decoded, the body is the server's.
+
 ## How it is tested
 
 These are the tests that run on every change:

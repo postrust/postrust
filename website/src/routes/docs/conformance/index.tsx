@@ -1,6 +1,7 @@
 import { component$ } from "@builder.io/qwik";
 import type { DocumentHead } from "@builder.io/qwik-city";
 import { Link } from "@builder.io/qwik-city";
+import { DocHeader } from "~/components/docs/doc-page";
 import { conformance, conformanceMeta } from "~/data/conformance";
 import {
   hasuraConformance,
@@ -39,113 +40,106 @@ export default component$(() => {
   ];
 
   return (
-    <div class="min-h-screen bg-white">
-      <div class="bg-gradient-to-b from-neutral-50 to-white border-b border-neutral-200">
-        <div class="container-wide py-12">
-          <div class="flex items-center gap-2 text-sm text-neutral-500 mb-4">
-            <Link href="/docs/" class="hover:text-primary-600">Docs</Link>
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>
-            </svg>
-            <span class="text-neutral-900">Conformance</span>
-          </div>
-          <h1 class="text-4xl font-bold text-neutral-900 mb-4">Conformance</h1>
-          <p class="text-lg text-neutral-600 max-w-2xl">
-            Postrust answers two dialects it did not invent. How closely it answers each is not a
-            matter of opinion here — it is measured, against the server it replaces, by replaying
-            that server&rsquo;s own test suite against both and diffing the live responses.
-          </p>
-        </div>
-      </div>
-
-      <div class="container-wide py-12">
-        <div class="max-w-3xl">
-          <section class="mb-12">
-            <div class="grid sm:grid-cols-2 gap-4">
-              {reports.map((r) => (
-                <Link
-                  key={r.href}
-                  href={r.href}
-                  class="block p-5 rounded-lg border border-neutral-200 hover:border-primary-400 transition-colors"
-                >
-                  <div class="flex items-center justify-between mb-2">
-                    <span class="text-xs font-semibold uppercase tracking-wide text-neutral-400">
-                      {r.surface}
-                    </span>
-                    <span class="text-xs text-neutral-400">{r.measured}</span>
-                  </div>
-                  <div class="text-sm text-neutral-500 mb-1">vs {r.against}</div>
-                  <div class="text-3xl font-bold text-neutral-900 font-mono">{r.headline}%</div>
-                  <div class="text-sm text-neutral-600 mt-1">{r.headlineLabel}</div>
-                  <div class="text-xs text-neutral-400 mt-1">{r.cases}</div>
-                  <p class="text-sm text-neutral-500 mt-3">{r.second}</p>
-                  <p class="text-sm text-neutral-600 mt-3">{r.blurb}</p>
-                  <span class="inline-flex items-center gap-1 text-sm text-primary-600 mt-3 font-medium">
-                    Read the report
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>
-                    </svg>
+    <>
+      <DocHeader
+        group="Reference"
+        title="Conformance"
+        description="Postrust answers two dialects it did not invent. How closely it answers each is not a matter of opinion here — it is measured, against the server it replaces, by replaying that server’s own test suite against both and diffing the live responses."
+      />
+      <div class="max-w-3xl">
+        <section class="mb-12">
+          <div class="grid gap-4 sm:grid-cols-2">
+            {reports.map((r) => (
+              <Link
+                key={r.href}
+                href={r.href}
+                class="hover:border-primary-400 block rounded-lg border border-neutral-200 p-5 transition-colors"
+              >
+                <div class="mb-2 flex items-center justify-between">
+                  <span class="text-xs font-semibold tracking-wide text-neutral-400 uppercase">
+                    {r.surface}
                   </span>
-                </Link>
-              ))}
-            </div>
-          </section>
-
-          <section class="mb-12">
-            <h2 class="text-2xl font-bold text-neutral-900 mb-4">Why it is done this way</h2>
-            <p class="text-neutral-600 mb-4">
-              Neither harness interprets a test expectation. The reference implementation&rsquo;s
-              live response is the oracle, which means a mistake in the extractor shows up as a
-              case both servers answer the same way rather than as a false failure. A harness that
-              scored itself against a suite&rsquo;s written expectations would be measuring the
-              extractor as much as the server.
-            </p>
-            <p class="text-neutral-600 mb-4">
-              Agreement is reported at four strictness levels rather than one, because a single
-              systemic gap — one header never emitted — would otherwise sink every case and hide
-              the hundreds that differ in nothing else.
-            </p>
-            <p class="text-neutral-600">
-              Both numbers carry their provenance. Each harness builds its own candidate, because
-              which features it was built with is part of what is being measured and cannot be read
-              off the binary, and writes a record of the reference version, the features, the
-              commit, and whether the reference was replayed or a recording reused. The generators
-              that put these figures on the site read that record and refuse a run that cannot
-              account for itself — a run measured with the wrong binary produces a number that
-              looks exactly like a good one.
-            </p>
-          </section>
-
-          <section class="mb-12">
-            <h2 class="text-2xl font-bold text-neutral-900 mb-4">What is not measured</h2>
-            <p class="text-neutral-600">
-              Both harnesses run one configuration each, and say so. The PostgREST harness measures
-              compatibility mode, so the default mount under{" "}
-              <code class="font-mono">/api</code> is not covered by it. The Hasura harness
-              authenticates with the admin secret, as Hasura&rsquo;s own suite does, so role
-              selection by a bearer token is implemented and unmeasured. Each{" "}
-              <code class="font-mono">FINDINGS.md</code> records the gaps a case cannot reach,
-              alongside the faults found in the harness itself.
-            </p>
-          </section>
-
-          <div class="flex items-center justify-between pt-8 border-t border-neutral-200">
-            <Link href="/docs/benchmarks/" class="flex items-center gap-2 text-neutral-600 hover:text-primary-600">
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
-              </svg>
-              Benchmarks
-            </Link>
-            <Link href="/compare/" class="flex items-center gap-2 text-neutral-600 hover:text-primary-600">
-              Compare
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>
-              </svg>
-            </Link>
+                  <span class="text-xs text-neutral-400">{r.measured}</span>
+                </div>
+                <div class="mb-1 text-sm text-neutral-500">vs {r.against}</div>
+                <div class="font-mono text-3xl font-bold text-neutral-900">
+                  {r.headline}%
+                </div>
+                <div class="mt-1 text-sm text-neutral-600">
+                  {r.headlineLabel}
+                </div>
+                <div class="mt-1 text-xs text-neutral-400">{r.cases}</div>
+                <p class="mt-3 text-sm text-neutral-500">{r.second}</p>
+                <p class="mt-3 text-sm text-neutral-600">{r.blurb}</p>
+                <span class="text-primary-600 mt-3 inline-flex items-center gap-1 text-sm font-medium">
+                  Read the report
+                  <svg
+                    class="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M9 5l7 7-7 7"
+                    />
+                  </svg>
+                </span>
+              </Link>
+            ))}
           </div>
-        </div>
+        </section>
+
+        <section class="mb-12">
+          <h2 class="mb-4 text-2xl font-bold text-neutral-900">
+            Why it is done this way
+          </h2>
+          <p class="mb-4 text-neutral-600">
+            Neither harness interprets a test expectation. The reference
+            implementation&rsquo;s live response is the oracle, which means a
+            mistake in the extractor shows up as a case both servers answer the
+            same way rather than as a false failure. A harness that scored
+            itself against a suite&rsquo;s written expectations would be
+            measuring the extractor as much as the server.
+          </p>
+          <p class="mb-4 text-neutral-600">
+            Agreement is reported at four strictness levels rather than one,
+            because a single systemic gap — one header never emitted — would
+            otherwise sink every case and hide the hundreds that differ in
+            nothing else.
+          </p>
+          <p class="text-neutral-600">
+            Both numbers carry their provenance. Each harness builds its own
+            candidate, because which features it was built with is part of what
+            is being measured and cannot be read off the binary, and writes a
+            record of the reference version, the features, the commit, and
+            whether the reference was replayed or a recording reused. The
+            generators that put these figures on the site read that record and
+            refuse a run that cannot account for itself — a run measured with
+            the wrong binary produces a number that looks exactly like a good
+            one.
+          </p>
+        </section>
+
+        <section class="mb-12">
+          <h2 class="mb-4 text-2xl font-bold text-neutral-900">
+            What is not measured
+          </h2>
+          <p class="text-neutral-600">
+            Both harnesses run one configuration each, and say so. The PostgREST
+            harness measures compatibility mode, so the default mount under{" "}
+            <code class="font-mono">/api</code> is not covered by it. The Hasura
+            harness authenticates with the admin secret, as Hasura&rsquo;s own
+            suite does, so role selection by a bearer token is implemented and
+            unmeasured. Each <code class="font-mono">FINDINGS.md</code> records
+            the gaps a case cannot reach, alongside the faults found in the
+            harness itself.
+          </p>
+        </section>
       </div>
-    </div>
+    </>
   );
 });
 

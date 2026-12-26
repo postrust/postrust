@@ -497,7 +497,7 @@ docker compose up --wait catalog reviews && docker compose up -d router
     </p>
     <p class={p}>
       The details are in the{" "}
-      <Link href="/docs/graphql/#federation" class={a}>
+      <Link href="/docs/graphql/#apollo-federation" class={a}>
         Federation documentation
       </Link>
       .

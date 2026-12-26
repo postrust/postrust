@@ -1,6 +1,6 @@
 # Configuration
 
-Postrust is configured entirely through environment variables, making it easy to deploy in containerized and serverless environments.
+Postrust is configured entirely through environment variables, which is what containers and serverless platforms expect. A setting marked *New in 5.0* does nothing on 4.x.
 
 ## Required Variables
 
@@ -99,11 +99,11 @@ curl http://localhost:3000/users \
 | `PGRST_JWT_JWKS_REFRESH` | Seconds between fetches of `PGRST_JWT_JWKS_URL` when its response has no `Cache-Control: max-age` (a `max-age` is honoured between 60 s and a day) | `300` |
 | `PGRST_JWT_AUD` | The audience a token's `aud` must include, or a JSON array of several (`["a", "b"]`), any of which will do. As in PostgREST, a token whose `aud` is absent, `null` or `[]` is accepted too: this refuses tokens meant for someone else, not tokens meant for nobody in particular | (none) |
 | `PGRST_JWT_ISS` | Required issuer: a token's `iss` must equal it, and must be present | (none) |
-| `PGRST_JWT_ALLOWED_SKEW` | Seconds `exp`, `nbf` and `iat` may each be off by. Unset: `exp` is exact, the other two may be 30 s ahead | (none) |
-| `PGRST_JWT_TYP` | The `typ` headers to accept, separated by commas. Unset, `typ` is not checked | (none) |
+| `PGRST_JWT_ALLOWED_SKEW` | *New in 5.0.* Seconds `exp`, `nbf` and `iat` may each be off by. Unset: `exp` is exact, the other two may be 30 s ahead | (none) |
+| `PGRST_JWT_TYP` | *New in 5.0.* The `typ` headers to accept, separated by commas. Unset, `typ` is not checked | (none) |
 | `PGRST_JWT_ROLE_CLAIM_KEY` | Which claim names the database role: its name, or a path such as `.app.roles[0]`. See [Authentication](./authentication.md#the-role-claim) | `role` |
-| `HASURA_GRAPHQL_JWT_SECRET` | Hasura's JWT configuration, as JSON, in place of the `PGRST_JWT_*` settings it has counterparts for. One set beside it must agree, or the server does not start. See [Authentication](./authentication.md#hasuras-jwt-secret) | (none) |
-| `HASURA_GRAPHQL_JWT_SECRETS` | A JSON list of those, one for each issuer. Used over `HASURA_GRAPHQL_JWT_SECRET` | (none) |
+| `HASURA_GRAPHQL_JWT_SECRET` | *New in 5.0.* Hasura's JWT configuration, as JSON, in place of the `PGRST_JWT_*` settings it has counterparts for. One set beside it must agree, or the server does not start. See [Authentication](./authentication.md#hasuras-jwt-secret) | (none) |
+| `HASURA_GRAPHQL_JWT_SECRETS` | *New in 5.0.* A JSON list of those, one for each issuer. Used over `HASURA_GRAPHQL_JWT_SECRET` | (none) |
 | `PGRST_JWT_CACHE_ENABLED` | Cache validated tokens, so a repeated token is not verified again | `true` |
 | `PGRST_JWT_CACHE_MAX_LIFETIME` | How long a cached validation may be reused, in seconds. A token's own `exp` bounds this — the cache never answers with a token past its expiry. `0` turns the cache off | `3600` |
 
@@ -166,8 +166,8 @@ against Hasura keep sending the headers it already sends.
 |----------|-------------|---------|
 | `PGRST_HASURA_ADMIN_SECRET` | Shared secret authenticating an administrator (alias: `HASURA_GRAPHQL_ADMIN_SECRET`) | (none) |
 | `PGRST_HASURA_UNAUTHORIZED_ROLE` | Role for a request nothing authenticated (alias: `HASURA_GRAPHQL_UNAUTHORIZED_ROLE`) | (none) |
-| `PGRST_HASURA_AUTH_HOOK` | Address asked who each GraphQL caller is, in place of a token; needs the admin secret (alias: `HASURA_GRAPHQL_AUTH_HOOK`) | (none) |
-| `PGRST_HASURA_AUTH_HOOK_MODE` | `GET` or `POST` (alias: `HASURA_GRAPHQL_AUTH_HOOK_MODE`) | `GET` |
+| `PGRST_HASURA_AUTH_HOOK` | *New in 5.0.* Address asked who each GraphQL caller is, in place of a token; needs the admin secret (alias: `HASURA_GRAPHQL_AUTH_HOOK`) | (none) |
+| `PGRST_HASURA_AUTH_HOOK_MODE` | *New in 5.0.* `GET` or `POST` (alias: `HASURA_GRAPHQL_AUTH_HOOK_MODE`) | `GET` |
 
 Both spellings are read, so a deployment migrating from Hasura can keep the
 names already in its compose file; the `PGRST_` name wins where both are set.
@@ -188,7 +188,7 @@ curl localhost:3000/v1/graphql \
 That request is answered as `user`, and `x-hasura-user-id` becomes a session
 variable a row-level policy can read as `current_setting('hasura.user_id')` —
 or that a function taking `hasura_session json` (or the argument
-[`session_argument`](#where-a-function-is-exposed) names) receives whole,
+[`session_argument`](./graphql-permissions.md#where-a-function-is-exposed) names) receives whole,
 alongside `x-hasura-role`. The role is also available on its own as
 `current_setting('hasura.role')`.
 
@@ -575,10 +575,10 @@ RUST_LOG="postrust=debug,sqlx=info"
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `PGRST_OPENAPI_ROOT` | Serve PostgREST's document at the root of the REST API. Off, the root describes the server and says nothing of the schema | `false` |
+| `PGRST_OPENAPI_ROOT` | *New in 5.0.* Serve PostgREST's document at the root of the REST API. Off, the root describes the server and says nothing of the schema | `false` |
 | `PGRST_OPENAPI_MODE` | `disabled`, `follow-privileges` or `ignore-privileges` | `follow-privileges` |
 | `PGRST_OPENAPI_SERVER_PROXY_URI` | Address to advertise, for when the server sits behind a reverse proxy and its own address is not the one clients use | (none) |
-| `PGRST_OPENAPI_SECURITY_ACTIVE` | Say in the document at the root that the API takes a JWT, so that generated clients and Swagger UI ask for one | `false` |
+| `PGRST_OPENAPI_SECURITY_ACTIVE` | *New in 5.0.* Say in the document at the root that the API takes a JWT, so that generated clients and Swagger UI ask for one | `false` |
 
 There are two documents, and these settings apply to both, except for
 `PGRST_OPENAPI_ROOT` and `PGRST_OPENAPI_SECURITY_ACTIVE`, which are about the
@@ -681,10 +681,10 @@ nothing depends on time. See [Realtime](./realtime.md).
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PGRST_GRAPHQL_METADATA` | Names for tables, columns, root fields, relationships and computed fields that the schema cannot supply; which root a function is exposed on; what each role may do with each table; and Apollo Federation table metadata. A JSON document, or a path to a file holding one. Also read as `PGRST_GRAPHQL_NAMES`, which is what it was called when names were all it carried. | unset (every name derived, no permission layer) |
-| `PGRST_GRAPHQL_HASURA_METADATA` | Hasura's own metadata, translated at start-up into the document above: a path to an export or to a metadata directory, or `database` for `hdb_catalog.hdb_metadata`. Needs a build with the `hasura-metadata` feature, and cannot be set beside `PGRST_GRAPHQL_METADATA`. See [Reading Hasura metadata directly](#reading-hasura-metadata-directly). | unset |
-| `PGRST_GRAPHQL_TRACKED_ONLY` | Serve an administrator only the tables the GraphQL metadata names, and every role only the [functions](#which-functions-are-served) it names, as Hasura serves only what it tracks. Recommended for a project moved from Hasura. Needs a metadata document. | `false` |
-| `PGRST_GRAPHQL_ENABLE_ALLOWLIST` | Run only the operations the metadata's `allowlist` names, for every role but `admin` (alias: `HASURA_GRAPHQL_ENABLE_ALLOWLIST`). See [The allowlist](#the-allowlist). | `false` |
-| `PGRST_GRAPHQL_HASURA_METADATA_STRICT` | Refuse to start, or to accept a reload, when the Hasura metadata asks for something this server does not enforce. | `false` |
+| `PGRST_GRAPHQL_HASURA_METADATA` | *New in 5.0.* Hasura's own metadata, translated at start-up into the document above: a path to an export or to a metadata directory, or `database` for `hdb_catalog.hdb_metadata`. Needs a build with the `hasura-metadata` feature, and cannot be set beside `PGRST_GRAPHQL_METADATA`. See [Reading Hasura metadata directly](./migrate-from-hasura.md#reading-hasura-metadata-directly). | unset |
+| `PGRST_GRAPHQL_TRACKED_ONLY` | *New in 5.0.* Serve an administrator only the tables the GraphQL metadata names, and every role only the [functions](./graphql-permissions.md#which-functions-are-served) it names, as Hasura serves only what it tracks. Recommended for a project moved from Hasura. Needs a metadata document. | `false` |
+| `PGRST_GRAPHQL_ENABLE_ALLOWLIST` | *New in 5.0.* Run only the operations the metadata's `allowlist` names, for every role but `admin` (alias: `HASURA_GRAPHQL_ENABLE_ALLOWLIST`). See [The allowlist](#the-allowlist). | `false` |
+| `PGRST_GRAPHQL_HASURA_METADATA_STRICT` | *New in 5.0.* Refuse to start, or to accept a reload, when the Hasura metadata asks for something this server does not enforce. | `false` |
 | `PGRST_GRAPHQL_FEDERATION` | Expose this GraphQL API as an Apollo Federation subgraph, adding `_service`, `_entities` and Federation SDL. | `false` |
 | `PGRST_GRAPHQL_TYPE_PREFIX` | Prefix generated table types and root fields, useful when several Postrust subgraphs are composed together. Shared Federation entities keep their unprefixed object type. | unset |
 
@@ -760,377 +760,26 @@ Keys are `schema.table`, so a table in the default schema is still
 
 ### Apollo Federation
 
-Federation is opt-in. With `PGRST_GRAPHQL_FEDERATION=false`, Federation metadata
-is inert and the generated SDL is unchanged.
-
-When enabled, the GraphQL service is an Apollo Federation v2 subgraph. It adds
-`_service`, `_entities` and Federation directives, and uses the conventional
-root type names `Query`, `Mutation` and `Subscription`.
-
-Use `PGRST_GRAPHQL_TYPE_PREFIX` to keep independently generated subgraphs from
-colliding:
-
-```bash
-PGRST_GRAPHQL_FEDERATION=true
-PGRST_GRAPHQL_TYPE_PREFIX=billing
-```
-
-Mark a table as shared when another subgraph also owns the same entity:
-
-```json
-{
-  "tables": {
-    "public.users": {
-      "federation": { "shared": true }
-    }
-  }
-}
-```
-
-A shared table keeps its unprefixed object type, for example `users @key(...)`.
-Its root fields and helper types still use the prefix, for example
-`billing_users`, `billing_users_bool_exp` and `billing_users_aggregate`.
-The type is marked `@shareable` (`type users @key(fields: "id") @shareable`),
-which covers every field on it -- columns, computed fields, relationships and
-relationship aggregates -- so another subgraph may resolve the same fields.
-
-Entity representations are checked against each key field's GraphQL type
-before a database query is run. A field exposed as `Int` requires a JSON
-integer. A field explicitly exposed as `ID` accepts GraphQL's string or integer
-spelling and normalizes either to its integer, text or UUID database type.
-Invalid keys are returned as clear GraphQL errors without querying the database.
+`PGRST_GRAPHQL_FEDERATION=true` makes the API an Apollo Federation v2 subgraph,
+and `PGRST_GRAPHQL_TYPE_PREFIX` keeps several of them from colliding. See
+[Apollo Federation](./graphql.md#apollo-federation).
 
 ### What each role may do
 
-The one entry that is not a name. A permission is not derived from anything, so
-unlike every other key here it is written whether or not it differs from a
-default — a role the document says nothing about has no access at all.
-
-```json
-{
-  "public.article": {
-    "permissions": {
-      "user": {
-        "select": {
-          "columns": ["id", "title", "content"],
-          "filter": { "$or": [{ "author_id": "X-Hasura-User-Id" },
-                              { "is_published": true }] },
-          "limit": 10,
-          "allow_aggregations": true,
-          "computed_fields": ["get_articles"]
-        },
-        "insert": {
-          "columns": "*",
-          "check": { "author_id": "X-Hasura-User-Id" },
-          "set": { "author_id": "X-Hasura-User-Id" },
-          "backend_only": false
-        },
-        "update": { "columns": ["title"], "filter": {}, "check": {} },
-        "delete": { "filter": { "is_published": false } }
-      },
-      "anonymous": {
-        "select": { "columns": "*", "filter": { "is_published": true } }
-      }
-    }
-  }
-}
-```
-
-- **`columns`** is a list, or `"*"` for every column the table has. The two
-  differ for a column added later: `"*"` covers it and a list does not. A
-  column outside the set is not merely unreadable — it is absent from the type,
-  which is what makes a permission a statement about the schema rather than
-  about a request.
-- **`filter`** and **`check`** are boolean expressions in the same shape a
-  `where` argument takes, with one addition: a string like `X-Hasura-User-Id`
-  stands for the caller's session variable of that name. `filter` chooses rows
-  before the operation; `check` is what a written row must satisfy after it.
-- **`set`** fills columns in from the server, overriding whatever the request
-  said — which is how `author_id` comes from the caller's identity rather than
-  from the caller.
-- **`limit`** is a ceiling, not a default: a request asking for more gets this,
-  and one asking for fewer gets what it asked for.
-- **`allow_aggregations`** is separate from reading rows because counting rows
-  you cannot see is a way of seeing them.
-  It covers every way of aggregating the table's rows: its own
-  `<table>_aggregate` root, a relationship's `<name>_aggregate` field, an
-  aggregate predicate in `where`, and the `<function>_aggregate` of a function
-  returning its rows. Without it none of those is in the role's schema.
-  Ordering by a relationship's aggregate is the exception, as it is in Hasura:
-  it says which parent has more, not how many.
-- **`query_root_fields`** and **`subscription_root_fields`** list which of the
-  table's root fields the role gets on each root: `select`, `select_by_pk` and
-  `select_aggregate`, and on the subscription root `select_stream`, which is
-  accepted and exposes nothing because this server has no streaming root. Left
-  out (or `null`) means all of them; `[]` means none, which leaves the table
-  reachable only through a relationship from another one. A field left out is
-  absent from the role's schema, as a table it cannot read is. The lists only
-  take away: `select_aggregate` still needs `allow_aggregations`. They cover a
-  table's own root fields, not a function that returns its rows or the
-  aggregate of a relationship to it. With Apollo Federation on, a role without
-  `select_by_pk` on the query root cannot resolve the table through `_entities`
-  either, which is stricter than Hasura. Any other name in a list is an error.
-- **`backend_only`** on an `insert`, `update` or `delete` permission hides the
-  mutation from anything but a caller that proved it holds the admin secret
-  (see [Hasura Authentication](#hasura-authentication)), whatever role it then
-  claims.
-- **`validate_input`** on an `insert`, `update` or `delete` permission names a
-  webhook that is asked before the write is made, in Hasura's shape:
-
-  ```json
-  "validate_input": {"type": "http", "definition": {
-    "url": "{{CHECKS_URL}}/article",
-    "headers": [{"name": "X-Check-Key", "value_from_env": "CHECK_KEY"}],
-    "forward_client_headers": false,
-    "timeout": 10
-  }}
-  ```
-
-  The server POSTs `{"version": 1, "role", "session_variables", "data":
-  {"input": [...]}}`: the rows as the client wrote them for an insert, and the
-  mutation's arguments (`_set` and the other operators, with `where` or
-  `pk_columns`) for an update or a delete. A success status lets the write go
-  ahead. `400` with `{"message": "..."}` refuses it with that message and the
-  code `validation-failed`. Anything else (another status, a timeout, a
-  redirect, an unreadable answer) refuses the write too, with `unexpected` and
-  no detail; the reason is in the server log. Rows nested in an insert are
-  sent to their own table's webhook as well, and every webhook of one root
-  field is asked before that field writes anything. An administrator is not
-  asked. What differs from Hasura:
-
-  - A mutation with several root fields asks each field's webhook when that
-    field is reached, so an earlier field's writes are already made (and are
-    rolled back on a refusal) and a slow webhook holds the transaction open.
-    Hasura asks every webhook before starting the transaction.
-  - `x-hasura-admin-secret` is never forwarded, even with
-    `forward_client_headers`.
-  - `timeout` is in seconds and is capped at 120.
-  - `{{NAME}}` in the URL and `value_from_env` are read from the environment
-    when the document is loaded, and a missing variable stops the document
-    being read rather than failing the first write.
-  - The URL may be any `http` or `https` address the server can reach,
-    internal ones included; it comes from the operator's metadata.
-
-There is no `allow_upsert`. Hasura has no such setting either and discards the
-key: whether an insert's `on_conflict` may overwrite a row is decided by the
-role's `update` permission. A role without one can still insert with
-`update_columns: []`, which leaves the existing row alone.
-
-Absent entries mean different things at different levels, and the difference
-matters:
-
-| | meaning |
-|---|---|
-| no `permissions` key on any table and no `roles` on any function | no permission layer at all — database roles and RLS, as before |
-| a `permissions` key, even an empty one, or a function's `roles` | the layer is on, for every table |
-| a role absent from a table's `permissions` | that role cannot touch that table |
-| `select` absent for a role that has `insert` | it may write rows it cannot read |
-| `columns` absent from a write permission | every column, which is Hasura's own default |
-
-The third column of that table is why one permission anywhere turns the layer
-on for every table: a document granting `user` a filtered view of `article` and
-saying nothing about `author` is saying `user` cannot read `author` — not that
-`author` is open to everyone. The same goes for a document whose only
-permission is a function's `roles`, or a table's empty `permissions: {}`: it is
-a permission layer that grants no table to anyone, so every role but the
-administrator is answered from a schema with no tables in it. Grant the tables
-those roles should read alongside it.
-
-**The document governs GraphQL only.** REST does not read it: there, what a
-caller may do is its database role's grants and the row-level security policies
-on the tables. A deployment that serves both and restricts a table in the
-document alone has not restricted it over REST. Grant the database roles no more
-than they need, and use row-level security for rules that must hold on both.
-
-An administrator (see [Hasura Authentication](#hasura-authentication)) is
-answered from the whole schema, which includes `backend_only` mutations and
-`VOLATILE` functions nobody was granted.
-
-`scripts/hasura-names.py` converts these from Hasura's own metadata alongside
-the names, from a running engine, a metadata directory, an export, or a list of
-migration commands. A tracked table with no permissions in Hasura is written with
-`"permissions": {}`, because in Hasura only an administrator reaches it. A
-document converted from metadata with no permissions at all therefore refuses
-every other role; remove the `permissions` keys to leave access to PostgreSQL's
-own grants instead.
+The `permissions` of a table in this document decide which columns and rows each
+role gets over GraphQL. See [GraphQL permissions](./graphql-permissions.md).
 
 ### Where a function is exposed
 
-A function that answers with rows of a table is a root field, and which root it
-goes on follows from what PostgreSQL says it does: `VOLATILE` may write, so it
-is a mutation; `STABLE` and `IMMUTABLE` may not, so they are queries. Hasura
-lets metadata override that, and a `VOLATILE` function tracked with
-`exposed_as: query` is a decision a person made that no catalogue remembers.
-
-Written down, the document grows a second section — and the table names move
-into one of their own, which is the only shape change. The flat document above
-is still read:
-
-```json
-{
-  "tables": {
-    "public.author": { "name": "Authors" }
-  },
-  "functions": {
-    "public.volatile_func1": { "exposed_as": "query" },
-    "public.my_tasks": { "session_argument": "claims" },
-    "public.search_articles": {}
-  }
-}
-```
-
-Keys are `schema.function`. `exposed_as` is `query` or `mutation`; a function
-absent from the section is placed by its volatility as before.
-
-`session_argument` names the `json` or `jsonb` argument the server fills with
-the caller's session. The client is not offered it and cannot write it. An
-argument called `hasura_session` is known without being named; one called
-anything else is an argument like any other until it is named here, and a client
-that may write the session a function trusts is whoever it says it is. It is
-read for the function behind a computed field too, under the same key.
-
-An empty entry says only that the function is there to be served, which matters
-under the setting below.
-
-#### Which functions are served
-
-**Without `PGRST_GRAPHQL_TRACKED_ONLY=true`, a function does not have to be named
-to be served.** Every query function in an exposed schema that returns rows of a
-table a role can read is a root field for that role, whether or not the document
-mentions it. This differs from Hasura, which serves a function only once it is
-tracked: a function nobody tracked there is a field here. The rows it returns
-are still held to the role's select permission on their table; what the
-function does on the way is not. A mutation function is not
-inferred this way where there is a permission layer: a role calls one only where
-the function's `roles` names it.
-
-With `PGRST_GRAPHQL_TRACKED_ONLY=true` a function is a root field, for a role and
-for an administrator alike, only if `functions` has an entry for it, and `{}` is
-enough. Set it for a project moved from Hasura: the converted document has an
-entry for every function Hasura tracks. A document converted by an earlier
-version left out those it had nothing else to say about, so convert it again
-before turning the setting on. Computed fields do not need an entry.
-
-Set the variable to the document itself, or to a path:
-
-```bash
-PGRST_GRAPHQL_NAMES='{"public.author": {"name": "Author"}}'
-PGRST_GRAPHQL_NAMES="/etc/postrust/graphql-names.json"
-```
+The `functions` section says which root a function is served on, who may call it
+and which argument receives the session. See
+[Where a function is exposed](./graphql-permissions.md#where-a-function-is-exposed).
 
 ### Converting from Hasura
 
-Nobody should write this by hand for a migration — Hasura already has every one
-of these names, and `scripts/hasura-names.py` reads them out:
-
-```bash
-scripts/hasura-names.py --url http://localhost:8080 --admin-secret "$SECRET" > graphql-names.json
-scripts/hasura-names.py --metadata-dir ./metadata > graphql-names.json
-scripts/hasura-names.py --file metadata.json > graphql-names.json
-```
-
-It emits only the names that differ from what this server derives on its own,
-so the document is the exceptions rather than the whole schema — usually a
-short file. Where a table's custom root fields all follow from one word, that
-word is carried as `name`, because it names the generated *types* as well and a
-client reads those too; whatever the word cannot account for is written down
-root by root.
-
-It converts names, descriptions, function placement and session arguments,
-[permissions](#what-each-role-may-do), inherited roles and
-[the allowlist](#the-allowlist), which is taken from `query_collections` and
-`allowlist` in an export and from `query_collections.yaml` and `allow_list.yaml`
-in a metadata directory, and from the commands that make collections and
-allow them (`create_query_collection`, `add_collection_to_allowlist` and the
-rest). The script refuses a file that is not metadata, as the crate does. Actions,
-remote schemas and event triggers are not converted, and neither is the
-tracked-table list as such: a tracked table is written down only as something
-that has permissions. Every tracked function is written down, as `{}` where
-there is nothing else to say about it, and is held to that list only with
-[`PGRST_GRAPHQL_TRACKED_ONLY=true`](#which-functions-are-served).
-
-Relationships can be keyed by constraint name, by the foreign key column, or by
-`table.column` on the far side. That is what lets the converter work from the
-metadata alone: Hasura names a relationship by its column, and turning a column
-into the constraint that carries it would otherwise need a database connection.
-
-A document that cannot be read or parsed stops the server rather than being
-ignored — serving derived names instead would answer every request under a
-name the client does not send, and serving without its permissions would answer
-with rows a rule was written to withhold.
-
-### Reading Hasura metadata directly
-
-A server built from this repository with the `hasura-metadata` feature, which the
-published crate does not have, can skip the conversion step
-and read Hasura's metadata where it already is:
-
-```bash
-# An export: `hasura metadata export -o json`, or an export_metadata reply
-PGRST_GRAPHQL_HASURA_METADATA=./metadata.json
-# A metadata directory, as the Hasura CLI lays it out
-PGRST_GRAPHQL_HASURA_METADATA=./metadata
-# The row Hasura keeps in hdb_catalog.hdb_metadata, in the connected database
-PGRST_GRAPHQL_HASURA_METADATA=database
-```
-
-It is translated at start-up into the same document, by the same rules as the
-script, and everything on this page about that document then applies. Set it
-or `PGRST_GRAPHQL_METADATA`, not both: each says what a role may see, and the
-server refuses to start rather than pick one.
-
-Five things to know:
-
-- **What does not carry over is logged, once, at start-up.** A permission key
-  this server does not read, actions, remote schemas and
-  triggers each produce a warning naming where it was. A
-  role may be allowed more here than in Hasura for exactly those reasons, so
-  read the warnings before serving traffic.
-- **Or refused.** `PGRST_GRAPHQL_HASURA_METADATA_STRICT=true` makes any such
-  warning a reason not to start, and lists them. For a deployment that would
-  rather not serve than serve more than Hasura did.
-- **An administrator still sees every table**, tracked or not, unless
-  `PGRST_GRAPHQL_TRACKED_ONLY=true`. With it, the schema an administrator is
-  answered from (and everyone, where the metadata has no permissions) holds
-  only the tables the metadata names, with whichever document it came from.
-  A relationship to a table left out goes with it, and so does a function
-  returning its rows. It is about GraphQL only: REST serves what the
-  database's grants allow. The server does not start with the setting on and
-  no table named.
-- **Every role is served functions Hasura never tracked**, where they return
-  rows of a table the role can read, unless `PGRST_GRAPHQL_TRACKED_ONLY=true`.
-  Set it for a project moved from Hasura; see
-  [Which functions are served](#which-functions-are-served).
-- **It is read again on a reload.** `NOTIFY pgrst, 'reload schema'` re-reads
-  the metadata along with the schema, so a permission changed in it takes a
-  notification and not a restart; that needs `PGRST_DB_CHANNEL_ENABLED`, and a
-  host that runs background work, as a schema reload does. The same goes for
-  `PGRST_GRAPHQL_METADATA` when it names a file. Metadata that can no longer
-  be read, or that now tracks nothing, is logged and leaves the last readable
-  one in force: a reload never ends with no permission layer. When the
-  metadata did change, every operation still running over a WebSocket ends
-  with one last `access-denied` message saying the permissions changed. A
-  subscription is a query read again from the schema it started on, so it is
-  ended rather than left answering under a permission that was taken away;
-  a client that subscribes again is answered under the new ones.
-- **A build without the feature refuses the variable** instead of ignoring it.
-  Ignoring it would start a server with no permission layer.
-
-In a metadata directory, only the files `tables.yaml` includes are read. A
-table file left behind after its include was removed is reported and skipped,
-where the script reads it.
-
-Inherited roles are resolved into ordinary permissions, here and by the script.
-A role gets the rows of all its parents, a write only where the parents
-that have one have the same one, and its own permission in place of an
-inherited one, all as in Hasura. One thing is stricter: where Hasura shows a
-column in the rows of one parent and answers null in those of another, the
-document cannot say so, and the column is left out of every row. That, and a
-write whose parents' permissions are written differently but may mean the same,
-is logged with the table, the role and what is missing, and so stops a server
-in strict mode; give the inherited role a permission of its own to settle it.
-Roles that inherit from each other in a cycle are an error. The script prints
-the same warnings as notes, and has no strict mode.
+`scripts/hasura-names.py` writes this document from Hasura's own metadata, and a
+build with the `hasura-metadata` feature can read that metadata directly. See
+[From Hasura](./migrate-from-hasura.md).
 
 ## Example Configurations
 

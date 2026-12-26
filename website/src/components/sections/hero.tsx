@@ -1,5 +1,6 @@
 import { component$ } from "@builder.io/qwik";
 import { Link } from "@builder.io/qwik-city";
+import { conformance } from "~/data/conformance";
 
 export const HeroSection = component$(() => {
   return (
@@ -123,7 +124,7 @@ export const HeroSection = component$(() => {
               <svg class="w-5 h-5 text-primary-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>
               </svg>
-              <span>95% of PostgREST&rsquo;s test suite</span>
+              <span>{Math.floor(conformance.all.fullContract.pct)}% of PostgREST&rsquo;s test suite</span>
             </div>
             <div class="flex items-center gap-2">
               <svg class="w-5 h-5 text-accent-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">

@@ -194,6 +194,6 @@ Federation fields and directives.
 
 - [Configuration](./configuration.md#hasura-authentication) — the admin secret,
   roles, and session variables
-- [API Reference](./api-reference.md) — the GraphQL surface itself
+- [GraphQL API](./graphql.md) — the GraphQL surface itself
 - [PostgREST Conformance](./postgrest-conformance.md) — the same treatment for
   the REST surface

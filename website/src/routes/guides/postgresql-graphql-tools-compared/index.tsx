@@ -307,7 +307,7 @@ export default component$(() => (
         <code>@provides</code>, <code>@override</code>, non-primary keys and
         federated tracing are not supported yet, and Postrust is not on
         Apollo&rsquo;s list of compatible subgraphs. See the{" "}
-        <Link href="/docs/graphql/#federation" class={a}>
+        <Link href="/docs/graphql/#apollo-federation" class={a}>
           Federation documentation
         </Link>
         .

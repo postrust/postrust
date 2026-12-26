@@ -379,6 +379,6 @@ RUST_LOG=postrust=debug,postrust_graphql=debug
 
 ## Next Steps
 
-- [GraphQL API](./api-reference.md#graphql-api) — queries and mutations
+- [GraphQL API](./graphql.md) — queries and mutations
 - [Authentication](./authentication.md) — JWT configuration
 - [Custom Routes](./custom-routes.md) — extending functionality
