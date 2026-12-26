@@ -134,7 +134,19 @@ impl RateLimiter {
         burst: u32,
     ) -> bool {
         let id = (scope, key);
+        let burst = u64::from(burst);
         if let Some(bucket) = self.buckets.get(&id) {
+            if bucket.enforces(burst, rate_per_sec) {
+                return bucket.try_acquire();
+            }
+        }
+        // A bucket from before the route's limit was changed. A client that
+        // never pauses never lets its bucket refill and be forgotten, so
+        // without this it would be held to the old limit for good.
+        if let Some(mut bucket) = self.buckets.get_mut(&id) {
+            if !bucket.enforces(burst, rate_per_sec) {
+                *bucket = TokenBucket::new(burst, rate_per_sec);
+            }
             return bucket.try_acquire();
         }
 
@@ -151,7 +163,7 @@ impl RateLimiter {
 
         self.buckets
             .entry(id)
-            .or_insert_with(|| TokenBucket::new(u64::from(burst), rate_per_sec))
+            .or_insert_with(|| TokenBucket::new(burst, rate_per_sec))
             .try_acquire()
     }
 
@@ -286,6 +298,22 @@ mod tests {
             assert!(limiter.check_with_config(generous, ip.clone(), 0.01, 100));
         }
         assert!(!limiter.check_with_config(generous, ip.clone(), 0.01, 100));
+    }
+
+    #[test]
+    fn a_changed_limit_applies_to_a_client_already_being_counted() {
+        let limiter = RateLimiter::default();
+        let ip = RateLimitKey::client_ip("10.0.0.1".parse().unwrap());
+        let route = Uuid::new_v4();
+        assert!(limiter.check_with_config(route, ip.clone(), 0.01, 1));
+        assert!(!limiter.check_with_config(route, ip.clone(), 0.01, 1));
+
+        // Raised to two: a new bucket, of the new size. The same limit asked
+        // again is the same bucket.
+        assert!(limiter.check_with_config(route, ip.clone(), 0.02, 2));
+        assert!(limiter.check_with_config(route, ip.clone(), 0.02, 2));
+        assert!(!limiter.check_with_config(route, ip.clone(), 0.02, 2));
+        assert_eq!(limiter.tracked_keys(), 1);
     }
 
     #[test]

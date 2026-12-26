@@ -555,10 +555,9 @@ impl DomainManager {
 
 /// Check a backend and put its address in canonical form.
 ///
-/// Nothing reads `proxy_domain_backends` yet, but something will, and an
-/// address stored now is one connected to then. See
-/// [`validate_backend_address`](validation::validate_backend_address) for what
-/// is refused, and for the check the eventual consumer still has to make.
+/// The same checks are made again when the proxy loads the row, and the
+/// address a name resolves to is checked on every connection. See
+/// [`validate_backend_address`](validation::validate_backend_address).
 fn check_backend(backend: &mut CreateBackendRequest) -> ProxyResult<()> {
     validation::validate_scheme(&backend.scheme)?;
     backend.address = validation::validate_backend_address(&backend.address)?;
@@ -566,6 +565,17 @@ fn check_backend(backend: &mut CreateBackendRequest) -> ProxyResult<()> {
         return Err(ProxyError::Validation(
             "backend weight must be from 1 to 10000".into(),
         ));
+    }
+    if let Some(name) = &backend.tls_server_name {
+        if backend.scheme != "https" {
+            return Err(ProxyError::Validation(
+                "tls_server_name is only for a backend with scheme https".into(),
+            ));
+        }
+        // A certificate can be for an address as well as for a name.
+        if name.parse::<std::net::IpAddr>().is_err() {
+            backend.tls_server_name = Some(validation::normalize_domain(name)?);
+        }
     }
     Ok(())
 }

@@ -14,7 +14,7 @@ mod backend;
 mod conn;
 mod forwarder;
 mod handler;
-mod hyper_ext;
+pub(crate) mod hyper_ext;
 mod proxy;
 mod types;
 

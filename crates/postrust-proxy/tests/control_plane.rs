@@ -28,11 +28,12 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     include_str!("../migrations/20240115000001_saas_domains.sql"),
     include_str!("../migrations/20260901000001_proxy_config.sql"),
     include_str!("../migrations/20260901000002_proxy_acme.sql"),
     include_str!("../migrations/20261030000001_proxy_control_plane.sql"),
+    include_str!("../migrations/20261227000001_proxy_live_reload.sql"),
 ];
 
 /// See `tests/config_persistence.rs` for why the migration is locked.
@@ -1182,6 +1183,42 @@ async fn an_upstream_with_backends_is_created_whole() {
 // ---------------------------------------------------------------------------
 // 8. Tenant backends, headers and paths are validated.
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_tenants_backend_may_name_a_server_but_not_a_ca_file() {
+    let h = Harness::new().await;
+    let key = h.key(h.tenant().await, ALL).await;
+    let path = format!("/api/v1/upstreams/{}/backends", h.upstream(&key).await);
+
+    for refused in [
+        json!({ "address": "8.8.8.8:80", "tls_server_name": "a.example.com" }),
+        json!({ "address": "8.8.8.8:443", "scheme": "https", "tls_server_name": "a b" }),
+    ] {
+        let (status, body) = h.call("POST", &path, &key, Some(refused)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // A CA file is not a field, by any of the names an operator's has: it is
+    // ignored, as unknown fields are, and nothing of it is stored.
+    let (status, body) = h
+        .call(
+            "POST",
+            &path,
+            &key,
+            Some(json!({
+                "address": "8.8.8.8:443",
+                "scheme": "https",
+                "tls_server_name": "App.Example.com",
+                "tls_ca_file": "/etc/passwd",
+                "tls": { "ca_file": "/etc/passwd" },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["tls_server_name"], "app.example.com");
+    assert!(!body.to_string().contains("passwd"), "{body}");
+}
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]

@@ -133,3 +133,34 @@ async fn an_unknown_backend_scheme_is_refused_before_it_is_applied() {
         "the refused upstream was applied anyway"
     );
 }
+
+/// A backend's TLS settings are stored as given, or refused with the reason
+/// while there is still somebody to tell.
+#[tokio::test]
+async fn a_backends_tls_settings_are_checked_and_kept() {
+    let app = app(false).await;
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/testdata/ca.pem");
+    let upstream = |scheme: &str, tls: Value| {
+        json!({
+            "name": "up",
+            "backends": [{ "address": "10.0.0.1:443", "scheme": scheme, "tls": tls }],
+        })
+    };
+
+    for (scheme, tls) in [
+        ("http", json!({ "ca_file": ca })),
+        ("https", json!({ "ca_file": "/no/such/ca.pem" })),
+        ("https", json!({ "server_name": "not a name" })),
+    ] {
+        let body = Some(upstream(scheme, tls));
+        let (status, body) = send(&app, "POST", "/api/upstreams", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    let tls = json!({ "ca_file": ca, "server_name": "api.internal" });
+    let body = Some(upstream("https", tls.clone()));
+    let (status, body) = send(&app, "POST", "/api/upstreams", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["data"]["backends"][0]["tls"], tls);
+}

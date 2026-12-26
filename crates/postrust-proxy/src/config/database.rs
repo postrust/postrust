@@ -2,7 +2,8 @@
 //!
 //! The database equivalent of `config::file`: the same [`Route`] and
 //! [`Upstream`] values a TOML config parses into, read from and written to the
-//! tables in `migrations/20260901000001_proxy_config.sql`.
+//! tables in `migrations/20260901000001_proxy_config.sql` and the migrations
+//! that add to them.
 //!
 //! These are the *global* proxy configuration tables, distinct from the
 //! `proxy_domain_*` tables the multi-tenant SaaS module owns, which are scoped
@@ -22,12 +23,12 @@
 
 use std::collections::HashMap;
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::config::{
-    Backend, HealthCheckConfig, LoadBalanceStrategy, PathMatchType, RateLimitKey, Route,
-    RouteMatch, RouteRateLimit, Upstream, UpstreamHttpVersion,
+    Backend, BackendTls, HealthCheckConfig, LoadBalanceStrategy, PathMatchType, RateLimitKey,
+    Route, RouteMatch, RouteRateLimit, Upstream, UpstreamHttpVersion,
 };
 use crate::error::{ProxyError, ProxyResult};
 
@@ -48,7 +49,7 @@ fn lb_strategy_str(strategy: &LoadBalanceStrategy) -> &'static str {
     }
 }
 
-fn lb_strategy_from(value: &str) -> ProxyResult<LoadBalanceStrategy> {
+pub(crate) fn lb_strategy_from(value: &str) -> ProxyResult<LoadBalanceStrategy> {
     Ok(match value {
         "round_robin" => LoadBalanceStrategy::RoundRobin,
         "least_connections" => LoadBalanceStrategy::LeastConnections,
@@ -151,9 +152,20 @@ fn storable(column: &str, value: u32) -> ProxyResult<i32> {
 /// Rows are returned whether or not they are `enabled`; that flag is part of
 /// the configuration, and the caller decides what to do with it, exactly as it
 /// would for a TOML config.
+///
+/// The operator's configuration only. What tenants have configured for their
+/// domains is added by [`DatabaseReloader`](crate::reload::DatabaseReloader).
 pub async fn load_from_database(pool: &PgPool) -> ProxyResult<(Vec<Route>, Vec<Upstream>)> {
-    let routes = load_routes(pool).await?;
-    let upstreams = load_upstreams(pool).await?;
+    load_from_connection(&mut *pool.acquire().await?).await
+}
+
+/// [`load_from_database`] on one connection, so that both halves can be read
+/// in the caller's transaction.
+pub(crate) async fn load_from_connection(
+    conn: &mut PgConnection,
+) -> ProxyResult<(Vec<Route>, Vec<Upstream>)> {
+    let routes = routes_from(&mut *conn).await?;
+    let upstreams = upstreams_from(conn).await?;
     Ok((routes, upstreams))
 }
 
@@ -164,6 +176,10 @@ pub async fn load_from_database(pool: &PgPool) -> ProxyResult<(Vec<Route>, Vec<U
 /// order. `name` breaks ties so that two runs against an unchanged database
 /// produce the same table.
 pub async fn load_routes(pool: &PgPool) -> ProxyResult<Vec<Route>> {
+    routes_from(&mut *pool.acquire().await?).await
+}
+
+async fn routes_from(conn: &mut PgConnection) -> ProxyResult<Vec<Route>> {
     let rows = sqlx::query(
         "SELECT id, name, description, match_host, match_path, match_path_type, \
                 match_headers, match_methods, priority, upstream, strip_path, \
@@ -173,7 +189,7 @@ pub async fn load_routes(pool: &PgPool) -> ProxyResult<Vec<Route>> {
          FROM proxy_routes \
          ORDER BY priority DESC, name ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     rows.into_iter().map(route_from_row).collect()
@@ -185,6 +201,10 @@ pub async fn load_routes(pool: &PgPool) -> ProxyResult<Vec<Route>> {
 /// pass and are grouped in memory. A proxy with a hundred upstreams should not
 /// make a hundred and one round trips to start.
 pub async fn load_upstreams(pool: &PgPool) -> ProxyResult<Vec<Upstream>> {
+    upstreams_from(&mut *pool.acquire().await?).await
+}
+
+async fn upstreams_from(conn: &mut PgConnection) -> ProxyResult<Vec<Upstream>> {
     let rows = sqlx::query(
         "SELECT id, name, description, lb_strategy, health_check_enabled, \
                 health_check_path, health_check_interval_secs, \
@@ -193,10 +213,10 @@ pub async fn load_upstreams(pool: &PgPool) -> ProxyResult<Vec<Upstream>> {
          FROM proxy_upstreams \
          ORDER BY name ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
 
-    let mut backends = load_all_backends(pool).await?;
+    let mut backends = load_all_backends(&mut *conn).await?;
 
     rows.into_iter()
         .map(|row| {
@@ -228,19 +248,21 @@ pub async fn load_upstreams(pool: &PgPool) -> ProxyResult<Vec<Upstream>> {
                     )?,
                 },
                 enabled: row.try_get("enabled")?,
+                tenant_id: None,
             })
         })
         .collect()
 }
 
 /// Every backend in the database, grouped by the upstream it belongs to.
-async fn load_all_backends(pool: &PgPool) -> ProxyResult<HashMap<Uuid, Vec<Backend>>> {
+async fn load_all_backends(conn: &mut PgConnection) -> ProxyResult<HashMap<Uuid, Vec<Backend>>> {
     let rows = sqlx::query(
-        "SELECT id, upstream_id, address, scheme, weight, http_version, enabled \
+        "SELECT id, upstream_id, address, scheme, weight, http_version, enabled, \
+                tls_ca_file, tls_server_name \
          FROM proxy_upstream_backends \
          ORDER BY address ASC",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
 
     let mut grouped: HashMap<Uuid, Vec<Backend>> = HashMap::new();
@@ -253,6 +275,11 @@ async fn load_all_backends(pool: &PgPool) -> ProxyResult<HashMap<Uuid, Vec<Backe
             weight: positive("weight", row.try_get("weight")?)?,
             enabled: row.try_get("enabled")?,
             http_version: http_version_from(row.try_get("http_version")?)?,
+            tls: BackendTls {
+                ca_file: row.try_get("tls_ca_file")?,
+                server_name: row.try_get("tls_server_name")?,
+            },
+            public_only: false,
         });
     }
     Ok(grouped)
@@ -306,6 +333,7 @@ fn route_from_row(row: sqlx::postgres::PgRow) -> ProxyResult<Route> {
         timeout_secs: positive("timeout_secs", row.try_get("timeout_secs")?)?,
         retry_count: positive("retry_count", row.try_get("retry_count")?)?,
         enabled: row.try_get("enabled")?,
+        tenant_id: None,
     })
 }
 
@@ -464,8 +492,9 @@ pub async fn save_upstream(pool: &PgPool, upstream: &Upstream) -> ProxyResult<Up
         let backend_id = backend.id.unwrap_or_else(Uuid::new_v4);
         sqlx::query(
             "INSERT INTO proxy_upstream_backends \
-                (id, upstream_id, address, scheme, weight, http_version, enabled) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                (id, upstream_id, address, scheme, weight, http_version, enabled, \
+                 tls_ca_file, tls_server_name) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(backend_id)
         .bind(id)
@@ -474,6 +503,8 @@ pub async fn save_upstream(pool: &PgPool, upstream: &Upstream) -> ProxyResult<Up
         .bind(storable("weight", backend.weight)?)
         .bind(http_version_str(&backend.http_version))
         .bind(backend.enabled)
+        .bind(&backend.tls.ca_file)
+        .bind(&backend.tls.server_name)
         .execute(&mut *tx)
         .await?;
 

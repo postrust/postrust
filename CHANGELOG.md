@@ -3,6 +3,62 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## postrust-proxy, unreleased
+
+The proxy applies changes in its database while it runs, speaks TLS to its
+backends, and serves the tenants in its database, which it never did before.
+Fields added to public types make this a major version of `postrust-proxy`.
+Nothing outside it changes.
+
+### Upgrading
+
+- **Apply the migrations before starting the new version**:
+  `20261227000001_proxy_live_reload.sql` adds columns it reads and the triggers it
+  listens to. The old version runs on the migrated tables. All of the crate's
+  migrations are needed wherever `DATABASE_URL` is set and
+  `server.database_config` is on, with tenants or without.
+- **Tenants' domains start being served.** Up to 2.1.0 the proxy did not read the
+  `proxy_domain_*` tables, though docs/saas-domains.md said it did at start-up. If
+  there are active tenants with verified, enabled domains in yours, look at them
+  first.
+- **A change to `proxy_routes`, `proxy_upstreams` or `proxy_upstream_backends`
+  takes effect at once**, where it used to wait for a restart. Make a change of
+  several rows in one transaction.
+- **An `https` backend that always answered 502 is now connected to**, with its
+  certificate verified. One with a private certificate needs `tls.ca_file`.
+- **Health checks use the protocol requests do.** A backend declared
+  `http_version = "h2c"` was checked over HTTP/1.1.
+- **Rust**: `Route` has a new field `tenant_id`; `Upstream` has `tenant_id`;
+  `Backend` has `tls` and `public_only`; `BackendRequest` has `tls`; and
+  `DomainBackend` and `CreateBackendRequest` have `tls_server_name`. Code that
+  builds one with a struct literal has to name them.
+
+### Added
+
+- **Live reload.** Routes, upstreams, backends, tenants and domains changed in the
+  database are applied without a restart and without dropping a request or a
+  WebSocket, by every proxy on that database, whoever wrote the row. It is driven
+  by `LISTEN`/`NOTIFY`, with a poll behind it every
+  `server.config_poll_interval_secs` (30). A configuration that cannot be used
+  leaves the last good one serving, and one tenant's bad row holds up only that
+  tenant. In Rust it is `reload::DatabaseReloader`. See
+  [proxy.md](docs/proxy.md#live-reload).
+- **TLS to backends.** `scheme = "https"` works for requests, WebSockets and health
+  checks. The certificate is always verified, against the public roots or a
+  backend's own `tls.ca_file`, and for its address or `tls.server_name`.
+  `http_version = "h2"` negotiates HTTP/2. A tenant's backend may set
+  `tls_server_name`; it cannot name a CA file. See
+  [proxy.md](docs/proxy.md#tls-to-a-backend).
+- **Tenants' domains are served**, while the tenant is active and the domain
+  enabled and verified. A tenant's backend is connected to only at a public
+  address, checked on every connection after the name is resolved, unless
+  `server.allow_private_tenant_backends` is set.
+
+### Fixed
+
+- **A changed rate limit applies to clients already being counted.** Each kept the
+  limit it was first seen under for as long as it kept sending.
+
 ## 5.0.0-alpha.1
 
 A plugin API, and what was built on it: Hasura metadata read directly, event

@@ -2,7 +2,9 @@
 //!
 //! This module provides the main proxy service that handles incoming connections.
 
-use crate::config::{ProxyConfig, RateLimitKey as RouteRateLimitKey, Route, ServerConfig};
+use crate::config::{
+    retain_regexes, ProxyConfig, RateLimitKey as RouteRateLimitKey, Route, ServerConfig, Upstream,
+};
 use crate::health::HealthChecker;
 use crate::ratelimit::{per_second, RateLimitKey, RateLimiter};
 use crate::vendored::backend::BackendAppManager;
@@ -18,6 +20,8 @@ use hyper::server::conn::http2;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -54,6 +58,18 @@ pub struct ProxyService {
     connection_slots: OnceLock<Arc<Semaphore>>,
     /// Whether the background tasks have been started.
     cleanup_started: AtomicBool,
+    /// The health checks that are running.
+    checks: Mutex<HealthChecks>,
+}
+
+/// The running health checks, one task per upstream.
+#[derive(Default)]
+struct HealthChecks {
+    /// What stops them all. `None` until the proxy starts serving.
+    until: Option<CancellationToken>,
+    /// Each upstream being checked, as it was when its task started, and what
+    /// stops that task alone.
+    running: HashMap<Uuid, (Upstream, CancellationToken)>,
 }
 
 /// The `server` settings a listener applies to each connection, read once when
@@ -182,7 +198,10 @@ impl ProxyService {
     ) -> Self {
         let backend_manager =
             Arc::new(BackendAppManager::new().with_health_checker(health_checker.clone()));
-        let forwarder = Arc::new(ForwarderClient::default());
+        let forwarder = Arc::new(ForwarderClient::with_clients(
+            Duration::from_secs(30),
+            health_checker.clients(),
+        ));
 
         Self {
             backend_manager,
@@ -192,6 +211,7 @@ impl ProxyService {
             config,
             connection_slots: OnceLock::new(),
             cleanup_started: AtomicBool::new(false),
+            checks: Mutex::default(),
         }
     }
 
@@ -199,10 +219,7 @@ impl ProxyService {
     pub async fn load_config(&self) {
         let config = self.config.read().await;
 
-        // Register upstreams
-        for upstream in &config.upstreams {
-            self.backend_manager.register_upstream(upstream.clone());
-        }
+        self.backend_manager.replace_upstreams(&config.upstreams);
 
         // Register routes
         for route in &config.routes {
@@ -223,6 +240,86 @@ impl ProxyService {
             config.routes.len(),
             config.upstreams.len()
         );
+    }
+
+    /// Put `config` in place of the one being served, if it is different.
+    ///
+    /// Its routes and upstreams, that is. The `server` settings were read when
+    /// each listener started, and are not applied again.
+    ///
+    /// A request is routed by the old configuration or by the new one, never
+    /// by some of each. One already routed finishes as it began, and so does
+    /// an open tunnel, whatever has become of its route.
+    ///
+    /// An upstream that is the same in both keeps its place in the rotation
+    /// and what is known of its backends' health, and a route that keeps its
+    /// id keeps its clients' rate-limit counts.
+    pub async fn apply(&self, new: ProxyConfig) {
+        let changed = {
+            let mut config = self.config.write().await;
+            let changed = config.routes != new.routes || config.upstreams != new.upstreams;
+            if changed {
+                retain_regexes(&new.routes);
+                self.backend_manager.replace_upstreams(&new.upstreams);
+                *config = new;
+                info!(
+                    "Now serving {} routes and {} upstreams",
+                    config.routes.len(),
+                    config.upstreams.len()
+                );
+            }
+            changed
+        };
+        let entries = self.backend_manager.entries();
+        // Also when nothing changed here: a CA file may have, on disk.
+        self.health_checker.clients().refresh(
+            entries
+                .values()
+                .flat_map(|entry| &entry.upstream.backends)
+                .filter(|backend| backend.enabled),
+        );
+        if changed {
+            self.sync_health_checks();
+        }
+    }
+
+    /// Start the health checks the current upstreams need, and stop the rest.
+    fn sync_health_checks(&self) {
+        let mut checks = self.checks.lock();
+        let Some(until) = checks.until.clone() else {
+            return;
+        };
+        let current = self.backend_manager.entries();
+        let checked: HashSet<Uuid> = current
+            .values()
+            .flat_map(|e| HealthChecker::checked_backends(&e.upstream))
+            .map(|(id, _)| id)
+            .collect();
+
+        checks.running.retain(|id, (upstream, stop)| {
+            if current.get(id).is_some_and(|e| e.upstream == *upstream) {
+                return true;
+            }
+            stop.cancel();
+            // A backend nobody checks any more is not one to go on avoiding.
+            for (backend, _) in HealthChecker::checked_backends(upstream) {
+                if !checked.contains(&backend) {
+                    self.health_checker.unregister_backend(backend);
+                }
+            }
+            false
+        });
+        for (id, entry) in current {
+            checks.running.entry(id).or_insert_with(|| {
+                let stop = until.child_token();
+                tokio::spawn(
+                    self.health_checker
+                        .clone()
+                        .watch_upstream(entry.upstream.clone(), stop.clone()),
+                );
+                (entry.upstream.clone(), stop)
+            });
+        }
     }
 
     /// Start the HTTP proxy server.
@@ -510,13 +607,8 @@ impl ProxyService {
                     .clone()
                     .start_cleanup(cancel_token.clone()),
             );
-            for upstream in self.backend_manager.upstreams() {
-                tokio::spawn(
-                    self.health_checker
-                        .clone()
-                        .watch_upstream(upstream, cancel_token.clone()),
-                );
-            }
+            self.checks.lock().until = Some(cancel_token.clone());
+            self.sync_health_checks();
         }
     }
 
@@ -579,7 +671,10 @@ impl ProxyService {
                         .upstreams
                         .iter()
                         .find(|u| u.name == r.upstream)
-                        .map(|u| (u.resolved_id(), u.enabled));
+                        // Looked up here, while the configuration cannot
+                        // change, so that the backends are the ones that
+                        // belong to this route.
+                        .map(|u| (self.backend_manager.entry(u.resolved_id()), u.enabled));
                     (Some(r), upstream, server)
                 }
                 None => (None, None, server),
@@ -595,8 +690,8 @@ impl ProxyService {
             }
         };
 
-        let upstream_id = match upstream {
-            Some((id, true)) => id,
+        let upstream = match upstream {
+            Some((entry, true)) => entry,
             Some((_, false)) => {
                 debug!(
                     "Upstream '{}' for route {} is disabled",
@@ -649,7 +744,7 @@ impl ProxyService {
         }
 
         // Select backend
-        let backend = match self.backend_manager.select_backend(upstream_id, None) {
+        let backend = match upstream.and_then(|u| self.backend_manager.select_from(&u, None)) {
             Some(b) => b,
             None => {
                 warn!("No enabled backend for route {}", route.name);

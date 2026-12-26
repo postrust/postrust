@@ -21,13 +21,19 @@ use std::collections::HashMap;
 
 use postrust_proxy::config::{
     delete_route, delete_upstream, load_routes, load_upstreams, save_route, save_upstream, Backend,
-    HealthCheckConfig, LoadBalanceStrategy, PathMatchType, RateLimitKey, Route, RouteMatch,
-    RouteRateLimit, Upstream, UpstreamHttpVersion,
+    BackendTls, HealthCheckConfig, LoadBalanceStrategy, PathMatchType, RateLimitKey, Route,
+    RouteMatch, RouteRateLimit, Upstream, UpstreamHttpVersion,
 };
 use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
-const MIGRATION: &str = include_str!("../migrations/20260901000001_proxy_config.sql");
+const MIGRATIONS: [&str; 5] = [
+    include_str!("../migrations/20240115000001_saas_domains.sql"),
+    include_str!("../migrations/20260901000001_proxy_config.sql"),
+    include_str!("../migrations/20260901000002_proxy_acme.sql"),
+    include_str!("../migrations/20261030000001_proxy_control_plane.sql"),
+    include_str!("../migrations/20261227000001_proxy_live_reload.sql"),
+];
 
 /// Advisory lock id guarding the migration. Arbitrary but fixed, so every test
 /// in every binary contends on the same one.
@@ -55,17 +61,26 @@ async fn pool() -> PgPool {
         .await
         .expect("could not connect to DATABASE_URL");
 
-    let mut tx = pool.begin().await.expect("could not begin a transaction");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(MIGRATION_LOCK)
-        .execute(&mut *tx)
-        .await
-        .expect("could not take the migration lock");
-    (&mut *tx)
-        .execute(MIGRATION)
-        .await
-        .expect("could not apply the proxy config migration");
-    tx.commit().await.expect("could not commit the migration");
+    // Once per process: applying them again takes locks on tables the other
+    // tests are using.
+    static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    MIGRATED
+        .get_or_init(|| async {
+            let mut tx = pool.begin().await.expect("could not begin a transaction");
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(MIGRATION_LOCK)
+                .execute(&mut *tx)
+                .await
+                .expect("could not take the migration lock");
+            for migration in MIGRATIONS {
+                (&mut *tx)
+                    .execute(migration)
+                    .await
+                    .expect("could not apply a migration");
+            }
+            tx.commit().await.expect("could not commit the migrations");
+        })
+        .await;
 
     pool
 }
@@ -90,6 +105,7 @@ fn route(name: &str, upstream: &str) -> Route {
         timeout_secs: 30,
         retry_count: 0,
         enabled: true,
+        tenant_id: None,
     }
 }
 
@@ -102,6 +118,7 @@ fn upstream(name: &str) -> Upstream {
         backends: Vec::new(),
         health_check: HealthCheckConfig::default(),
         enabled: true,
+        tenant_id: None,
     }
 }
 
@@ -301,6 +318,8 @@ async fn an_upstream_and_its_backends_come_back_together() {
             weight: 7,
             enabled: true,
             http_version: UpstreamHttpVersion::Http11,
+            tls: Default::default(),
+            public_only: false,
         },
         Backend {
             id: Some(Uuid::new_v4()),
@@ -312,6 +331,13 @@ async fn an_upstream_and_its_backends_come_back_together() {
             // declared, and a round-trip that lost it would silently downgrade
             // the backend to HTTP/1.1.
             http_version: UpstreamHttpVersion::H2c,
+            tls: {
+                let mut tls = BackendTls::default();
+                tls.ca_file = Some("/etc/postrust/ca.pem".into());
+                tls.server_name = Some("backend.internal".into());
+                tls
+            },
+            public_only: false,
         },
     ];
 
@@ -336,6 +362,7 @@ async fn an_upstream_and_its_backends_come_back_together() {
         .expect("second backend missing");
     assert_eq!(h2c.http_version, UpstreamHttpVersion::H2c);
     assert_eq!(h2c.scheme, "https");
+    assert_eq!(h2c.tls, saved.backends[1].tls);
     assert_eq!(h2c.weight, 3);
     assert!(!h2c.enabled);
 
@@ -357,6 +384,8 @@ async fn saving_an_upstream_replaces_its_backend_set() {
             weight: 1,
             enabled: true,
             http_version: UpstreamHttpVersion::Http11,
+            tls: Default::default(),
+            public_only: false,
         },
         Backend {
             id: Some(Uuid::new_v4()),
@@ -365,6 +394,8 @@ async fn saving_an_upstream_replaces_its_backend_set() {
             weight: 1,
             enabled: true,
             http_version: UpstreamHttpVersion::Http11,
+            tls: Default::default(),
+            public_only: false,
         },
     ];
     save_upstream(&pool, &saved).await.expect("save failed");
@@ -401,6 +432,8 @@ async fn deleting_an_upstream_takes_its_backends_with_it() {
         weight: 1,
         enabled: true,
         http_version: UpstreamHttpVersion::Http11,
+        tls: Default::default(),
+        public_only: false,
     }];
     save_upstream(&pool, &saved).await.expect("save failed");
     let id = saved.id.unwrap();
