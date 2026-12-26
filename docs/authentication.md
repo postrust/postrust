@@ -454,7 +454,7 @@ PGRST_DB_ANON_ROLE="web_anon"
 ```json
 {
   "role": "web_user",
-  "exp": 1735689600
+  "exp": 1893456000
 }
 ```
 
@@ -502,19 +502,23 @@ Add any custom claims for use in RLS policies:
   "email": "user@example.com",
   "organization_id": 42,
   "permissions": ["read", "write"],
-  "exp": 1735689600
+  "exp": 1893456000
 }
 ```
 
 ## Creating Tokens
 
-### Using jwt.io
+In production, let an [identity provider](./auth-providers.md) issue tokens. These
+are for trying the API out, and for a backend that signs its own.
 
-1. Go to [jwt.io](https://jwt.io)
-2. Select HS256 algorithm
-3. Enter your payload
-4. Enter your secret
-5. Copy the encoded token
+> [!CAUTION]
+> Do not paste a production secret into a website that builds tokens. Whoever
+> holds it can sign a token for any role.
+
+### Using a shell
+
+The [Quickstart](./getting-started.md#6-give-each-user-their-own-rows) has a
+function that signs one with `openssl`.
 
 ### Using Node.js
 
@@ -535,15 +539,17 @@ const token = jwt.sign(
 ### Using Python
 
 ```python
-import jwt
 import datetime
+import os
+
+import jwt
 
 token = jwt.encode(
     {
         'role': 'web_user',
         'sub': 'user123',
         'email': 'user@example.com',
-        'exp': datetime.datetime.utcnow() + datetime.timedelta(hours=1)
+        'exp': datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
     },
     os.environ['JWT_SECRET'],
     algorithm='HS256'
@@ -784,11 +790,17 @@ differ only in case are the same setting, and one of them is kept.
 
 ### In Functions
 
+A `SECURITY DEFINER` function runs as its owner, past the caller's grants and
+usually past row-level security, so it has to check the caller itself. Leave the
+clause out unless that is what you need.
+
 ```sql
 CREATE FUNCTION get_my_orders()
 RETURNS SETOF orders
 LANGUAGE sql
+STABLE
 SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
     SELECT * FROM orders
     WHERE user_id = (current_setting('request.jwt.claims', true)::json->>'sub')::integer;
@@ -893,13 +905,19 @@ HTTP Status: 500
 
 ### Insufficient Permissions
 
+The role lacks a grant, or a policy's `WITH CHECK` refused the row.
+
 ```json
 {
-  "code": "42501",
-  "message": "permission denied for table orders"
+  "code": "PGRST504",
+  "message": "Permission denied"
 }
 ```
-HTTP Status: 403
+HTTP Status: 403 with a token, 401 without one
+
+With `PGRST_DB_ERRORS_VERBATIM` or in compatibility mode the body is PostgreSQL's:
+`42501`, `permission denied for table orders`. On 4.x the message is
+`Database error`.
 
 ## Best Practices
 
@@ -918,9 +936,14 @@ HTTP Status: 403
 
 6. **Test Policies**: Verify RLS policies work as expected:
    ```sql
+   BEGIN;
    SET LOCAL ROLE web_user;
-   SET LOCAL request.jwt.claims.sub TO '123';
+   SELECT set_config('request.jwt.claims', '{"role":"web_user","sub":"123"}', true);
    SELECT * FROM orders; -- Should only show user's orders
+   ROLLBACK;
    ```
+
+   [Securing your API](./securing-your-api.md#4-test-it-as-the-caller) goes
+   through it step by step.
 
 7. **Audit Access**: Log authentication events for security monitoring

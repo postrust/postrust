@@ -15,7 +15,7 @@ against a live provider.
 
 How a token is verified, setting by setting, is in
 [Authentication](./authentication.md). What a Hasura role may do is in
-[Configuration](./configuration.md#what-each-role-may-do).
+[GraphQL permissions](./graphql-permissions.md).
 
 ## What Postrust reads from a token
 

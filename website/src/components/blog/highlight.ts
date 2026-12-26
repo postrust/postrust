@@ -4,7 +4,46 @@
  * in the browser -- the spans are rendered on the server like the rest of the
  * page.
  */
-export type Lang = "sql" | "bash" | "json" | "graphql" | "yaml" | "text";
+export type Lang =
+  | "sql"
+  | "bash"
+  | "json"
+  | "graphql"
+  | "yaml"
+  | "rust"
+  | "js"
+  | "python"
+  | "toml"
+  | "text";
+
+/** What a snippet's corner calls its language. */
+export const LANG_NAME: Record<Lang, string> = {
+  sql: "SQL",
+  bash: "Shell",
+  json: "JSON",
+  graphql: "GraphQL",
+  yaml: "YAML",
+  rust: "Rust",
+  js: "JavaScript",
+  python: "Python",
+  toml: "Config",
+  text: "",
+};
+
+const ALIASES: Record<string, Lang> = {
+  env: "bash",
+  sh: "bash",
+  dockerfile: "bash",
+  javascript: "js",
+  typescript: "js",
+  tsx: "js",
+  ini: "toml",
+  nginx: "toml",
+};
+
+/** The rules for a Markdown fence's language; plain text for one unknown. */
+export const langFor = (fence: string): Lang =>
+  ALIASES[fence] ?? (fence in LANG_NAME ? (fence as Lang) : "text");
 
 export interface Token {
   text: string;
@@ -20,9 +59,16 @@ export interface Token {
 }
 
 const SQL_KEYWORDS =
-  "CREATE|TABLE|PRIMARY|KEY|REFERENCES|NOT|NULL|DEFAULT|ALTER|ENABLE|ROW|LEVEL|SECURITY|POLICY|ON|FOR|SELECT|TO|USING|INSERT|INTO|VALUES|GRANT|ROLE|LOGIN|NOINHERIT|PASSWORD|int|text|boolean|true|false";
+  "CREATE|TABLE|PRIMARY|KEY|REFERENCES|NOT|NULL|DEFAULT|ALTER|ENABLE|ROW|LEVEL|SECURITY|POLICY|ON|FOR|SELECT|TO|USING|INSERT|INTO|VALUES|GRANT|ROLE|LOGIN|NOLOGIN|NOINHERIT|PASSWORD|CHECK|WITH|AS|FROM|WHERE|SCHEMA|FUNCTION|RETURNS|SETOF|LANGUAGE|STABLE|IMMUTABLE|VOLATILE|DEFINER|BEGIN|COMMIT|ROLLBACK|END|SET|LOCAL|RESET|UPDATE|DELETE|USAGE|ALL|TABLES|IN|AND|OR|INDEX|TRIGGER|EXECUTE|AFTER|EACH|EXTENSION|RAISE|EXCEPTION|REVOKE|VIEW|ORDER|BY|LIMIT|GENERATED|ALWAYS|IDENTITY|int|text|boolean|true|false";
 const GRAPHQL_KEYWORDS =
   "query|mutation|subscription|type|fragment|on|extend|schema|input|enum";
+
+const RUST_KEYWORDS =
+  "as|async|await|const|crate|else|enum|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|self|Self|static|struct|trait|true|false|type|unsafe|use|where|while|dyn";
+const JS_KEYWORDS =
+  "async|await|const|else|export|default|for|from|function|if|import|in|let|new|null|of|return|true|false|type|interface|undefined";
+const PYTHON_KEYWORDS =
+  "and|as|def|else|for|from|if|import|in|is|None|not|or|return|True|False|with|class";
 
 const RULES: Record<Exclude<Lang, "text">, [Token["kind"], string][]> = {
   sql: [
@@ -63,6 +109,36 @@ const RULES: Record<Exclude<Lang, "text">, [Token["kind"], string][]> = {
     ["string", "\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'"],
     ["number", "=?\\d+(?:\\.\\d+)*"],
     ["punct", "^\\s*-(?=\\s)|(?<=\\n)\\s*-(?=\\s)"],
+  ],
+  rust: [
+    ["comment", "//[^\\n]*"],
+    ["string", '"(?:[^"\\\\]|\\\\.)*"'],
+    ["directive", "#!?\\[[^\\]\\n]*\\]|\\b\\w+!(?=[(\\[{])"],
+    ["keyword", `\\b(?:${RUST_KEYWORDS})\\b`],
+    ["key", "\\b[A-Z][A-Za-z0-9]+\\b"],
+    ["number", "\\b\\d[\\d_]*(?:\\.\\d+)?\\b"],
+  ],
+  js: [
+    ["comment", "//[^\\n]*"],
+    [
+      "string",
+      "\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'|`(?:[^`\\\\]|\\\\.)*`",
+    ],
+    ["keyword", `\\b(?:${JS_KEYWORDS})\\b`],
+    ["number", "\\b\\d+(?:\\.\\d+)?\\b"],
+  ],
+  python: [
+    ["comment", "#[^\\n]*"],
+    ["string", "\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*'"],
+    ["keyword", `\\b(?:${PYTHON_KEYWORDS})\\b`],
+    ["number", "\\b\\d+(?:\\.\\d+)?\\b"],
+  ],
+  toml: [
+    ["comment", "(?<=^|\\s)#[^\\n]*"],
+    ["string", "\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'"],
+    ["directive", "^\\[+[^\\]\\n]*\\]+"],
+    ["key", "^\\s*[\\w.-]+(?=\\s*=)"],
+    ["number", "\\b\\d+(?:\\.\\d+)*\\b"],
   ],
 };
 

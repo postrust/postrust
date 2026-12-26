@@ -1,5 +1,6 @@
 import { component$ } from "@builder.io/qwik";
 import { Link } from "@builder.io/qwik-city";
+import { conformance } from "~/data/conformance";
 
 const features = [
   {
@@ -61,8 +62,7 @@ const features = [
   {
     icon: "code",
     title: "PostgREST Compatible",
-    description:
-      "Same query syntax and filtering operators. An opt-in compatibility mode serves canonical PostgREST paths and response shapes, and matches on 1,424 of PostgREST's own 1,499 test cases.",
+    description: `Same query syntax and filtering operators. An opt-in compatibility mode serves canonical PostgREST paths and response shapes, and matches on ${conformance.all.fullContract.passed.toLocaleString("en-US")} of PostgREST's own ${conformance.all.cases.toLocaleString("en-US")} test cases.`,
     href: "/docs/conformance/postgrest/",
     linkLabel: "View PostgREST conformance report",
   },
@@ -79,8 +79,8 @@ const features = [
     title: "Single Binary",
     description:
       "4.98 MiB with the admin UI, 2.93 MiB without, and no runtime dependencies. Deploy anywhere - Docker, Lambda, bare metal, or multi-tenant SaaS domains.",
-    href: "/docs/saas-domains/",
-    linkLabel: "Read SaaS Custom Domains docs",
+    href: "/docs/deployment/",
+    linkLabel: "Read the deployment docs",
   },
 ];
 

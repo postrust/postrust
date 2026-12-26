@@ -21,7 +21,11 @@ interface Props {
  * instead of raw bracket syntax.
  */
 export const InlineMarkdown = component$<{ text: string }>(({ text }) => {
-  const tokenRe = /\[([^\]]+)\]\(([^)]+)\)|`([^`]+)`|\*([^*]+)\*/g;
+  // matchAll, not exec in a loop: the build inlines a regex constant where it is
+  // used, and an exec loop on a fresh regex each time never ends.
+  const tokens = text.matchAll(
+    /\[([^\]]+)\]\(([^)]+)\)|`([^`]+)`|\*([^*]+)\*/g,
+  );
   const parts: Array<
     | { kind: "text"; value: string }
     | { kind: "link"; label: string; href: string }
@@ -29,8 +33,7 @@ export const InlineMarkdown = component$<{ text: string }>(({ text }) => {
     | { kind: "em"; value: string }
   > = [];
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRe.exec(text)) !== null) {
+  for (const match of tokens) {
     if (match.index > lastIndex) {
       parts.push({ kind: "text", value: text.slice(lastIndex, match.index) });
     }
@@ -41,7 +44,7 @@ export const InlineMarkdown = component$<{ text: string }>(({ text }) => {
     } else if (match[4] !== undefined) {
       parts.push({ kind: "em", value: match[4] });
     }
-    lastIndex = tokenRe.lastIndex;
+    lastIndex = match.index + match[0].length;
   }
   if (lastIndex < text.length) {
     parts.push({ kind: "text", value: text.slice(lastIndex) });

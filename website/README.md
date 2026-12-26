@@ -63,3 +63,12 @@ The production build will generate client and server modules by running both cli
 ```shell
 npm run build # or `yarn build`
 ```
+
+## Documentation pages
+
+Most pages under `/docs/` are the Markdown files in the repository's `docs/`,
+rendered at build time by `docs-plugin.ts`. Edit the Markdown, not the site. To
+add a page, write the file and add it to `src/data/docs.ts`, which drives the
+sidebar, the index, search, the sitemap and `llms.txt`. The build fails on a
+link or heading anchor that points at nothing. Benchmarks and conformance are
+routes of their own, since they read generated data.
