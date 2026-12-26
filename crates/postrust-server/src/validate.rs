@@ -65,7 +65,15 @@ const NOT_FORWARDED: &[&str] = &[
     "content-encoding",
     "expect",
     "x-hasura-admin-secret",
+    // What the secret was called before, and is still accepted as.
+    "x-hasura-access-key",
 ];
+
+/// Whether a header of the client's request, by its lowercase name, goes on
+/// to a check that asked for the client's headers.
+fn is_forwarded(name: &str) -> bool {
+    !NOT_FORWARDED.contains(&name) && !name.starts_with("sec-websocket-")
+}
 
 /// Makes input checks over HTTP.
 #[derive(Debug, Clone)]
@@ -107,7 +115,7 @@ impl HttpValidator {
         if definition.forward_client_headers {
             for (name, value) in request.client_headers {
                 let name = name.to_ascii_lowercase();
-                if !NOT_FORWARDED.contains(&name.as_str()) && !name.starts_with("sec-websocket-") {
+                if is_forwarded(&name) {
                     call = call.header(name, value);
                 }
             }
@@ -261,6 +269,21 @@ pub(crate) fn check_document(names: &NameOverrides) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_admin_secret_is_not_forwarded_under_either_name() {
+        for name in [
+            "x-hasura-admin-secret",
+            "x-hasura-access-key",
+            "sec-websocket-key",
+            "content-length",
+        ] {
+            assert!(!is_forwarded(name), "{name}");
+        }
+        for name in ["authorization", "cookie", "x-hasura-user-id", "x-request-source"] {
+            assert!(is_forwarded(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_url_is_filled_in_from_the_environment() {
