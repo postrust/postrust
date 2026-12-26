@@ -12,6 +12,7 @@ Thank you for your interest in contributing to Postrust! This document provides 
 - [Coding Standards](#coding-standards)
 - [Testing](#testing)
 - [Documentation](#documentation)
+- [Releasing](#releasing)
 
 ## Code of Conduct
 
@@ -328,6 +329,23 @@ pub fn parse_filter(input: &str) -> Result<Filter, ParseError> {
 - Keep README.md up to date
 - Add examples for new features
 - Update configuration docs for new options
+
+## Releasing
+
+A release is a version bump merged to `main`, and then a tag: `v4.0.1` for the
+workspace, which publishes the crates, the images and the GitHub Release.
+
+Its notes are written in `CHANGELOG.md`, in the same pull request, under
+`## <version>`. Say in a few sentences what the release is and who should take
+it, then, under `### Upgrading`, what somebody has to change to take it: a
+setting, a client that reads an answer that changed, a crate's API. Where there
+is nothing to do, say that. The release workflow puts the section at the top of
+the GitHub Release, and stops before it publishes anything if the section or its
+`### Upgrading` is missing. To see what it will publish:
+
+```bash
+scripts/release-notes.sh 4.0.1
+```
 
 ## Questions?
 

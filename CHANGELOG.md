@@ -3,6 +3,64 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## 4.0.1
+
+Three REST fixes, all by @thisismydesign. **Anyone with a column whose name
+begins with `_` should upgrade**: a `PATCH` or `DELETE` filtered only on such a
+column reached every row the caller may write, so `DELETE /t?_id=eq.1` emptied
+the table. It affects 4.0.0 and earlier. Bulk inserts from supabase-js work, and
+a CSV response quotes what it has to.
+
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0.
+
+### Upgrading
+
+Change the tag, or run `cargo update`: no setting and no Rust API changes. A
+client may see three answers differ:
+
+- **A query parameter that begins with `_` and is not a filter is 400
+  `PGRST100`** on a table or a view, where it was ignored. A client that adds
+  `?_=1700000000` to get past a cache, as jQuery does with `cache: false`, has
+  to stop.
+- **`on_conflict=` with a name missing is 400 `PGRST100`**, as in
+  `on_conflict=id,`.
+- **In CSV, an empty string is `""` and the text `NULL` is `"NULL"`**, and a
+  column name, an array or an object with a comma in it is quoted. A program
+  that splits lines on commas rather than reading CSV has to be changed.
+
+If rows may have been changed or deleted by a filter that was dropped, look for
+`PATCH` and `DELETE` requests in your access log whose only filters name a
+column that begins with `_`.
+
+### Added
+
+- **Release notes on GitHub are this file's**, upgrade notes included. A
+  release without an `### Upgrading` section is not published.
+
+### Fixed
+
+- **A filter on a column whose name begins with `_` is applied.** It was dropped
+  without an error, so `GET /t?_id=eq.1` returned every row, and `PATCH` and
+  `DELETE` with only such a filter changed or deleted every row. `PUT` refused
+  a key with such a name, and a filter on the rows a function returns was
+  dropped the same way.
+- **A key that begins with `_` is read like any other**, so one whose value holds
+  no operator, such as a cache-busting `?_=1700000000`, is now 400 `PGRST100`,
+  as in PostgREST. It used to be ignored. A function called with `GET` still
+  takes it for an argument.
+- **`columns` and `on_conflict` accept quoted names**, as `select` does.
+  `columns="id","name"` looked for columns whose names contain the quotes and
+  answered `PGRST204`, which made every bulk insert from supabase-js fail: it
+  quotes each name it puts there. A name that holds a comma can now be given in
+  either. A missing name in `on_conflict` is 400 `PGRST100`, as in `columns` and
+  in PostgREST.
+- **A CSV response quotes every field that needs it.** Column names, arrays and
+  objects were written as they are, so a comma inside one split the field and
+  shifted the rest of the row, and a lone carriage return ended the row. An
+  empty string is now `""`, as in PostgREST, and the text `NULL` is `"NULL"`: a
+  `text/csv` request body reads either as null when it is not quoted. PostgREST
+  leaves column names and `NULL` bare; see `docs/postgrest-conformance.md`.
+
 ## 4.0.0
 
 Four REST answers move to what PostgREST gives -- a `+` in a query string, a
