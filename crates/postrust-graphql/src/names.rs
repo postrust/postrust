@@ -329,6 +329,11 @@ pub struct UpdatePermission {
     /// asked for. Hasura's `set`, used for things like an updated-at stamp.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub set: HashMap<String, serde_json::Value>,
+
+    /// As an insert's: reachable only by a caller that proved it holds the
+    /// admin secret, whatever role it then claims.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backend_only: bool,
 }
 
 /// Which rows a role may delete.
@@ -338,6 +343,11 @@ pub struct DeletePermission {
     /// Which rows may be deleted. Null means every row the role can see.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub filter: serde_json::Value,
+
+    /// As an insert's: reachable only by a caller that proved it holds the
+    /// admin secret, whatever role it then claims.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backend_only: bool,
 }
 
 /// The columns a permission covers.
@@ -526,6 +536,15 @@ pub struct FunctionNames {
     /// a `pg_create_function_permission`.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// The argument the server fills with the caller's session, where it is
+    /// not called `hasura_session`.
+    ///
+    /// Hasura's `session_argument`, which may name any `json` argument. One
+    /// this server does not know to fill is an argument the client is asked
+    /// for, and a client that writes the session a function trusts is whoever
+    /// it says it is. It is read for a computed field's function too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_argument: Option<String>,
 }
 
 impl NameOverrides {
@@ -657,6 +676,37 @@ impl NameOverrides {
             .get(&format!("{}.{}", schema, function))?
             .exposed_as
             .as_deref()
+    }
+
+    /// The functions whose session argument the document names, as
+    /// `(schema, function, argument)`.
+    pub(crate) fn session_arguments(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.functions.iter().filter_map(|(key, given)| {
+            let (schema, function) = key.split_once('.')?;
+            Some((schema, function, given.session_argument.as_deref()?))
+        })
+    }
+
+    /// The argument the document says this function takes the session in.
+    pub(crate) fn session_argument(&self, schema: &str, function: &str) -> Option<&str> {
+        self.functions
+            .get(&format!("{}.{}", schema, function))?
+            .session_argument
+            .as_deref()
+    }
+
+    /// The document as one role has it without a backend behind it: its
+    /// `backend_only` writes are not granted.
+    pub(crate) fn without_backend_only(&self, role: &str) -> Self {
+        let mut names = self.clone();
+        for table in names.tables.values_mut() {
+            if let Some(granted) = table.permissions.get_mut(role) {
+                granted.insert = granted.insert.take().filter(|p| !p.backend_only);
+                granted.update = granted.update.take().filter(|p| !p.backend_only);
+                granted.delete = granted.delete.take().filter(|p| !p.backend_only);
+            }
+        }
+        names
     }
 
     /// Whether a role was granted this function by a function permission.

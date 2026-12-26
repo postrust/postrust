@@ -219,6 +219,14 @@ jobs:
             fi
           done
 
+      - name: Python with PyYAML, for the converter's tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: The Hasura metadata converter's own tests
+        run: python scripts/test_hasura_names.py
+
       - name: Integration tests (database-backed)
         # --lib/--bins/--tests keeps doctests out of this pass: `-- --ignored`
         # would otherwise also run doc examples marked `ignore`, which are

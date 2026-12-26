@@ -79,7 +79,7 @@ pub fn cache_for_role(
         // Which of the four grants apply, decided before the columns because
         // the columns depend on the answer.
         //
-        // `backend_only` narrows the insert once more: such a field is
+        // `backend_only` narrows each write once more: such a field is
         // reachable only by a caller that proved it holds the admin secret and
         // asked for it by name, so for everyone else it is not there at all --
         // which is the point of the flag. A client must not be able to reach
@@ -89,8 +89,16 @@ pub fn cache_for_role(
                 .insert
                 .as_ref()
                 .is_some_and(|insert| backend || !insert.backend_only);
-        table.updatable = table.updatable && granted.update.is_some();
-        table.deletable = table.deletable && granted.delete.is_some();
+        table.updatable = table.updatable
+            && granted
+                .update
+                .as_ref()
+                .is_some_and(|update| backend || !update.backend_only);
+        table.deletable = table.deletable
+            && granted
+                .delete
+                .as_ref()
+                .is_some_and(|delete| backend || !delete.backend_only);
         let writes = table.insertable || table.updatable || table.deletable;
 
         // Reading is not what makes a table exist here, and that is the whole
@@ -208,6 +216,7 @@ pub fn cache_for_role(
         !links.is_empty()
     });
 
+    crate::schema::without_functions_of_hidden_tables(cache, &mut view);
     view
 }
 
@@ -236,6 +245,14 @@ pub fn has_backend_only(names: &NameOverrides, role: &str) -> bool {
             .insert
             .as_ref()
             .is_some_and(|insert| insert.backend_only)
+            || granted
+                .update
+                .as_ref()
+                .is_some_and(|update| update.backend_only)
+            || granted
+                .delete
+                .as_ref()
+                .is_some_and(|delete| delete.backend_only)
     })
 }
 
@@ -1519,6 +1536,35 @@ mod tests {
         };
         assert!(!of(false));
         assert!(of(true));
+    }
+
+    /// Hasura has the flag on all three writes. Only the insert's was read,
+    /// so a role's backend-only delete was a delete anyone naming the role
+    /// could make.
+    #[test]
+    fn a_backend_only_update_or_delete_is_absent_until_a_backend_asks() {
+        let names = NameOverrides::parse(
+            &serde_json::json!({"tables": {"public.article": {"permissions": {"user": {
+                "select": {"columns": "*", "filter": {}},
+                "update": {"columns": "*", "filter": {}, "backend_only": true},
+                "delete": {"filter": {}, "backend_only": true},
+            }}}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(has_backend_only(&names, "user"));
+        let of = |backend| {
+            let view = cache_for_role(
+                &cache(vec![table("article", &["id"])]),
+                &names,
+                "user",
+                backend,
+            );
+            let article = &view.tables[&QualifiedIdentifier::new("public", "article")];
+            (article.updatable, article.deletable)
+        };
+        assert_eq!(of(false), (false, false));
+        assert_eq!(of(true), (true, true));
     }
 
     #[test]

@@ -3017,9 +3017,10 @@ async fn execute_as_response(
     schema: &str,
     query: &str,
 ) -> async_graphql::Response {
-    let cache = SchemaCache::load(pool, &[schema.to_string()])
-        .await
-        .expect("failed to load schema cache");
+    // The cache the state was built with, as the server hands a request: it
+    // carries what the metadata said of it, which a fresh load does not.
+    let _ = schema;
+    let cache = (*state.schema_cache).clone();
     let mut session = HashMap::new();
     session.insert("artist_id".to_string(), "1".to_string());
     let ctx = GraphQLContext::new(
@@ -3384,4 +3385,374 @@ async fn the_session_reaches_policies_and_functions_through_a_noinherit_authenti
         (authenticator.as_str(), None),
         "the role and the session variables ended with their transactions"
     );
+}
+
+/// A null where a condition belongs is not "no condition". It was, and no
+/// condition on a delete is every row.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_delete_whose_condition_is_null_deletes_nothing() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nullwhere");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.owner (id int PRIMARY KEY, name text NOT NULL);
+         CREATE TABLE {schema}.project (id int PRIMARY KEY,
+             owner_id int NOT NULL REFERENCES {schema}.owner);
+         INSERT INTO {schema}.owner VALUES (1, 'one'), (2, 'two');
+         INSERT INTO {schema}.project VALUES (10, 1), (20, 2);"
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    for condition in [
+        "{owner: null}",
+        "{_not: null}",
+        "{_or: [{id: {_eq: 999}}, {owner: null}]}",
+        "{owner: {projects_aggregate: null}}",
+        "{id: {_is_null: null}}",
+    ] {
+        let refused = execute_err(
+            &state,
+            &pool,
+            &schema,
+            &format!("mutation {{ delete_project(where: {condition}) {{ affected_rows }} }}"),
+        )
+        .await;
+        assert!(!refused.is_empty(), "{condition}");
+    }
+    // And a variable nobody set is a null.
+    let refused = execute_err(
+        &state,
+        &pool,
+        &schema,
+        "mutation ($x: owner_bool_exp) { delete_project(where: {owner: $x}) { affected_rows } }",
+    )
+    .await;
+    assert!(!refused.is_empty());
+    let left: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.project"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 2);
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A function's session argument is the server's to fill, whatever it is
+/// called: on a root, on its aggregate, and behind a computed field.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_session_argument_is_filled_by_the_server_whatever_it_is_called() {
+    let pool = connect().await;
+    let schema = unique_schema_name("fnroles");
+    create_widgets_schema(&pool, &schema).await;
+    pool.execute(AssertSqlSafe(format!(
+        r#"
+        -- Each trusts what it is handed: the server is to hand it the session.
+        CREATE FUNCTION {schema}.mine(claims json) RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$
+            SELECT * FROM {schema}.widgets
+            WHERE id = (claims ->> 'x-hasura-artist-id')::int $$;
+        CREATE FUNCTION {schema}.asked_by(widget_row {schema}.widgets, claims json)
+            RETURNS text LANGUAGE sql STABLE AS $$
+            SELECT claims ->> 'x-hasura-artist-id' $$;
+        CREATE FUNCTION {schema}.asked_for(widget_row {schema}.widgets, claims json, said text)
+            RETURNS text LANGUAGE sql STABLE AS $$
+            SELECT said || (claims ->> 'x-hasura-artist-id') $$;
+        CREATE FUNCTION {schema}.same_one(widget_row {schema}.widgets, claims json)
+            RETURNS SETOF {schema}.widgets LANGUAGE sql STABLE AS $$
+            SELECT * FROM {schema}.widgets
+            WHERE id = (claims ->> 'x-hasura-artist-id')::int $$;
+        "#
+    )))
+    .await
+    .expect("create functions failed");
+
+    let names = format!(
+        r#"{{
+          "tables": {{
+            "{schema}.widgets": {{"permissions": {{"listener": {{
+                "select": {{"columns": "*", "filter": {{}}, "allow_aggregations": true,
+                            "computed_fields": ["asked_by", "asked_for", "same_one"]}}}}}}}}
+          }},
+          "functions": {{"{schema}.mine": {{"session_argument": "claims"}},
+                        "{schema}.asked_by": {{"session_argument": "claims"}},
+                        "{schema}.asked_for": {{"session_argument": "claims"}},
+                        "{schema}.same_one": {{"session_argument": "claims"}}}}
+        }}"#
+    );
+    let state = build_state_with_names(&pool, &schema, &names).await;
+
+    // Another session, written by the client, is refused on every route.
+    let another = r#"claims: "{\"x-hasura-artist-id\": \"2\"}""#;
+    for query in [
+        format!("{{ mine(args: {{{another}}}) {{ id }} }}"),
+        format!("{{ mine_aggregate(args: {{{another}}}) {{ aggregate {{ count }} }} }}"),
+        format!("{{ widgets {{ asked_by(args: {{{another}}}) }} }}"),
+        format!("{{ widgets {{ asked_for(args: {{said: \"by \", {another}}}) }} }}"),
+        format!("{{ widgets {{ same_one(args: {{{another}}}) {{ id }} }} }}"),
+    ] {
+        let refused = execute_as_err(&state, &pool, &schema, &query).await;
+        assert!(
+            refused.contains("args") || refused.contains("claims"),
+            "{query}: {refused}"
+        );
+    }
+
+    // And the caller is who its session says, `artist_id` 1.
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        r#"{ mine { id } mine_aggregate { aggregate { count } }
+             widgets(limit: 1, order_by: [{id: desc}]) {
+                 asked_by asked_for(args: {said: "by "}) same_one { id } } }"#,
+    )
+    .await;
+    assert_eq!(
+        data,
+        serde_json::json!({
+            "mine": [{"id": 1}],
+            "mine_aggregate": {"aggregate": {"count": 1}},
+            "widgets": [{"asked_by": "1", "asked_for": "by 1", "same_one": [{"id": 1}]}],
+        })
+    );
+    assert!(!state.schema.sdl().contains("claims"));
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// `backend_only` is on the write and not on the field that makes it: an
+/// insert that overwrites on conflict is an update, and a role whose update
+/// is for a backend alone does not reach it from a client that way either.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_backend_only_update_is_not_reached_by_an_upsert() {
+    let pool = connect().await;
+    let schema = unique_schema_name("backend");
+    create_widgets_schema(&pool, &schema).await;
+    let names = format!(
+        r#"{{"tables": {{"{schema}.widgets": {{"permissions": {{"listener": {{
+            "select": {{"columns": "*", "filter": {{}}}},
+            "insert": {{"columns": "*", "check": {{}}}},
+            "update": {{"columns": "*", "filter": {{}}, "backend_only": true}},
+            "delete": {{"filter": {{}}, "backend_only": true}}}}}}}}}}}}"#
+    );
+    let state = build_state_with_names(&pool, &schema, &names).await;
+    let upsert = |columns: &str| {
+        format!(
+            r#"mutation {{ insert_widgets(
+                 objects: [{{id: 1, name: "taken", category: "x", price: 1, stock: 1}}],
+                 on_conflict: {{constraint: widgets_pkey, update_columns: [{columns}]}})
+                 {{ affected_rows }} }}"#
+        )
+    };
+
+    for write in [
+        r#"mutation { update_widgets(where: {id: {_gt: 0}}, _set: {name: "taken"}) { affected_rows } }"#
+            .to_string(),
+        "mutation { delete_widgets(where: {id: {_gt: 0}}) { affected_rows } }".to_string(),
+        "mutation { delete_widgets_by_pk(id: 1) { id } }".to_string(),
+        upsert("name"),
+    ] {
+        execute_as_err(&state, &pool, &schema, &write).await;
+    }
+    // Leaving a row that is there alone is not an update.
+    let data = execute_as(&state, &pool, &schema, &upsert("")).await;
+    assert_eq!(data["insert_widgets"]["affected_rows"], 0);
+
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        r#"{ widgets(where: {name: {_neq: "taken"}}) { id } }"#,
+    )
+    .await;
+    assert_eq!(ids_of(&data, "widgets").len(), 4);
+
+    // The backend has both.
+    let backend = state
+        .schema_for(Some("listener"), true)
+        .expect("the role has a schema for a backend")
+        .sdl();
+    assert!(backend.contains("delete_widgets("), "{backend}");
+    assert!(backend.contains("update_widgets("), "{backend}");
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// The other places a condition is written: each entry of `update_x_many`,
+/// the filter as a whole, and what a document is compared as.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_null_condition_is_refused_wherever_a_write_takes_one() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nullwrites");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.note (id int PRIMARY KEY, meta jsonb, body text);
+         INSERT INTO {schema}.note VALUES (1, '{{}}', 'a'), (2, '{{}}', 'b');"
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    for write in [
+        "mutation { delete_note(where: null) { affected_rows } }",
+        "mutation ($x: note_bool_exp) { delete_note(where: $x) { affected_rows } }",
+        "mutation { delete_note(where: {meta: {_cast: null}}) { affected_rows } }",
+        "mutation { delete_note(where: {meta: {_cast: {String: null}}}) { affected_rows } }",
+        r#"mutation { update_note(where: {_not: null}, _set: {body: "c"}) { affected_rows } }"#,
+        r#"mutation { update_note_many(updates: [{where: null, _set: {body: "c"}}])
+             { affected_rows } }"#,
+        r#"mutation { update_note_many(updates: [{where: {_and: [null]}, _set: {body: "c"}}])
+             { affected_rows } }"#,
+    ] {
+        let refused = execute_err(&state, &pool, &schema, write).await;
+        assert!(!refused.is_empty(), "{write}");
+    }
+    // A read whose whole `where` is null is a read without one, as it was.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "query ($x: note_bool_exp) { note(where: null) { id body }
+             unset: note(where: $x) { id }
+             note_aggregate(where: null) { aggregate { count } } }",
+    )
+    .await;
+    assert_eq!(
+        data,
+        serde_json::json!({
+            "note": [{"id": 1, "body": "a"}, {"id": 2, "body": "b"}],
+            "unset": [{"id": 1}, {"id": 2}],
+            "note_aggregate": {"aggregate": {"count": 2}},
+        })
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A read's null `where` under a role: no `where` of the request's, and the
+/// permission's filter all the same.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_null_where_on_a_read_leaves_the_permission_in_force() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nullread");
+    create_widgets_schema(&pool, &schema).await;
+    let names = format!(
+        r#"{{"tables": {{"{schema}.widgets": {{"permissions": {{"listener": {{
+            "select": {{"columns": "*", "filter": {{"id": {{"_lt": 3}}}},
+                        "allow_aggregations": true}}}}}}}}}}}}"#
+    );
+    let state = build_state_with_names(&pool, &schema, &names).await;
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ widgets(where: null) { id }
+           widgets_aggregate(where: null) { aggregate { count } } }",
+    )
+    .await;
+    assert_eq!(ids_of(&data, "widgets").len(), 2);
+    assert_eq!(data["widgets_aggregate"]["aggregate"]["count"], 2);
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A function taking a table's row is that table's computed field, and a role
+/// that cannot read the table is not served it as a root field instead, with
+/// a row the client writes out for itself.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn the_computed_field_of_a_table_a_role_cannot_read_is_not_a_root_field() {
+    let pool = connect().await;
+    let schema = unique_schema_name("hiddenrow");
+    create_widgets_schema(&pool, &schema).await;
+    pool.execute(AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.vault (id int PRIMARY KEY);
+         CREATE FUNCTION {schema}.vault_widgets(vault_row {schema}.vault)
+             RETURNS SETOF {schema}.widgets
+             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+         CREATE FUNCTION {schema}.all_widgets() RETURNS SETOF {schema}.widgets
+             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;"
+    )))
+    .await
+    .expect("create functions failed");
+    let names = format!(
+        r#"{{"tables": {{"{schema}.widgets": {{"permissions": {{"listener": {{
+            "select": {{"columns": "*", "filter": {{}}}}}}}}}}}}}}"#
+    );
+    let state = build_state_with_names(&pool, &schema, &names).await;
+
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        r#"{ vault_widgets(args: {vault_row: "(1)"}) { id } }"#,
+    )
+    .await;
+    assert!(refused.contains("vault_widgets"), "{refused}");
+    // A function that takes no such row is served as it was.
+    let data = execute_as(&state, &pool, &schema, "{ all_widgets { id } }").await;
+    assert_eq!(ids_of(&data, "all_widgets").len(), 4);
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// Under a permission with a filter the statement always has a condition, so
+/// nothing stopped one whose own condition was null: it reached every row the
+/// permission did.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_null_where_does_not_write_every_row_a_permission_reaches() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nullrole");
+    create_widgets_schema(&pool, &schema).await;
+    let names = format!(
+        r#"{{"tables": {{"{schema}.widgets": {{"permissions": {{"listener": {{
+            "select": {{"columns": "*", "filter": {{}}}},
+            "update": {{"columns": "*", "filter": {{"id": {{"_lt": 4}}}}}},
+            "delete": {{"filter": {{"id": {{"_lt": 4}}}}}}}}}}}}}}}}"#
+    );
+    let state = build_state_with_names(&pool, &schema, &names).await;
+
+    for write in [
+        "mutation ($x: widgets_bool_exp) { delete_widgets(where: $x) { affected_rows } }",
+        "mutation { delete_widgets(where: {_not: null}) { affected_rows } }",
+        "mutation ($x: widgets_bool_exp) { delete_widgets(where: {_not: $x}) { affected_rows } }",
+        r#"mutation ($x: widgets_bool_exp) {
+             update_widgets(where: $x, _set: {name: "taken"}) { affected_rows } }"#,
+        r#"mutation ($x: widgets_bool_exp) {
+             update_widgets_many(updates: [{where: $x, _set: {name: "taken"}}])
+             { affected_rows } }"#,
+    ] {
+        execute_as_err(&state, &pool, &schema, write).await;
+    }
+    // The negation of nothing is no row, and is not an error.
+    for none in ["{_not: {}}", "{_not: {_or: [{}]}}"] {
+        let data = execute_as(
+            &state,
+            &pool,
+            &schema,
+            &format!("mutation {{ delete_widgets(where: {none}) {{ affected_rows }} }}"),
+        )
+        .await;
+        assert_eq!(data["delete_widgets"]["affected_rows"], 0, "{none}");
+    }
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        r#"{ widgets(where: {name: {_neq: "taken"}}) { id } }"#,
+    )
+    .await;
+    assert_eq!(ids_of(&data, "widgets").len(), 4);
+
+    drop_schema(&pool, &schema).await;
 }

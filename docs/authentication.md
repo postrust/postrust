@@ -36,6 +36,10 @@ A secret that is set and empty is refused at startup: anyone can sign a token
 with it. Unset the variable to accept no tokens. One shorter than 32 bytes is
 accepted with a warning.
 
+A PEM block, such as a public key or a certificate, is refused at startup too: its
+text would be an HMAC secret that anyone holding the public key can sign with.
+Give an asymmetric key as a JWK, or by its [JWKS URL](#keys-from-a-jwks-url).
+
 ### Asymmetric keys: JWK and JWKS
 
 A JSON Web Key, or a JSON Web Key Set (`{"keys": [...]}`), is a set of

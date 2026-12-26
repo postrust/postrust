@@ -733,10 +733,13 @@ default — a role the document says nothing about has no access at all.
 - **`limit`** is a ceiling, not a default: a request asking for more gets this,
   and one asking for fewer gets what it asked for.
 - **`allow_aggregations`** is separate from reading rows because counting rows
-  you cannot see is a way of seeing them.
-- **`backend_only`** hides a mutation from anything but a caller that proved it
-  holds the admin secret (see [Hasura Authentication](#hasura-authentication)),
-  whatever role it then claims.
+  you cannot see is a way of seeing them. It covers every aggregate of the
+  table's rows: its own, a relationship's, a predicate over one in `where`, and
+  that of a function returning them.
+- **`backend_only`** on an `insert`, `update` or `delete` permission hides the
+  mutation from anything but a caller that proved it holds the admin secret
+  (see [Hasura Authentication](#hasura-authentication)), whatever role it then
+  claims. On an `update` it covers an insert that overwrites on conflict too.
 
 Absent entries mean different things at different levels, and the difference
 matters:
@@ -794,10 +797,18 @@ is still read:
     "public.author": { "name": "Authors" }
   },
   "functions": {
-    "public.volatile_func1": { "exposed_as": "query" }
+    "public.volatile_func1": { "exposed_as": "query" },
+    "public.my_tasks": { "session_argument": "claims" }
   }
 }
 ```
+
+`session_argument` names the `json` or `jsonb` argument the server fills with
+the caller's session. The client is not offered it and cannot write it. An
+argument called `hasura_session` is known without being named; one called
+anything else is an argument like any other until it is named here, and a client
+that may write the session a function trusts is whoever it says it is. It is
+read for the function behind a computed field too, under the same key.
 
 Keys are `schema.function`. `exposed_as` is `query` or `mutation`; a function
 absent from the section is placed by its volatility as before.

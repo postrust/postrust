@@ -166,6 +166,14 @@ fn build_role_schemas(
             ));
             let mut role_config = config.clone();
             role_config.role = Some(role.to_string());
+            // The resolvers read the document again when they run, so what is
+            // a backend's alone is taken out of the copy this schema carries
+            // and not only out of its fields: an insert that overwrites on
+            // conflict asks the update permission, with no update field in
+            // sight.
+            if !backend {
+                role_config.names = config.names.without_backend_only(role);
+            }
 
             let generated = build_schema(&view, &role_config);
             // A live query mirrors this role's own query root and re-reads
@@ -258,6 +266,7 @@ impl GraphQLState {
         schema_cache: Arc<SchemaCache>,
         config: SchemaConfig,
     ) -> Result<Self, GraphQLError> {
+        let schema_cache = crate::schema::with_session_arguments(schema_cache, &config.names);
         let generated_schema = build_schema(&schema_cache, &config);
         let subscription_fields = if config.enable_subscriptions {
             generate_subscription_fields(&schema_cache, &generated_schema)
@@ -624,11 +633,14 @@ fn build_dynamic_schema(
         object_types.insert(type_name.clone(), table_obj);
     }
 
-    // Aggregate types: every readable table gets them, because every table has
-    // a count even when it has nothing to sum -- and so does a table a role may
-    // count and not read, which is the whole of what such a role was granted.
+    // Aggregate types: every table this schema may aggregate gets them,
+    // because every table has a count even when it has nothing to sum -- and
+    // so does a table a role may count and not read, which is the whole of
+    // what such a role was granted.
     // Read from the roots that were generated rather than worked out again,
     // for the reason the write inputs are: two answers to one question drift.
+    // A table that may not be aggregated gets none, readable or not, so a
+    // field that forgot to ask would name a type that is not there.
     let countable: HashSet<&str> = generated
         .query_fields
         .iter()
@@ -636,7 +648,7 @@ fn build_dynamic_schema(
         .map(|field| field.type_name.as_str())
         .collect();
     for (type_name, obj) in &generated.object_types {
-        if obj.fields.is_empty() && !countable.contains(type_name.as_str()) {
+        if !countable.contains(type_name.as_str()) {
             continue;
         }
         for aggregate_type in create_aggregate_types(&obj.local_name, obj) {
@@ -1216,13 +1228,14 @@ fn build_dynamic_schema(
 
     // What a predicate over a related set may ask. Registered only for the
     // tables something points at with a to-many relationship, which is the
-    // only place the field naming them exists.
+    // only place the field naming them exists -- and which the role may
+    // aggregate, since without that the field is not there either.
     {
         use crate::input::bool_exp as be;
         let mut targets: BTreeMap<&str, &str> = BTreeMap::new();
         for relationships in generated.relationship_fields.values() {
             for relationship in relationships {
-                if relationship.is_list {
+                if relationship.is_list && relationship.aggregates {
                     targets.insert(
                         relationship.target_local_name.as_str(),
                         relationship.target_type.as_str(),
@@ -1922,8 +1935,9 @@ fn create_object_type(
         // `author { articles_aggregate { aggregate { count } } }` -- the count
         // of a row's children without fetching them, which is the query behind
         // every "12 comments" beside a post. Only for a relationship to many:
-        // counting one row is not a question anyone asks.
-        if rel.is_list {
+        // counting one row is not a question anyone asks. And only where the
+        // role may aggregate those rows, by the permission on their table.
+        if rel.is_list && rel.aggregates {
             let aggregate_field = format!("{}_aggregate", rel.name);
             if taken.insert(aggregate_field.clone()) {
                 let key = aggregate_field.clone();
@@ -3523,6 +3537,12 @@ fn add_function_fields(
         }
         root = root.field(field);
 
+        // Whether the rows may be counted is the returned table's permission
+        // to say, and calling a function for them does not change it.
+        if !function.aggregates {
+            continue;
+        }
+
         // The same rows, with numbers about them. Every table root has one and
         // so does every function root: `search_tracks_aggregate(args: {…})`
         // counts what `search_tracks(args: {…})` would have answered with,
@@ -3706,7 +3726,15 @@ async fn aggregate_value(
         // Counting rows is reading them, so the permission applies here in the
         // same breath as the request's own filter -- otherwise `count` would
         // report a total the same role cannot list.
-        let requested = ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v));
+        // `where: null` on a read is a read with no `where`, as in Hasura.
+        // Only at the top and only of a read: a null *inside* an expression
+        // is refused, and a write's `where` may not be null at all.
+        let requested = ctx
+            .args
+            .try_get("where")
+            .ok()
+            .map(|v| accessor_to_json(&v))
+            .filter(|v| !v.is_null());
         let permission = permission_predicate(
             &gql_ctx.caller(),
             spec.names.as_ref(),
@@ -4181,7 +4209,13 @@ async fn query_rows(
     {
         let requested = match is_by_pk {
             true => None,
-            false => ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v)),
+            // `where: null` is no `where`: see the aggregate's reading of it.
+            false => ctx
+                .args
+                .try_get("where")
+                .ok()
+                .map(|v| accessor_to_json(&v))
+                .filter(|v| !v.is_null()),
         };
         let permission = permission_predicate(
             &gql_ctx.caller(),
@@ -6773,6 +6807,10 @@ pub struct WhereScope<'a> {
     /// every path that has no caller to hand -- the mutation ones -- behaving
     /// as it did.
     caller: Option<crate::role::Caller<'a>>,
+    /// Whether what is written here is under an odd number of `_not`s, where
+    /// matching more rows lets fewer through. See the `_or` of
+    /// [`build_condition`].
+    negated: bool,
 }
 
 /// What a scope needs to follow a relationship.
@@ -6807,6 +6845,7 @@ impl<'a> WhereScope<'a> {
             names,
             resolution: None,
             caller: None,
+            negated: false,
         }
     }
 
@@ -6865,6 +6904,7 @@ impl<'a> WhereScope<'a> {
                 relationships,
             }),
             caller: None,
+            negated: false,
         }
     }
 
@@ -6899,6 +6939,7 @@ impl<'a> WhereScope<'a> {
             // the way into an EXISTS, and the far side has its own permission
             // to be narrowed by.
             caller: from.caller,
+            negated: from.negated,
         }
     }
 
@@ -6930,6 +6971,26 @@ impl<'a> WhereScope<'a> {
                 relationships: r.relationships,
             }),
             caller: None,
+            negated: self.negated,
+        }
+    }
+
+    /// The same scope on the other side of a `_not`.
+    fn negation(&self) -> WhereScope<'a> {
+        WhereScope {
+            qualified: self.qualified.clone(),
+            sql_ref: self.sql_ref.clone(),
+            row_ref: self.row_ref.clone(),
+            type_name: self.type_name.clone(),
+            root_ref: self.root_ref.clone(),
+            root_qualified: self.root_qualified.clone(),
+            names: self.names,
+            resolution: self.resolution.as_ref().map(|r| WhereResolution {
+                cache: r.cache,
+                relationships: r.relationships,
+            }),
+            caller: self.caller,
+            negated: !self.negated,
         }
     }
 
@@ -7152,6 +7213,27 @@ fn column_comparison(op: &str) -> Option<&'static str> {
     })
 }
 
+/// Refuse what is not an expression where one belongs.
+///
+/// A null there -- written, or a variable nobody set -- was read as no
+/// condition at all, and no condition is every row: `delete_project(where:
+/// {owner: null})` deleted every project the role could. Hasura refuses it
+/// ("expected an object ... but found null"), and a filter that is not there
+/// is not one to guess at.
+fn expression(value: &serde_json::Value, under: &str) -> Result<(), async_graphql::Error> {
+    match value {
+        serde_json::Value::Object(_) => Ok(()),
+        other => Err(validation_error(format!(
+            "expected an object for the expression under \"{}\", but found {}",
+            under,
+            match other {
+                serde_json::Value::Null => "null".to_string(),
+                other => other.to_string(),
+            }
+        ))),
+    }
+}
+
 /// One boolean expression, as SQL. `None` where it constrains nothing.
 fn build_condition(
     value: &serde_json::Value,
@@ -7171,17 +7253,30 @@ fn build_condition(
             // An empty `_and` is true and an empty `_or` is false, which is
             // what SQL's own identities give: nothing to AND constrains
             // nothing, nothing to OR matches nothing.
+            //
+            // A member that constrains nothing, `{}`, is true of every row,
+            // and so is an `_or` it is in: that is how Hasura reads it. Here
+            // it is left out of an `_or`, which lets fewer rows through --
+            // except under a `_not`, where the fewer the `_or` matches the
+            // more get through: `_not: {_or: [{}]}` was every row, and is no
+            // row in Hasura. So there it is read as Hasura reads it, and
+            // either way no more rows match than Hasura would give.
             "_and" | "_or" => {
                 let members = val.as_array().ok_or_else(|| {
                     async_graphql::Error::new(format!("\"{}\" takes a list of expressions", key))
                 })?;
                 let mut parts = Vec::new();
+                let mut unconstrained = false;
                 for member in members {
-                    if let Some(sql) =
-                        build_condition(member, scope, param_idx, values, alias_counter)?
-                    {
-                        parts.push(sql);
+                    expression(member, key)?;
+                    match build_condition(member, scope, param_idx, values, alias_counter)? {
+                        Some(sql) => parts.push(sql),
+                        None => unconstrained = true,
                     }
+                }
+                if key == "_or" && unconstrained && scope.negated {
+                    conditions.push("true".to_string());
+                    continue;
                 }
                 if parts.is_empty() {
                     if key == "_or" {
@@ -7193,8 +7288,15 @@ fn build_condition(
                 conditions.push(format!("({})", parts.join(joiner)));
             }
             "_not" => {
-                if let Some(sql) = build_condition(val, scope, param_idx, values, alias_counter)? {
-                    conditions.push(format!("NOT ({})", sql));
+                expression(val, key)?;
+                match build_condition(val, &scope.negation(), param_idx, values, alias_counter)? {
+                    Some(sql) => conditions.push(format!("NOT ({})", sql)),
+                    // An expression that constrains nothing is true of every
+                    // row, and its negation is true of none. Leaving it out,
+                    // as for the others, would read `{"_not": {}}` as every
+                    // row where Hasura reads it as no row -- and in a
+                    // permission's filter that is the whole table.
+                    None => conditions.push("false".to_string()),
                 }
             }
             // A permission's own predicate, which is the server's rather
@@ -7224,6 +7326,7 @@ fn build_condition(
             // parent row, which is also what it means for a to-one
             // relationship, where the subquery simply cannot match twice.
             name if scope.relationship(name).is_some() => {
+                expression(val, key)?;
                 let relationship = scope.relationship(name).expect("just checked");
                 conditions.push(exists_sql(
                     &relationship,
@@ -7248,6 +7351,7 @@ fn build_condition(
                     .strip_suffix("_aggregate")
                     .and_then(|rel| scope.relationship(rel))
                     .expect("just checked");
+                expression(val, key)?;
                 conditions.push(aggregate_predicate_sql(
                     &relationship,
                     val,
@@ -7576,12 +7680,20 @@ fn aggregate_predicate_sql(
     }
 
     let mut conditions: Vec<String> = Vec::new();
+    // A question about the set that asks nothing, or asks it of a null, was
+    // "true" of every row: see `expression`.
+    if over.is_empty() {
+        return Err(validation_error(format!(
+            "\"{}_aggregate\" needs something to ask of the rows, such as \"count\"",
+            relationship.name
+        )));
+    }
     for (function, spec) in over {
-        if spec.is_null() {
-            continue;
-        }
         let serde_json::Value::Object(spec) = spec else {
-            continue;
+            return Err(validation_error(format!(
+                "\"{}\" over \"{}\" takes an object with a predicate",
+                function, relationship.name
+            )));
         };
         let Some(predicate) = spec.get("predicate").filter(|p| !p.is_null()) else {
             return Err(validation_error(format!(
@@ -7907,6 +8019,8 @@ fn comparison_sql(
                     )))
                 }
             };
+            // A null here was no condition too: see `expression`.
+            expression(comparisons, target)?;
             let serde_json::Value::Object(ops) = comparisons else {
                 continue;
             };
@@ -8072,11 +8186,20 @@ fn comparison_sql(
     }
 
     match op {
-        "_is_null" => Ok(if operand.as_bool().unwrap_or(false) {
-            format!("{} IS NULL", quoted)
-        } else {
-            format!("{} IS NOT NULL", quoted)
-        }),
+        // A null here is not "no": it read as `IS NOT NULL`, a condition
+        // nobody wrote.
+        "_is_null" => Ok(
+            if operand.as_bool().ok_or_else(|| {
+                validation_error(format!(
+                    "the \"_is_null\" comparison on \"{}\" takes true or false",
+                    column
+                ))
+            })? {
+                format!("{} IS NULL", quoted)
+            } else {
+                format!("{} IS NOT NULL", quoted)
+            },
+        ),
         "_in" | "_nin" => {
             let items = operand.as_array().ok_or_else(|| {
                 async_graphql::Error::new(format!(
@@ -8479,7 +8602,7 @@ fn aggregate_order_terms(
     let (source, correlation) = match &plan.function {
         Some(function) => {
             let session = plan.row_argument.as_ref().and_then(|row_argument| {
-                computed_session_argument(cache, function, row_argument)
+                computed_session_argument(cache, ordering.names, function)
                     .map(|session| (row_argument.clone(), session))
             });
             let call = match session {
@@ -8740,7 +8863,7 @@ fn computed_projections<'a>(
         let Some(computed) = table.get_computed_column(function) else {
             continue;
         };
-        let arguments = crate::schema::computed_caller_arguments(computed, schema_cache);
+        let arguments = crate::schema::computed_caller_arguments(computed, schema_cache, names);
         let given = match arguments.is_empty() {
             true => None,
             false => embed_arguments(field).remove("args"),
@@ -9205,10 +9328,9 @@ fn child_holds_the_key(relationship: &postrust_core::schema_cache::Relationship)
 /// The name of a function's session parameter, if it has one.
 fn computed_session_argument(
     cache: &SchemaCache,
+    names: &crate::names::NameOverrides,
     function: &postrust_core::api_request::QualifiedIdentifier,
-    row_argument: &str,
 ) -> Option<String> {
-    let _ = row_argument;
     cache
         .routines
         .get(function)
@@ -9218,7 +9340,7 @@ fn computed_session_argument(
         .params
         .iter()
         .find(|param| {
-            param.name == "hasura_session" && matches!(param.param_type.as_str(), "json" | "jsonb")
+            crate::schema::is_session_argument(names, &function.schema, &function.name, param)
         })
         .map(|param| param.name.clone())
 }
@@ -9234,6 +9356,7 @@ fn computed_args_type_name(type_name: &str, field: &str) -> String {
 /// and the positional call the REST surface writes. Anything else is written by
 /// name: the row, the session where the function asks for one, and whatever the
 /// client put under `args`.
+#[allow(clippy::too_many_arguments)]
 fn computed_arguments(
     relationship: &RelationshipField,
     plan: &postrust_core::embed::EmbedPlan,
@@ -9242,26 +9365,12 @@ fn computed_arguments(
     param_idx: &mut usize,
     values: &mut Vec<serde_json::Value>,
     schema_cache: &SchemaCache,
+    names: &crate::names::NameOverrides,
 ) -> Result<Option<String>, async_graphql::Error> {
     let (Some(function), Some(row_argument)) = (&plan.function, &plan.row_argument) else {
         return Ok(None);
     };
-    let session = schema_cache
-        .routines
-        .get(function)
-        .into_iter()
-        .flatten()
-        .find(|routine| routine.name == function.name)
-        .and_then(|routine| {
-            routine
-                .params
-                .iter()
-                .find(|param| {
-                    param.name == "hasura_session"
-                        && matches!(param.param_type.as_str(), "json" | "jsonb")
-                })
-                .map(|param| param.name.clone())
-        });
+    let session = computed_session_argument(schema_cache, names, function);
     if relationship.arguments.is_empty() && session.is_none() {
         return Ok(None);
     }
@@ -9537,6 +9646,7 @@ fn build_embed_expressions<'a>(
                 param_idx,
                 values,
                 schema_cache,
+                names,
             )?;
             let expression = plan
                 .aggregate_expression(
@@ -9681,6 +9791,7 @@ fn build_embed_expressions<'a>(
             param_idx,
             values,
             schema_cache,
+            names,
         )?;
         let expression = plan
             .embed_expression(
@@ -10909,6 +11020,61 @@ mod tests {
         assert_eq!(values, vec![serde_json::json!("Ann")]);
     }
 
+    #[test]
+    fn what_is_not_an_expression_is_refused_where_one_belongs() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        for refused in [
+            serde_json::json!({"_not": null}),
+            serde_json::json!({"_and": [null]}),
+            serde_json::json!({"_or": [{"id": {"_eq": 1}}, null]}),
+            serde_json::json!({"_not": 3}),
+            serde_json::json!({"id": {"_is_null": null}}),
+            serde_json::json!({"id": {"_cast": {"String": null}}}),
+        ] {
+            let error = build_condition(&refused, &scope, &mut 1, &mut Vec::new(), &mut 0)
+                .expect_err(&refused.to_string());
+            assert!(
+                format!("{:?}", error.extensions).contains("validation-failed"),
+                "{refused}: {error:?}"
+            );
+        }
+    }
+
+    /// An `_or` with a member that constrains nothing matches every row in
+    /// Hasura. Here the member is left out, so fewer match -- which under a
+    /// `_not` is more: `_not: {_or: [{}]}` was every row. Whichever side of
+    /// a `_not` it is on, it is now read so that no more rows match than
+    /// Hasura gives.
+    #[test]
+    fn an_or_with_an_empty_member_never_matches_more_than_it_does_in_hasura() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        let sql = |expression: serde_json::Value| {
+            build_condition(&expression, &scope, &mut 1, &mut Vec::new(), &mut 0)
+                .expect("compiles")
+                .expect("a condition")
+        };
+        assert_eq!(sql(serde_json::json!({"_or": [{}]})), "false");
+        assert_eq!(sql(serde_json::json!({"_not": {}})), "false");
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_or": [{}]}})),
+            "NOT (true)"
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_not": {"_or": [{}]}}})),
+            "NOT (NOT (false))"
+        );
+        let with_one = sql(serde_json::json!({"_not": {"_or": [{}, {"id": {"_eq": 1}}]}}));
+        assert_eq!(with_one, "NOT (true)");
+    }
+
     /// A `_table` nobody has is refused rather than written into the query.
     #[test]
     fn exists_names_a_table_the_server_has() {
@@ -11051,6 +11217,203 @@ mod tests {
             !sdl.contains("_mutation_response_mutation_response"),
             "and no type is named twice over:\n{}",
             sdl
+        );
+    }
+
+    /// `users` has `posts`, a query function and a mutation function return
+    /// rows of `posts`, and both tables have a key an upsert can name. For
+    /// `reader` under this `posts` permission, or for an administrator.
+    fn schema_with_every_way_to_posts(posts: Option<&str>) -> Schema {
+        use postrust_core::schema_cache::{FuncVolatility, RetType, Routine};
+
+        let mut cache = create_test_schema_cache();
+        add_test_table(&mut cache, "posts");
+        add_test_posts_relationship(&mut cache);
+        for table in cache.tables.values_mut() {
+            table
+                .unique_constraints
+                .push((format!("{}_pkey", table.name), vec!["id".to_string()]));
+        }
+        for (name, volatility) in [
+            ("recent_posts", FuncVolatility::Stable),
+            ("touch_posts", FuncVolatility::Volatile),
+        ] {
+            let routine = Routine {
+                schema: "public".into(),
+                name: name.into(),
+                description: None,
+                params: Vec::new(),
+                return_type: RetType::SetOf("posts".into()),
+                returns_composite: true,
+                volatility,
+                has_variadic: false,
+                isolation_level: None,
+                settings: Vec::new(),
+                is_procedure: false,
+                media_type: None,
+                media_base_type: None,
+                output_columns: Vec::new(),
+            };
+            cache
+                .routines
+                .insert(routine.qualified_identifier(), vec![routine]);
+        }
+
+        // `users` may be aggregated whatever `posts` may: it is the far side
+        // of the relationship that decides, and not the side it is asked on.
+        let names = crate::names::NameOverrides::parse(&format!(
+            r#"{{"tables": {{
+                 "public.users": {{"permissions": {{"reader": {{"select":
+                    {{"columns": "*", "filter": {{}}, "allow_aggregations": true}}}}}}}},
+                 "public.posts": {{"permissions": {{"reader": {}}}}}}},
+                "functions": {{"public.touch_posts":
+                    {{"exposed_as": "mutation", "roles": ["reader"]}}}}}}"#,
+            posts.unwrap_or("{}")
+        ))
+        .expect("the document parses");
+        let role = posts.map(|_| "reader");
+        let view = match role {
+            Some(role) => crate::role::cache_for_role(&cache, &names, role, false),
+            None => cache,
+        };
+        let config = SchemaConfig {
+            names: names.clone(),
+            role: role.map(str::to_string),
+            enable_subscriptions: true,
+            ..SchemaConfig::default()
+        };
+        let generated = build_schema(&view, &config);
+        let subscriptions = generate_subscription_fields(&view, &generated);
+        build_dynamic_schema(
+            &generated,
+            &view,
+            Some(&subscriptions),
+            None,
+            Arc::new(names),
+            std::time::Duration::from_secs(30),
+            role,
+        )
+        .expect("the schema builds")
+    }
+
+    /// Why a request is refused before it is executed, if it is.
+    fn refusals_from(schema: &Schema, query: &str) -> Vec<String> {
+        match crate::hasura::prepare(Some(schema), query.into(), None) {
+            Ok(_) => Vec::new(),
+            Err((_, errors)) => errors.into_iter().map(|error| error.message).collect(),
+        }
+    }
+
+    /// `allow_aggregations` is about the rows and not about the way to them.
+    /// It used to be asked of a table's own root alone, so a role without it
+    /// read the same count one level down, by a predicate, or from a function.
+    #[test]
+    fn a_table_that_may_not_be_aggregated_is_not_by_any_route() {
+        const ROUTES: &[(&str, &str, &str)] = &[
+            (
+                "{ posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+                "query_root",
+            ),
+            (
+                "subscription { posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+                "subscription_root",
+            ),
+            (
+                "{ users { posts_aggregate { aggregate { count } } } }",
+                "posts_aggregate",
+                "users",
+            ),
+            (
+                "{ users_aggregate { nodes { posts_aggregate { nodes { id } } } } }",
+                "posts_aggregate",
+                "users",
+            ),
+            (
+                "{ users(where: {posts_aggregate: {count: {predicate: {_gt: 2}}}}) { id } }",
+                "posts_aggregate",
+                "users_bool_exp",
+            ),
+            (
+                "{ recent_posts_aggregate { aggregate { max { id } } } }",
+                "recent_posts_aggregate",
+                "query_root",
+            ),
+            (
+                "mutation { touch_posts_aggregate { aggregate { count } } }",
+                "touch_posts_aggregate",
+                "mutation_root",
+            ),
+        ];
+        // The rows, which the same permission does grant.
+        const ROWS: &[&str] = &[
+            "{ posts { id } recent_posts { id } users { posts { id } } }",
+            "{ users(where: {posts: {id: {_gt: 2}}}) { id } }",
+            "{ users_aggregate { aggregate { count } } }",
+            "mutation { touch_posts { id } }",
+        ];
+
+        let withheld =
+            schema_with_every_way_to_posts(Some(r#"{"select": {"columns": "*", "filter": {}}}"#));
+        let granted = schema_with_every_way_to_posts(Some(
+            r#"{"select": {"columns": "*", "filter": {}, "allow_aggregations": true}}"#,
+        ));
+        let admin = schema_with_every_way_to_posts(None);
+
+        for (query, field, on) in ROUTES {
+            assert_eq!(
+                refusals_from(&withheld, query),
+                vec![format!("field '{field}' not found in type: '{on}'")],
+                "{query}"
+            );
+            for schema in [&granted, &admin] {
+                assert_eq!(
+                    refusals_from(schema, query),
+                    Vec::<String>::new(),
+                    "{query}"
+                );
+            }
+        }
+        for query in ROWS {
+            for schema in [&withheld, &granted, &admin] {
+                assert_eq!(
+                    refusals_from(schema, query),
+                    Vec::<String>::new(),
+                    "{query}"
+                );
+            }
+        }
+
+        // Nor is there a type left over to say what was withheld. The one
+        // name that stays is the ordering, which is the next test's.
+        let sdl = withheld.sdl();
+        for left_over in sdl
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| word.starts_with("posts_aggregate"))
+        {
+            assert!(
+                ["posts_aggregate", "posts_aggregate_order_by"].contains(&left_over),
+                "{left_over} in:\n{sdl}"
+            );
+        }
+        assert!(!sdl.contains("type posts_aggregate"), "{sdl}");
+        assert!(!sdl.contains("input posts_aggregate_bool_exp"), "{sdl}");
+        assert!(sdl.contains("type users_aggregate "), "{sdl}");
+    }
+
+    /// Ordering parents by an aggregate of their children does not need
+    /// `allow_aggregations` in Hasura, and does not here.
+    #[test]
+    fn ordering_by_an_aggregate_does_not_need_leave_to_aggregate() {
+        let withheld =
+            schema_with_every_way_to_posts(Some(r#"{"select": {"columns": "*", "filter": {}}}"#));
+        assert_eq!(
+            refusals_from(
+                &withheld,
+                "{ users(order_by: [{posts_aggregate: {count: desc}}]) { id } }"
+            ),
+            Vec::<String>::new()
         );
     }
 

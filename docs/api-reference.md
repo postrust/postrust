@@ -729,7 +729,9 @@ The same applies to a function returning rows of another table, which is a
 relationship rather than a column: `get_articles(args: {search: "rust"}) { id }`,
 and `get_articles_aggregate(args: {search: "rust"})` beside it. A `hasura_session
 json` parameter is filled by the server from the caller's verified claims and is
-not an argument the client can write.
+not an argument the client can write. One called anything else has to be named
+as the function's `session_argument` in the metadata document; see
+[Configuration](./configuration.md#where-a-function-is-exposed).
 
 ### Mutations
 
