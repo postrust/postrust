@@ -88,18 +88,18 @@ where
         //
         // The value is parsed from its exact decimal text rather than through
         // f64, so a NUMERIC(20, 6) keeps the digits it was stored with. NUMERIC
-        // also permits NaN, which JSON has no number for; that falls back to a
-        // string, which is what row_to_json does as well.
+        // also permits NaN, which JSON has no number for; it reads as null.
         "NUMERIC" | "DECIMAL" => row
-            .try_get::<sqlx::types::BigDecimal, _>(name)
+            .try_get_raw(name)
             .ok()
-            .map(|v| {
-                let text = v.to_string();
-                serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .filter(serde_json::Value::is_number)
-                    .unwrap_or(serde_json::Value::String(text))
-            }),
+            .and_then(|raw| match raw.format() {
+                sqlx::postgres::PgValueFormat::Binary => {
+                    crate::db::numeric_text(raw.as_bytes().ok()?)
+                }
+                sqlx::postgres::PgValueFormat::Text => raw.as_str().ok().map(str::to_string),
+            })
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .filter(serde_json::Value::is_number),
         "BOOL" | "BOOLEAN" => row
             .try_get::<bool, _>(name)
             .ok()

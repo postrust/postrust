@@ -21,6 +21,8 @@ releases are described by their tags and the pull requests behind them.
   reads this CSV and looks for `true` has to look for `t`.
 - **A function returning one value answers a CSV request in compatibility
   mode.** The body was empty. The column is `pgrst_scalar`, as in PostgREST.
+- **A `numeric` has the decimals PostgreSQL shows** in JSON: `12.50` where it
+  was `12.5000`, and `1e20` in full where it was `1e+20`.
 
 ## 4.0.0
 

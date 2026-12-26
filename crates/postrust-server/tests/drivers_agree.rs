@@ -194,7 +194,12 @@ async fn every_type_decodes_alike() {
     // Spot checks on the rules themselves, so agreeing on a wrong answer is
     // not enough.
     let row = &rows(&answer)[0];
-    assert_eq!(row["n1"].to_string(), "0.1000");
+    assert_eq!(row["n1"].to_string(), "0.1");
+    assert_eq!(row["n4"].to_string(), "0.1000");
+    assert_eq!(row["nzero"].to_string(), "0");
+    assert_eq!(row["ntiny"].to_string(), "0.00000000000000000001");
+    assert_eq!(row["nhuge"].to_string(), format!("1{}", "0".repeat(30)));
+    assert_eq!(row["domain_numeric"].to_string(), "12.50");
     assert_eq!(row["f4"].to_string(), "0.10000000149011612");
     assert_eq!(row["i8"].to_string(), "9007199254740993");
     assert_eq!(row["tz"], "2015-12-08T04:22:57.472738+00:00");
