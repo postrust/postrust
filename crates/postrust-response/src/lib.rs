@@ -178,7 +178,6 @@ pub fn format_response(
             Ok(response)
         }
         MediaType::TextCsv => {
-            // CSV formatting would go here
             let body = format_csv_response(&result.rows)?;
             let mut response = Response::new(result.status, body);
             response.set_content_type("text/csv; charset=utf-8");
@@ -363,7 +362,8 @@ fn format_csv_response(rows: &[serde_json::Value]) -> Result<bytes::Bytes, Forma
     // Get headers from first row
     if let Some(serde_json::Value::Object(map)) = rows.first() {
         let headers: Vec<&str> = map.keys().map(|s| s.as_str()).collect();
-        output.extend_from_slice(headers.join(",").as_bytes());
+        let names: Vec<String> = headers.iter().map(|name| csv_field(name)).collect();
+        output.extend_from_slice(names.join(",").as_bytes());
         output.push(b'\n');
 
         // Write rows
@@ -371,7 +371,7 @@ fn format_csv_response(rows: &[serde_json::Value]) -> Result<bytes::Bytes, Forma
             if let serde_json::Value::Object(row_map) = row {
                 let values: Vec<String> = headers
                     .iter()
-                    .map(|h| row_map.get(*h).map(csv_escape).unwrap_or_default())
+                    .map(|h| row_map.get(*h).map(csv_value).unwrap_or_default())
                     .collect();
                 output.extend_from_slice(values.join(",").as_bytes());
                 output.push(b'\n');
@@ -382,18 +382,25 @@ fn format_csv_response(rows: &[serde_json::Value]) -> Result<bytes::Bytes, Forma
     Ok(bytes::Bytes::from(output))
 }
 
-/// Escape a value for CSV.
-fn csv_escape(value: &serde_json::Value) -> String {
+/// Render a value as a CSV field. An array or an object is its JSON text.
+fn csv_value(value: &serde_json::Value) -> String {
     match value {
-        serde_json::Value::String(s) => {
-            if s.contains(',') || s.contains('"') || s.contains('\n') {
-                format!("\"{}\"", s.replace('"', "\"\""))
-            } else {
-                s.clone()
-            }
-        }
         serde_json::Value::Null => String::new(),
-        other => other.to_string(),
+        serde_json::Value::String(text) => csv_field(text),
+        other => csv_field(&other.to_string()),
+    }
+}
+
+/// Quote a field that would not read back as the text it is.
+///
+/// That is one holding a separator, a line break or a quote, and also the two
+/// spellings of null in a CSV request body: an empty field and the word NULL.
+fn csv_field(text: &str) -> String {
+    let is_null = text.is_empty() || text == "NULL";
+    if is_null || text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
     }
 }
 
@@ -508,6 +515,29 @@ mod tests {
             singular,
             ..Default::default()
         }
+    }
+
+    /// Every field is quoted by the same rule -- column names, arrays and
+    /// objects included -- so a comma inside one does not begin another.
+    #[test]
+    fn csv_quotes_whatever_would_not_read_back() {
+        let req = ApiRequest {
+            accept_media_types: vec![MediaType::TextCsv],
+            ..Default::default()
+        };
+        let rows = vec![
+            json!({"a,b": "x,y", "c": ["p", "q"], "d": {"k": 1}, "e": 1.5, "f": true}),
+            json!({"a,b": "one\rtwo", "c": [], "d": null, "e": "", "f": "NULL"}),
+            json!({"a,b": "say \"hi\"", "c": [7], "d": "plain text", "e": -2, "f": false}),
+        ];
+        let resp = format_response(&req, &result(rows, false)).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&resp.body).unwrap(),
+            "\"a,b\",c,d,e,f\n\
+             \"x,y\",\"[\"\"p\"\",\"\"q\"\"]\",\"{\"\"k\"\":1}\",1.5,true\n\
+             \"one\rtwo\",[],,\"\",\"NULL\"\n\
+             \"say \"\"hi\"\"\",[7],plain text,-2,false\n"
+        );
     }
 
     #[test]

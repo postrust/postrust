@@ -44,6 +44,7 @@ async fn schema(name: &str) {
         "INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
         "CREATE TABLE no_pk (a int, b text)".into(),
         "CREATE TABLE empty (id int)".into(),
+        "CREATE TABLE odd (id int PRIMARY KEY, \"a,b\" text)".into(),
         "CREATE FUNCTION no_rows() RETURNS SETOF items LANGUAGE sql AS $$ SELECT * FROM items WHERE false $$"
             .into(),
         "CREATE TABLE organizations (id int PRIMARY KEY, referee int)".into(),
@@ -302,6 +303,30 @@ async fn the_first_type_that_can_be_rendered_is_the_one_served() {
         .header("content-type")
         .is_some_and(|t| t.starts_with("text/csv")));
     assert!(answer.body.starts_with("id\n1"), "{}", answer.body);
+}
+
+/// A CSV response is quoted so that sending it back restores the same text.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_csv_response_reads_back_as_the_text_it_came_from() {
+    schema("csv").await;
+    let router = router("csv", false).await;
+    let json = [("Content-Type", "application/json")];
+    let csv = [("Content-Type", "text/csv"), ("Accept", "text/csv")];
+
+    let rows = r#"[{"id":1,"a,b":"x, \"y\"\r\nz"},{"id":2,"a,b":""},
+                   {"id":3,"a,b":null},{"id":4,"a,b":"NULL"}]"#;
+    let created = send(&router, "POST", "/api/odd", &json, rows).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    let before = send(&router, "GET", "/api/odd?order=id", &[], "").await;
+    let exported = send(&router, "GET", "/api/odd?order=id", &csv, "").await;
+    let deleted = send(&router, "DELETE", "/api/odd?id=gt.0", &[], "").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    let imported = send(&router, "POST", "/api/odd", &csv, &exported.body).await;
+    assert_eq!(imported.status, StatusCode::CREATED, "{}", imported.body);
+    let after = send(&router, "GET", "/api/odd?order=id", &[], "").await;
+    assert_eq!(before.body, after.body, "{}", exported.body);
 }
 
 #[tokio::test]

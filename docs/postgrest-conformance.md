@@ -128,6 +128,11 @@ The first matters most. PostgREST answers
 Postrust used to do the same: `select=id, name, billing(address)` returned the
 id alone. It was fixed on purpose, so default mode refuses.
 
+**Column names and the text `NULL` in CSV.** PostgREST writes both as they are,
+so a column named `x,y` is two headers, and a text column holding `NULL` reads
+back as null. Its own answer, sent back to it as a `text/csv` body, is refused
+or changes the row. Postrust quotes both. No case in the suite has either.
+
 **Unspecified row order.** Four cases return the same rows in a different
 order. Three requests specify no `order=`, and in the fourth two rows tie on
 the column named. SQL guarantees nothing there, so both answers are correct

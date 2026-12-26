@@ -22,6 +22,12 @@ releases are described by their tags and the pull requests behind them.
   quotes each name it puts there. A name that holds a comma can now be given in
   either. A missing name in `on_conflict` is 400 `PGRST100`, as in `columns` and
   in PostgREST.
+- **A CSV response quotes every field that needs it.** Column names, arrays and
+  objects were written as they are, so a comma inside one split the field and
+  shifted the rest of the row, and a lone carriage return ended the row. An
+  empty string is now `""`, as in PostgREST, and the text `NULL` is `"NULL"`: a
+  `text/csv` request body reads either as null when it is not quoted. PostgREST
+  leaves column names and `NULL` bare; see `docs/postgrest-conformance.md`.
 
 ## 4.0.0
 
