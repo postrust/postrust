@@ -279,3 +279,11 @@ jobs:
       # and the binary just built beside them; see the script's header.
       - name: Run scripts/gotrue/e2e.sh ${{ matrix.mode }}
         run: scripts/gotrue/e2e.sh ${{ matrix.mode }}
+
+  nix:
+    name: Nix flake
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - run: nix flake check

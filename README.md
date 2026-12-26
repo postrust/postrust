@@ -104,6 +104,17 @@ The REST surface is served under `/api` unless
 [compatibility mode](#postgrest-compatibility) is enabled, which moves it to
 the root. The examples further down use root-level paths and assume that mode.
 
+### Running with Nix
+
+```bash
+# Run directly
+nix run github:postrust/postrust
+
+# Or build locally / enter a dev shell
+nix build
+nix develop
+```
+
 ### Configuration
 
 Postrust is configured via environment variables:
