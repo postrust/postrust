@@ -3,6 +3,97 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## 4.0.2
+
+Security fixes, and nothing else. **Anyone serving GraphQL should upgrade, and
+so should anyone whose `PGRST_JWT_SECRET` is a PEM block.** Each finding below
+affects 4.0.1 and earlier. Under a permission document, a delete or an update
+whose `where` was a variable nobody set reached every row the role may write.
+
+These are the security fixes of 5.0.0-alpha.1 that apply to 4.x, and two routes
+to the same findings that it does not list. `postrust-worker` and
+`postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a Worker built again takes
+the JWT fix with `cargo update`.
+
+### Upgrading
+
+Change the tag, or run `cargo update`. No Rust API is removed or changed. Then:
+
+- **Convert Hasura metadata again**, with this release's
+  `scripts/hasura-names.py`, if it uses `backend_only` on an update or a delete,
+  or a `session_argument` that is not called `hasura_session`. An earlier
+  converter left both out of the document, so upgrading the server alone does
+  not close those two. In a document written by hand, add
+  `"backend_only": true` to the permission, and
+  `"functions": {"schema.fn": {"session_argument": "claims"}}`.
+- **A `PGRST_JWT_SECRET` that is a PEM block stops the server from starting.**
+  Give the key as a JWK, or set `PGRST_JWT_JWKS_URL`. Anybody who had the public
+  key could sign tokens, so treat that server's past tokens as unproven.
+- **Set `allow_aggregations: true`** for a role that aggregates through a
+  relationship, a filter on one, or a function. Without it those fields are no
+  longer in the role's schema.
+- **A null inside a GraphQL `where` is an error** where an expression belongs:
+  `{owner: null}`, `{_not: null}`, `{_is_null: null}`, or a variable left unset
+  in one of those places. A client that sends one to mean "no filter" has to
+  leave the key out. The same null in a permission's `filter` or `check` makes
+  every request under that permission fail: look for one before upgrading.
+- **An insert that overwrites on conflict is refused** where the role's update
+  permission is `backend_only`, unless a backend asks.
+
+If rows may have been changed or deleted this way, look for `update_` and
+`delete_` mutations whose `where` was null, or held a null or an unset variable.
+
+### Security
+
+- **A null where a filter condition belongs is refused.** In a GraphQL `where`,
+  a null in place of an expression was read as no condition: `{owner: null}`,
+  `{_not: null}`, a member of `_and` or `_or`, `{tasks_aggregate: null}`,
+  `{meta: {_cast: {String: null}}}`, or a variable nobody set in any of those
+  places. `{_is_null: null}` was read as `IS NOT NULL`. On an update or a delete,
+  no condition is every row the caller may write:
+  `delete_project(where: {owner: null})` deleted them all, and so did
+  `delete_project(where: $where)` with `$where` unset, for a role whose
+  permission has a filter. It stayed within what the caller's role could
+  already write. Each is now a `validation-failed` error, as in Hasura. A read
+  whose whole `where` is null is unchanged: it is a read with no `where`.
+- **A PEM block as the JWT secret is refused at start-up.** A PEM public key or
+  certificate in `PGRST_JWT_SECRET` -- the form Hasura's `key` takes -- was used
+  as an HS256 secret, so anyone holding the public key could sign a token the
+  server believed. It affected only servers configured that way.
+- **`backend_only` is read on an update and a delete permission.** It was read
+  on an insert alone, so a role's backend-only update or delete was open to any
+  caller speaking as that role, without the admin secret. An insert with
+  `on_conflict` that overwrites a row is an update, and is refused with it.
+- **A function's session argument is the server's, whatever it is called.**
+  Hasura's `session_argument` may name any `json` argument. Only one called
+  `hasura_session` was filled from the caller's session; any other was an
+  argument of the GraphQL field, so a client could write there the session the
+  function trusts and be answered as another user. The role's own row filter
+  still applied to what came back. The document now carries the name, the
+  converter writes it, and the argument is filled by the server and absent from
+  the schema.
+- **`allow_aggregations` is enforced on every route to an aggregate.** A role
+  without it on a table could still aggregate that table's rows through a
+  relationship's `<name>_aggregate` field, an aggregate predicate in `where`, or
+  the `<function>_aggregate` field of a function returning them; only the
+  table's own root was withheld. The aggregates covered only rows and columns
+  the role could already read. Ordering by a relationship's aggregate stays
+  available without it, as in Hasura.
+- **`_not` over nothing matches no row.** `{_not: {}}` was left out of the query
+  and `{_not: {_or: [{}]}}` matched every row, in a `where` and in a
+  permission's filter alike. Hasura matches none for either, and so does this
+  now. An `_or` with an empty member is still read more strictly than Hasura
+  outside a `_not`.
+- **A reserved session variable spelled with an underscore is dropped.** An
+  `x-hasura-admin_secret` header or claim was kept as a session variable
+  (holding whatever the caller sent, not the server's secret) and shown to SQL
+  as `x-hasura-admin-secret`.
+- **The computed field of a table a role cannot read is not a root field.** For
+  a role with no permission on the table, a function taking that table's row was
+  served as a query field whose argument is a row the client writes out. The
+  rows it returned were still filtered by the role's permission on their own
+  table.
+
 ## 4.0.1
 
 Three REST fixes, all by @thisismydesign. **Anyone with a column whose name

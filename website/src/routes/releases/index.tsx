@@ -178,24 +178,28 @@ export default component$(() => {
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
               PATCH
             </span>
-            <span class="text-sm text-neutral-500">Three REST fixes, one of them to a filter that was dropped</span>
+            <span class="text-sm text-neutral-500">Security fixes for GraphQL filters and permissions, and JWT secrets</span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            A filter on a column whose name begins with{" "}
-            <code class="text-base">_</code> was dropped without an error, so{" "}
-            <code class="text-base">DELETE /t?_id=eq.1</code> deleted every row
-            the caller could. Anyone with such a column should upgrade. Bulk
-            inserts from supabase-js work, and a CSV response quotes column
-            names, arrays and objects that hold a comma.
+            A null where a GraphQL filter condition belongs was read as no
+            condition, so a delete or an update whose{" "}
+            <code class="text-base">where</code> was a variable nobody set could
+            reach every row the caller may write. Anyone serving GraphQL should
+            upgrade, and so should anyone whose{" "}
+            <code class="text-base">PGRST_JWT_SECRET</code> is a PEM block.{" "}
+            <code class="text-base">backend_only</code>,{" "}
+            <code class="text-base">allow_aggregations</code> and a function's{" "}
+            <code class="text-base">session_argument</code> are enforced
+            wherever they apply.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            <strong>Upgrading:</strong> change the tag. A query parameter that
-            begins with <code class="text-base">_</code> and is not a filter,
-            such as a cache-busting{" "}
-            <code class="text-base">?_=1700000000</code>, is now a 400. The{" "}
+            <strong>Upgrading:</strong> change the tag, and convert Hasura
+            metadata again if it uses{" "}
+            <code class="text-base">backend_only</code> or{" "}
+            <code class="text-base">session_argument</code>. The{" "}
             <a
               href="https://github.com/postrust/postrust/releases"
               class="text-primary-600 hover:underline"
@@ -203,6 +207,20 @@ export default component$(() => {
               release notes
             </a>{" "}
             list the rest.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.1: a filter on a column whose name begins with{" "}
+            <code class="text-base">_</code> was dropped without an error, so{" "}
+            <code class="text-base">DELETE /t?_id=eq.1</code> deleted every row
+            the caller could. Anyone with such a column should upgrade. Bulk
+            inserts from supabase-js work, and a CSV response quotes column
+            names, arrays and objects that hold a comma.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            A query parameter that
+            begins with <code class="text-base">_</code> and is not a filter,
+            such as a cache-busting{" "}
+            <code class="text-base">?_=1700000000</code>, is now a 400.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
             4.0.0: closes the findings of a security review of 3.5.0.
@@ -1194,7 +1212,7 @@ export const head: DocumentHead = {
   meta: [
     {
       name: "description",
-      content: `Postrust ${LATEST}: filters on columns that begin with an underscore, quoted names in bulk inserts, and CSV quoting. 4.0.0 brought security fixes for GraphQL permissions, PostgREST's reading of + in query strings, null function arguments, 24:00:00 times and infinite dates, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
+      content: `Postrust ${LATEST}: security fixes for GraphQL filters and permissions, and for a PEM block given as the JWT secret. 4.0.1 fixed filters on columns that begin with an underscore, quoted names in bulk inserts, and CSV quoting. 4.0.0 brought security fixes for GraphQL permissions, PostgREST's reading of + in query strings, null function arguments, 24:00:00 times and infinite dates, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
     },
   ],
 };
