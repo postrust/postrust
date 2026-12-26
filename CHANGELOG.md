@@ -9,13 +9,14 @@ releases are described by their tags and the pull requests behind them.
 
 - **The OpenAPI document PostgREST serves at its root.** Swagger 2.0, one path
   per relation and function the caller's role may use, equal to PostgREST 16.1's
-  as JSON on its own fixture schema. In compatibility mode it is the answer to
-  `GET /`, which used to be a few words about this server. In default mode
-  `GET /api` still answers with those, and with the document when `Accept` names
-  `application/openapi+json`. The Worker serves it too.
+  as JSON on its own fixture schema. It names tables, columns and comments to
+  whoever asks, so it is served only with **`PGRST_OPENAPI_ROOT=true`**, in
+  either mode; PostgREST serves it unless told not to. It is then the answer to
+  `GET /` in compatibility mode, and to `GET /api` in default mode when `Accept`
+  names `application/openapi+json`. The Worker serves it too. Without the
+  setting the root answers as it did.
 - **`PGRST_OPENAPI_MODE` applies to it.** `disabled` is 404 `PGRST126` where the
-  document would have been, so a compatibility-mode server that has it set now
-  answers `GET /` with that. `ignore-privileges` lists what other roles may use
+  document would have been. `ignore-privileges` lists what other roles may use
   as well.
 - **`PGRST_OPENAPI_SECURITY_ACTIVE`** adds the JWT to the document's
   `securityDefinitions`.

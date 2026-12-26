@@ -90,7 +90,7 @@ GraphQL is served at both addresses whether or not compatibility mode is on.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET` | `/api` | A few words about the server; with `Accept: application/openapi+json`, or in [compatibility mode](compat-mode.md), the [OpenAPI document](configuration.md#openapi) PostgREST serves at its root |
+| `GET` | `/api` | A few words about the server; with `PGRST_OPENAPI_ROOT=true`, and `Accept: application/openapi+json` or [compatibility mode](compat-mode.md), the [OpenAPI document](configuration.md#openapi) PostgREST serves at its root |
 
 ### Admin UI (requires `admin-ui` feature)
 
@@ -412,7 +412,7 @@ Accept: text/csv
 # GeoJSON
 Accept: application/geo+json
 
-# OpenAPI (the API's root only)
+# OpenAPI (the API's root only, with PGRST_OPENAPI_ROOT=true)
 Accept: application/openapi+json
 ```
 

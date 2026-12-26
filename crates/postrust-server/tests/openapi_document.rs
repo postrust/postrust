@@ -2,8 +2,8 @@
 //!
 //! That it equals PostgREST's on a large one is what the conformance suite
 //! measures (`scripts/conformance`). Here is what that suite's one
-//! configuration does not reach: the caller's role, `PGRST_OPENAPI_MODE`,
-//! default mode, and the security definitions.
+//! configuration does not reach: the caller's role, `PGRST_OPENAPI_ROOT` and
+//! `PGRST_OPENAPI_MODE`, default mode, and the security definitions.
 //!
 //! `DATABASE_URL` must name a superuser on a database with
 //! `scripts/init-db.sql` loaded (for `web_anon`). Run with:
@@ -89,6 +89,7 @@ async fn router(test: &str, configure: impl FnOnce(&mut AppConfig)) -> Router {
     config.db_anon_role = Some("web_anon".to_string());
     config.db_pool_size = 2;
     config.compat_mode = true;
+    config.openapi_root = true;
     configure(&mut config);
     Builder::new(config, Host::SERVER)
         .build()
@@ -315,6 +316,39 @@ async fn security_definitions_are_there_when_asked_for() {
         document["securityDefinitions"]["JWT"]["name"],
         "Authorization"
     );
+}
+
+/// Unless it is switched on, nobody is told what the schema holds, however they
+/// ask and whichever mode the server is in. The root still answers, whatever
+/// `openapi_mode` says, and so does the path meant for health checks.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn the_schema_is_not_described_unless_switched_on() {
+    for (test, compat_mode, root, mode) in [
+        ("off_compat", true, "/", OpenApiMode::FollowPrivileges),
+        ("off_disabled", true, "/", OpenApiMode::Disabled),
+        ("off_default", false, "/api", OpenApiMode::IgnorePrivileges),
+    ] {
+        let router = router(test, |config| {
+            config.compat_mode = compat_mode;
+            config.openapi_root = false;
+            config.openapi_mode = mode;
+        })
+        .await;
+        for headers in [&[][..], &[OPENAPI], &[("Accept", "application/json")]] {
+            let (status, _, answer) = get(&router, root, headers).await;
+            assert_eq!(status, StatusCode::OK, "{test}: {answer}");
+            assert!(answer.to_string().contains("postrust"), "{test}: {answer}");
+            assert!(!answer.to_string().contains("books"), "{test}: {answer}");
+        }
+        let (status, _, _) = get(&router, "/_/health", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{test}");
+    }
+
+    // Refused as PostgREST refuses it, document or no document.
+    let router = router("off_csv", |config| config.openapi_root = false).await;
+    let (status, _, refusal) = get(&router, "/", &[("Accept", "text/csv")]).await;
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{refusal}");
 }
 
 /// The root answers as it did, unless the document is asked for by name.

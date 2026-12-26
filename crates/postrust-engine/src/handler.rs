@@ -1763,9 +1763,10 @@ async fn execute_plan<'s, S: State>(
 
 /// The OpenAPI document, where the request is one for it.
 ///
-/// In compatibility mode that is any `GET` of the root, as in PostgREST. By
-/// default the root answers with a few words about this server, and the
-/// document is there for a client that asks for it by its media type.
+/// Only where `openapi_root` is on, since the document tells whoever asks what
+/// the schema holds. Then it is any `GET` of the root in compatibility mode, as
+/// in PostgREST, and by default one that asks for it by its media type. The
+/// root otherwise answers with a few words about this server.
 async fn describe_schema<'s, S: State>(
     state: &'s S,
     api_request: &ApiRequest,
@@ -1776,16 +1777,16 @@ async fn describe_schema<'s, S: State>(
     let config = state.config();
     let accepted = &api_request.accept_media_types;
     if !matches!(api_request.action, Action::Db(DbAction::SchemaRead { .. }))
-        || !(config.compat_mode || accepted.contains(&MediaType::OpenApi))
+        || !(config.compat_mode || (config.openapi_root && accepted.contains(&MediaType::OpenApi)))
     {
         return Ok(None);
     }
-    if config.openapi_mode == postrust_core::OpenApiMode::Disabled {
+    if config.openapi_root && config.openapi_mode == postrust_core::OpenApiMode::Disabled {
         return Err(postrust_core::Error::RootMetadataDisabled);
     }
     // PostgREST's `inspectPlan` produces the document as OpenAPI, JSON or
     // anything, and refuses the rest. Whichever it was, it is labelled as what
-    // it is.
+    // it is. Compatibility mode refuses the same with no document to serve.
     if !accepted.is_empty()
         && !accepted.iter().any(|media| {
             matches!(
@@ -1801,6 +1802,9 @@ async fn describe_schema<'s, S: State>(
                 .collect::<Vec<_>>()
                 .join(", "),
         ));
+    }
+    if !config.openapi_root {
+        return Ok(None);
     }
 
     let schema = &api_request.schema;

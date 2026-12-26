@@ -19,7 +19,7 @@ Run 15, over 1499 replayed cases, against PostgREST v16.1 (Postrust 3.4.0):
 
 That is 1486 of 1499 cases agreeing on everything compared. Of the 13 that did
 not, seven were the OpenAPI document at `/`, which is served
-[since then](configuration.md#openapi), and six are cases the harness cannot
+[since then](configuration.md#openapi) with `PGRST_OPENAPI_ROOT=true`, and six are cases the harness cannot
 score fairly: rows in an order no request asked for, one spec
 that needs a setting the harness does not apply, and one test PostgREST itself
 does not run.

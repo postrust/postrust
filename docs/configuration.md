@@ -488,17 +488,27 @@ RUST_LOG="postrust=debug,sqlx=info"
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `PGRST_OPENAPI_ROOT` | Serve PostgREST's document at the root of the REST API. Off, the root describes the server and says nothing of the schema | `false` |
 | `PGRST_OPENAPI_MODE` | `disabled`, `follow-privileges` or `ignore-privileges` | `follow-privileges` |
 | `PGRST_OPENAPI_SERVER_PROXY_URI` | Address to advertise, for when the server sits behind a reverse proxy and its own address is not the one clients use | (none) |
 | `PGRST_OPENAPI_SECURITY_ACTIVE` | Say in the document at the root that the API takes a JWT, so that generated clients and Swagger UI ask for one | `false` |
 
 There are two documents, and these settings apply to both, except for
-`PGRST_OPENAPI_SECURITY_ACTIVE`, which is about the first.
+`PGRST_OPENAPI_ROOT` and `PGRST_OPENAPI_SECURITY_ACTIVE`, which are about the
+first.
 
 **At the root of the REST API**: the document PostgREST serves there, Swagger
 2.0, describing every exposed relation and function. Tools written against
-PostgREST read this one. In [compatibility mode](compat-mode.md) it is the
-answer to `GET /`. By default, ask for it by its media type:
+PostgREST read this one. It names tables, columns, defaults and comments to
+anyone who asks, the anonymous role included, and lists every column of a table
+the role holds any privilege on. So it is served only with
+`PGRST_OPENAPI_ROOT=true`, in either mode; PostgREST serves it unless told not to.
+
+Switched on, it is the answer to `GET /` in
+[compatibility mode](compat-mode.md), where every such request then queries the
+catalogue: point health checks at `/_/health`, or at `/live` and `/ready` on
+`PGRST_ADMIN_SERVER_PORT` as with PostgREST. In default mode, ask for it by its
+media type:
 
 ```bash
 curl http://localhost:3000/api -H "Accept: application/openapi+json"

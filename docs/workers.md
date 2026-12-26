@@ -329,8 +329,8 @@ precise figures:
   `PGRST_DB_CHANNEL` reloads are not available. Use the cron trigger or
   `/_/reload`.
 - **No admin UI, OpenAPI explorer or custom routes.** The OpenAPI document
-  itself is served at `/`, as by the server: always in compatibility mode, and
-  by `Accept: application/openapi+json` otherwise. A Worker does not know its
+  itself is served at `/` with `PGRST_OPENAPI_ROOT`, as by the server: always in
+  compatibility mode, and by `Accept: application/openapi+json` otherwise. A Worker does not know its
   own address, so give it `PGRST_OPENAPI_SERVER_PROXY_URI` for the document to
   name.
 - **One database connection per request**, because a Worker may not share

@@ -57,7 +57,7 @@ Postrust is one Rust binary that serves a PostgreSQL schema as a REST API in Pos
 | Feature | Status | Description |
 |---------|--------|-------------|
 | **Admin UI** | ✅ | Dashboard at `/admin` (requires `admin-ui` feature) |
-| **OpenAPI Spec** | ✅ | PostgREST's Swagger 2.0 document at the API's root, and OpenAPI 3.0 at `/admin/openapi.json` |
+| **OpenAPI Spec** | ✅ | PostgREST's Swagger 2.0 document at the API's root with `PGRST_OPENAPI_ROOT=true`, and OpenAPI 3.0 at `/admin/openapi.json` |
 | **Swagger UI** | ✅ | Interactive API docs at `/admin/swagger` |
 | **Scalar** | ✅ | Modern API docs at `/admin/scalar` |
 | **GraphQL Playground** | ✅ | Interactive GraphQL IDE at `/admin/graphql` |
@@ -680,7 +680,7 @@ the rest are documented here so you don't assume bit-for-bit compatibility.
 | REST base path | `/` (e.g. `POST /rpc/foo`) | Nested under `/api` (e.g. `POST /api/rpc/foo`) — leaves room for `/v1/graphql`, `/admin` on the same server | Also served at `/` |
 | RPC response shape | Bare result: `{...}` for a single/scalar return, a top-level array for set-returning functions | Array-wrapped, function-name-keyed: `[{"foo": {...}}]` | Un-wrapped to match PostgREST |
 | Config source | Config file **and** env vars | Environment variables only | — |
-| Root endpoint `/` | OpenAPI spec | Small JSON server-info document; the OpenAPI spec at `/api`, by `Accept` | The same OpenAPI spec |
+| Root endpoint `/` | OpenAPI spec | Small JSON server-info document; with `PGRST_OPENAPI_ROOT=true`, the OpenAPI spec at `/api`, by `Accept` | The same OpenAPI spec with `PGRST_OPENAPI_ROOT=true`; server info otherwise |
 | Object key order | Select order | Alphabetical, or select order with the `compat-key-order` build feature | Unchanged — it is a build-time choice |
 | `Prefer: tx=rollback` | Honoured | Not implemented, and not reported as applied | — |
 | JWT `exp` / `nbf` | All checked to the second | `exp` to the second; 30s clock skew on `nbf` and `iat` | — |

@@ -117,7 +117,8 @@ EOF
 - **Some divergences are intentional.** They are counted, not excluded.
 - **The OpenAPI document names the address it is served from**, so both servers
   are given one `PGRST_OPENAPI_SERVER_PROXY_URI`. Without it every `GET /` would
-  differ by a host name.
+  differ by a host name. Postrust serves the document only with
+  `PGRST_OPENAPI_ROOT=true`, which the harness sets.
 - `Content-Type` is compared without its `charset` parameter.
 - Bodies are compared as parsed JSON where both sides parse, so object key
   ordering never affects a result — build with `compat-key-order` if you want
