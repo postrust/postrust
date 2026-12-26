@@ -616,6 +616,23 @@ column that begins with `_`.
   mode.** The body was empty. The column is `pgrst_scalar`, as in PostgREST.
 - **A `numeric` has the decimals PostgreSQL shows** in JSON: `12.50` where it
   was `12.5000`, and `1e20` in full where it was `1e+20`.
+## Unreleased
+
+### Added
+
+- **The OpenAPI document PostgREST serves at its root.** Swagger 2.0, one path
+  per relation and function the caller's role may use, equal to PostgREST 16.1's
+  as JSON on its own fixture schema. It names tables, columns and comments to
+  whoever asks, so it is served only with **`PGRST_OPENAPI_ROOT=true`**, in
+  either mode; PostgREST serves it unless told not to. It is then the answer to
+  `GET /` in compatibility mode, and to `GET /api` in default mode when `Accept`
+  names `application/openapi+json`. The Worker serves it too. Without the
+  setting the root answers as it did.
+- **`PGRST_OPENAPI_MODE` applies to it.** `disabled` is 404 `PGRST126` where the
+  document would have been. `ignore-privileges` lists what other roles may use
+  as well.
+- **`PGRST_OPENAPI_SECURITY_ACTIVE`** adds the JWT to the document's
+  `securityDefinitions`.
 
 ## 4.0.0
 

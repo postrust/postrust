@@ -274,6 +274,10 @@ pub enum Error {
     #[error("Invalid path specified in request URL")]
     InvalidResourcePath,
 
+    /// The OpenAPI document was asked for while `openapi-mode` is `disabled`.
+    #[error("Root endpoint metadata is disabled")]
+    RootMetadataDisabled,
+
     /// A `PUT` whose filters do not name exactly one row by its key.
     ///
     /// `PUT` writes the row the URL names, so the URL has to name exactly one:
@@ -444,7 +448,7 @@ impl Error {
             | Self::NotSingular { .. }
             | Self::InvalidMediaType(_) => StatusCode::NOT_ACCEPTABLE,
 
-            Self::InvalidResourcePath => StatusCode::NOT_FOUND,
+            Self::InvalidResourcePath | Self::RootMetadataDisabled => StatusCode::NOT_FOUND,
 
             // A range the server cannot satisfy, which is what 416 is for --
             // a negative limit asks for a window that does not exist rather
@@ -506,6 +510,7 @@ impl Error {
             Self::NotAnEmbeddedResource(_) => "PGRST108",
             Self::NotSingular { .. } => "PGRST116",
             Self::InvalidResourcePath => "PGRST125",
+            Self::RootMetadataDisabled => "PGRST126",
             Self::InvalidPutFilters => "PGRST105",
             Self::PutLimitNotAllowed => "PGRST114",
             Self::PutMatchingPk => "PGRST115",

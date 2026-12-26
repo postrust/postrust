@@ -240,6 +240,19 @@ pub struct AppConfig {
     #[serde(default = "default_openapi_mode")]
     pub openapi_mode: OpenApiMode,
 
+    /// Whether the root of the REST API serves the document PostgREST has
+    /// there. Off by default, in compatibility mode too: it tells whoever asks,
+    /// the anonymous role included, what the schema holds. Off, the root answers
+    /// with a few words about the server.
+    #[serde(default)]
+    pub openapi_root: bool,
+
+    /// Whether the document at the root says that the API takes a JWT:
+    /// PostgREST's `openapi-security-active`. A generated client or a Swagger
+    /// UI then has somewhere to put one.
+    #[serde(default)]
+    pub openapi_security_active: bool,
+
     // ========================================================================
     // Logging Settings
     // ========================================================================
@@ -383,6 +396,8 @@ impl Default for AppConfig {
             hasura_auth_hook_mode: None,
             openapi_server_proxy_uri: None,
             openapi_mode: OpenApiMode::FollowPrivileges,
+            openapi_root: false,
+            openapi_security_active: false,
             log_level: default_log_level(),
             log_format: LogFormat::Text,
             otel_db_statement: false,
@@ -930,6 +945,12 @@ impl AppConfig {
                     "one of: disabled, follow-privileges, ignore-privileges",
                 ),
             }
+        }
+        if let Ok(v) = get("PGRST_OPENAPI_ROOT") {
+            config.openapi_root = env_bool("PGRST_OPENAPI_ROOT", &v)?;
+        }
+        if let Ok(v) = get("PGRST_OPENAPI_SECURITY_ACTIVE") {
+            config.openapi_security_active = env_bool("PGRST_OPENAPI_SECURITY_ACTIVE", &v)?;
         }
 
         // `PGRST_ROLE_SETTINGS` is JSON rather than a per-role variable,
@@ -2059,6 +2080,8 @@ mod tests {
             ("PGRST_ADMIN_SERVER_PORT", "3001"),
             ("PGRST_OPENAPI_SERVER_PROXY_URI", "https://api.example.com"),
             ("PGRST_OPENAPI_MODE", "ignore-privileges"),
+            ("PGRST_OPENAPI_ROOT", "true"),
+            ("PGRST_OPENAPI_SECURITY_ACTIVE", "true"),
         ]);
 
         assert!(!config.db_prepared_statements);
@@ -2077,6 +2100,8 @@ mod tests {
             Some("https://api.example.com")
         );
         assert_eq!(config.openapi_mode, OpenApiMode::IgnorePrivileges);
+        assert!(config.openapi_root);
+        assert!(config.openapi_security_active);
     }
 
     #[test]

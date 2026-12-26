@@ -174,6 +174,10 @@ mod via_socket {
         fn jwt_cache(&self) -> Option<&JwtCache> {
             self.0.jwt_cache.as_ref()
         }
+
+        fn base_path(&self) -> &str {
+            self.0.base_path()
+        }
     }
 }
 

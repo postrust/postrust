@@ -35,6 +35,13 @@ pub trait State: MaybeSync {
     /// The cache of verified tokens, where one is configured.
     fn jwt_cache(&self) -> Option<&JwtCache>;
 
+    /// The path the API is mounted under, `/api` say, which the OpenAPI
+    /// document has to name. Empty at the root, where it is unless a host puts
+    /// it somewhere else: the pipeline itself never sees the prefix.
+    fn base_path(&self) -> &str {
+        ""
+    }
+
     /// The schema a request names when it names none.
     fn default_schema(&self) -> &str {
         self.config().default_schema()

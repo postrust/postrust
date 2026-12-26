@@ -239,4 +239,13 @@ impl State for AppState {
     fn jwt_cache(&self) -> Option<&JwtCache> {
         self.jwt_cache.as_ref()
     }
+
+    fn base_path(&self) -> &str {
+        // Compatibility mode serves the API under both, and the root is where
+        // PostgREST has it.
+        match self.config.compat_mode {
+            true => "",
+            false => "/api",
+        }
+    }
 }
