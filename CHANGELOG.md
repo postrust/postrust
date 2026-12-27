@@ -5,6 +5,12 @@ releases are described by their tags and the pull requests behind them.
 
 ## Unreleased
 
+### Upgrading
+
+- **`order` takes a column, and no longer a name that only the `select` gives.**
+  `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
+  are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
+
 ### Fixed
 
 - **A `$` and a number in a `like` pattern, a JSON key or a column's name is
@@ -31,6 +37,10 @@ releases are described by their tags and the pull requests behind them.
   documentation said that it holds none, and says which now.
 - For Rust: `postrust_core::schema_cache::Column` has two new fields,
   `qualified_type` and `foreign_type`, which a struct literal has to name.
+- **`order` sorts by the column, not by what the answer has under its name.** An
+  enum that was also selected, `select=*` included, sorted by its letters rather
+  than in the enum's own order, and an array by its length first. With
+  `select=id:name&order=id` the rows came ordered by name.
 
 ## 5.0.0
 
