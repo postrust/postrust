@@ -3,6 +3,28 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## 4.0.3
+
+One fix, by @thisismydesign. **Anyone on 4.x who serves REST should upgrade.**
+
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a
+Worker built again takes the fix with `cargo update`.
+
+### Upgrading
+
+Change the tag, or run `cargo update`. Nothing else has to change.
+
+### Fixed
+
+- **A `$` and a number in a `like` pattern, a JSON key or a column's name is
+  left as it is.** The number was counted on with the statement's parameters, so
+  `PATCH /items?v=like.*$1` looked for values that end in `$2`, and one filtered
+  by a column `a$1` read the column `a$2` where there is one: either updated the
+  wrong rows. A read or a `DELETE` with another filter before it did the same.
+  Patterns have been affected since 3.4.0, keys and names in every release up to
+  4.0.2. If rows may have been changed by one, look in your access log
+  for a `PATCH` or `DELETE` with a `$` and a digit in any of the three.
+
 ## 4.0.2
 
 Security fixes, and two faults in how numbers reach PostgreSQL. **Anyone serving
