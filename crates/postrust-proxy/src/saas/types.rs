@@ -484,6 +484,9 @@ pub struct DomainBackend {
     pub weight: i32,
     /// Whether this backend may receive traffic.
     pub enabled: bool,
+    /// The name to ask for and to require of the certificate, for an `https`
+    /// backend, in place of the host in [`Self::address`].
+    pub tls_server_name: Option<String>,
     /// When the backend was added.
     pub created_at: DateTime<Utc>,
 }
@@ -936,6 +939,13 @@ pub struct CreateBackendRequest {
     /// Relative share of traffic under a weighted strategy.
     #[serde(default = "default_weight")]
     pub weight: i32,
+    /// The name to ask for and to require of the certificate, for an `https`
+    /// backend, in place of the host in `address`. Defaults to that host.
+    ///
+    /// There is no field for a CA file. A tenant's backend is verified against
+    /// the public roots: a path would be a file on the proxy's own disk.
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
 }
 
 fn default_scheme() -> String {

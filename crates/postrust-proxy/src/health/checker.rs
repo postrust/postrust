@@ -1,6 +1,8 @@
 //! Background health checker for backend servers.
 
-use crate::config::{HealthCheckConfig, Upstream};
+use crate::config::{Backend, HealthCheckConfig, Upstream};
+use crate::connect::{describe, BackendClients};
+use crate::vendored::hyper_ext::empty_body;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -52,14 +54,25 @@ pub struct BackendInfo {
     pub health_path: String,
 }
 
+/// A backend, and how to ask it whether it is well.
+#[derive(Clone, PartialEq)]
+struct Probe {
+    id: Uuid,
+    backend: Backend,
+    path: String,
+}
+
 /// Background health checker.
 pub struct HealthChecker {
     /// Backend health status
     health: DashMap<Uuid, BackendHealth>,
-    /// Backend info
-    backends: DashMap<Uuid, BackendInfo>,
-    /// HTTP client
-    client: reqwest::Client,
+    /// What to check
+    probes: DashMap<Uuid, Probe>,
+    /// The clients requests are forwarded with, so that a check reaches the
+    /// backend exactly as a request would: over the same protocol, and with
+    /// the same certificate verification. A check that verified less would
+    /// call healthy a backend every request to which fails.
+    clients: Arc<BackendClients>,
 }
 
 impl Default for HealthChecker {
@@ -76,20 +89,15 @@ impl HealthChecker {
     /// was, and a parameter nobody uses is a parameter every caller has to
     /// supply for nothing.
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            // The question is what this backend answers, not what somewhere
-            // it points at does, nor a proxy named in the environment.
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .expect("Failed to build HTTP client");
-
         Self {
             health: DashMap::new(),
-            backends: DashMap::new(),
-            client,
+            probes: DashMap::new(),
+            clients: Arc::default(),
         }
+    }
+
+    pub(crate) fn clients(&self) -> Arc<BackendClients> {
+        self.clients.clone()
     }
 
     /// Check if a backend is healthy.
@@ -108,8 +116,53 @@ impl HealthChecker {
     /// Register a backend for health checking.
     pub fn register_backend(&self, info: BackendInfo) {
         let id = info.id;
-        self.backends.insert(id, info);
+        self.probes.insert(
+            id,
+            Probe {
+                id,
+                backend: Backend {
+                    id: Some(id),
+                    address: info.address,
+                    scheme: info.scheme,
+                    weight: 1,
+                    enabled: true,
+                    http_version: Default::default(),
+                    tls: Default::default(),
+                    public_only: false,
+                },
+                path: info.health_path,
+            },
+        );
         self.health.insert(id, BackendHealth::default());
+    }
+
+    /// Start keeping the health of a backend, or go on keeping it if it is the
+    /// same backend checked the same way.
+    ///
+    /// What is known about a backend survives a change to its upstream that
+    /// does not concern it. Starting over would call it healthy, and send
+    /// requests to one that is down until the checks found that out again.
+    fn watch(&self, probe: Probe) {
+        let same = self.probes.get(&probe.id).is_some_and(|known| {
+            let mut backend = probe.backend.clone();
+            backend.weight = known.backend.weight;
+            known.backend == backend && known.path == probe.path
+        });
+        if !same {
+            self.health.insert(probe.id, BackendHealth::default());
+        }
+        self.probes.insert(probe.id, probe);
+    }
+
+    /// The backends of `upstream` that are to be checked, by id. None if it or
+    /// its checks are disabled.
+    pub(crate) fn checked_backends(upstream: &Upstream) -> impl Iterator<Item = (Uuid, &Backend)> {
+        let checked = upstream.enabled && upstream.health_check.enabled;
+        upstream
+            .backends
+            .iter()
+            .filter(move |b| checked && b.enabled)
+            .map(|b| (upstream.resolved_backend_id(b), b))
     }
 
     /// Mark a backend unhealthy without running a check.
@@ -126,46 +179,36 @@ impl HealthChecker {
 
     /// Unregister a backend.
     pub fn unregister_backend(&self, backend_id: Uuid) {
-        self.backends.remove(&backend_id);
+        self.probes.remove(&backend_id);
         self.health.remove(&backend_id);
     }
 
     /// Check one upstream's backends on its own schedule until cancelled.
     ///
-    /// Registers every enabled backend and probes it with the path, interval,
-    /// timeout and thresholds of the upstream's `health_check`. Returns at
-    /// once where there is nothing to check: the upstream or its checks are
-    /// disabled, or no backend can be probed.
-    ///
-    /// A backend whose scheme is not `http` is left out. The proxy does not
-    /// speak TLS to one, so a probe that did would call healthy a backend
-    /// every request to which fails.
+    /// Probes every enabled backend with the path, interval, timeout and
+    /// thresholds of the upstream's `health_check`, over the connection a
+    /// request to it would use. Returns at once where there is nothing to
+    /// check: the upstream or its checks are disabled, or it has no enabled
+    /// backend.
     pub async fn watch_upstream(self: Arc<Self>, upstream: Upstream, cancel: CancellationToken) {
         let config = &upstream.health_check;
-        if !upstream.enabled || !config.enabled {
+        // Replaced or removed before this task first ran.
+        if cancel.is_cancelled() {
             return;
         }
         let health_path = match config.path.starts_with('/') {
             true => config.path.clone(),
             false => format!("/{}", config.path),
         };
-        let mut watched = Vec::new();
-        for backend in upstream.backends.iter().filter(|b| b.enabled) {
-            if !backend.scheme.eq_ignore_ascii_case("http") {
-                warn!(
-                    "Backend {} of {} is not health-checked: scheme \"{}\" is not supported",
-                    backend.address, upstream.name, backend.scheme
-                );
-                continue;
-            }
-            let info = BackendInfo {
-                id: upstream.resolved_backend_id(backend),
-                address: backend.address.clone(),
-                scheme: "http".into(),
-                health_path: health_path.clone(),
-            };
-            self.register_backend(info.clone());
-            watched.push(info);
+        let watched: Vec<Probe> = Self::checked_backends(&upstream)
+            .map(|(id, backend)| Probe {
+                id,
+                backend: backend.clone(),
+                path: health_path.clone(),
+            })
+            .collect();
+        for probe in &watched {
+            self.watch(probe.clone());
         }
         if watched.is_empty() {
             return;
@@ -243,7 +286,7 @@ impl HealthChecker {
     ) {
         // Copied out: holding the map across a request would block whoever
         // registers a backend for as long as the slowest one takes to answer.
-        let backends: Vec<BackendInfo> = self.backends.iter().map(|e| e.value().clone()).collect();
+        let backends: Vec<Probe> = self.probes.iter().map(|e| e.value().clone()).collect();
         self.check_backends(&backends, timeout, healthy_threshold, unhealthy_threshold)
             .await;
     }
@@ -251,23 +294,20 @@ impl HealthChecker {
     /// Probe these backends, all at once, so one that hangs delays no other.
     async fn check_backends(
         &self,
-        backends: &[BackendInfo],
+        probes: &[Probe],
         timeout: Duration,
         healthy_threshold: u32,
         unhealthy_threshold: u32,
     ) {
-        futures::future::join_all(backends.iter().map(|backend| async move {
-            let health_url = format!(
-                "{}://{}{}",
-                backend.scheme, backend.address, backend.health_path
-            );
-
+        futures::future::join_all(probes.iter().map(|probe| async move {
             let start = Instant::now();
-            let result = self.client.get(&health_url).timeout(timeout).send().await;
+            let result = tokio::time::timeout(timeout, self.probe(probe))
+                .await
+                .unwrap_or_else(|_| Err(format!("no answer within {timeout:?}")));
             let response_time = start.elapsed().as_millis() as u64;
 
             self.update_health(
-                backend.id,
+                probe.id,
                 result,
                 response_time,
                 healthy_threshold,
@@ -277,22 +317,50 @@ impl HealthChecker {
         .await;
     }
 
+    /// Ask one backend, and say what was wrong with the answer.
+    ///
+    /// A redirect is not followed and does not count as well: the question is
+    /// what this backend answers, not what somewhere it points at does.
+    async fn probe(&self, probe: &Probe) -> Result<(), String> {
+        let request = http::Request::get(format!(
+            "{}://{}{}",
+            probe.backend.scheme.to_ascii_lowercase(),
+            probe.backend.address,
+            probe.path
+        ))
+        .body(empty_body())
+        .map_err(|e| e.to_string())?;
+        let client = self
+            .clients
+            .get(&probe.backend)
+            .map_err(|e| e.to_string())?;
+        let response = client.request(request).await.map_err(|e| describe(&e))?;
+        match response.status() {
+            status if status.is_success() => Ok(()),
+            status => Err(format!("HTTP {status}")),
+        }
+    }
+
     fn update_health(
         &self,
         backend_id: Uuid,
-        result: Result<reqwest::Response, reqwest::Error>,
+        result: Result<(), String>,
         response_time: u64,
         healthy_threshold: u32,
         unhealthy_threshold: u32,
     ) {
-        let mut health = self.health.entry(backend_id).or_default();
+        // Not `entry`: a check that was still running when its backend was
+        // removed must not bring it back.
+        let Some(mut health) = self.health.get_mut(&backend_id) else {
+            return;
+        };
 
         health.last_check = Utc::now();
         health.response_time_ms = Some(response_time);
 
         match result {
-            Ok(response) if response.status().is_success() => {
-                health.consecutive_successes += 1;
+            Ok(()) => {
+                health.consecutive_successes = health.consecutive_successes.saturating_add(1);
                 health.consecutive_failures = 0;
                 health.last_error = None;
 
@@ -301,25 +369,12 @@ impl HealthChecker {
                     health.is_healthy = true;
                 }
             }
-            Ok(response) => {
-                let error = format!("HTTP {}", response.status());
+            Err(error) => {
                 warn!("Health check failed for {}: {}", backend_id, error);
 
-                health.consecutive_failures += 1;
+                health.consecutive_failures = health.consecutive_failures.saturating_add(1);
                 health.consecutive_successes = 0;
                 health.last_error = Some(error);
-
-                if health.consecutive_failures >= unhealthy_threshold && health.is_healthy {
-                    warn!("Backend {} is now unhealthy", backend_id);
-                    health.is_healthy = false;
-                }
-            }
-            Err(e) => {
-                warn!("Health check failed for {}: {}", backend_id, e);
-
-                health.consecutive_failures += 1;
-                health.consecutive_successes = 0;
-                health.last_error = Some(e.to_string());
 
                 if health.consecutive_failures >= unhealthy_threshold && health.is_healthy {
                     warn!("Backend {} is now unhealthy", backend_id);

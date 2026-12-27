@@ -19,7 +19,7 @@ its certificate. See [SSL/TLS Certificates](#ssltls-certificates).
 - **Database-backed routing**: per-domain routes stored in PostgreSQL rather
   than a config file, and editable through the admin API
 
-Configuration is read at startup and there is no hot reload — see
+A change is served within about a second, with no restart — see
 [Applying a configuration change](#applying-a-configuration-change).
 
 ## Authentication
@@ -409,10 +409,20 @@ A backend is a tenant's server on the public internet. Its `address` is a
 Loopback, private (RFC 1918, ULA), link-local (including `169.254.169.254`),
 CGNAT, multicast, documentation and other special-purpose addresses are
 refused, as are `localhost` and single-label names: a tenant must not be able
-to aim the platform's own network at itself. `add_headers` and `remove_headers`
-must be valid header names and values, and may not touch `Host`,
-`Content-Length`, `Transfer-Encoding` or hop-by-hop headers;
-`health_check_path` starts with `/`.
+to aim the platform's own network at itself. What a hostname resolves to is
+checked again on every connection, health checks and WebSockets included, so a name
+that later points inside the network is not followed there. If every tenant is
+trusted with the proxy's network, `server.allow_private_tenant_backends = true`
+lets the proxy connect; the API still refuses to store such an address.
+
+An `https` backend's certificate must chain to a public root and be for the host in
+`address`, or for `tls_server_name` if that is given, which is how to use a backend
+addressed by IP. There is no setting for a private CA: it would be a path on the
+proxy's own disk, and a tenant could use it to find out what is there.
+
+`add_headers` and `remove_headers` must be valid header names and values, and
+may not touch `Host`, `Content-Length`, `Transfer-Encoding` or hop-by-hop
+headers; `health_check_path` starts with `/`.
 
 ### Create Routes
 
@@ -447,7 +457,7 @@ curl -X POST http://localhost:8080/api/v1/domains/<domain_id>/routes \
 |----------|-------------|
 | `round_robin` | Distribute requests evenly |
 | `random` | Random backend selection |
-| `ip_hash` | Consistent hashing by client IP |
+| `sticky` | Accepted, and for now the same as `round_robin` |
 | `least_connections` | Route to least busy backend |
 | `weighted` | Weighted distribution |
 
@@ -534,7 +544,8 @@ proxy_verification_challenges
 proxy_domain_audit_log
 ```
 
-Run the migration to create these tables:
+Run the migrations to create these tables, all of them, before starting a proxy
+that expects them:
 
 ```bash
 sqlx migrate run
@@ -588,20 +599,40 @@ ones). Going past one is `402` with code `quota_exceeded`.
 
 ### Applying a configuration change
 
-**The proxy needs a restart.** Routes, upstreams and domains are read from the
-database once, at startup, by `load_from_database`. Writing a row — through the
-admin API or directly — changes what the *next* start will load, and nothing
-about the process already running.
+**Nothing has to be done.** A proxy with `DATABASE_URL` set serves the tenants in
+the database and follows their changes, however they were written; see [Live
+reload](./proxy.md#live-reload) for how. Releases up to 2.1.0 of the proxy never
+read these tables, not even at start-up, whatever this document said.
 
-There is no LISTEN/NOTIFY channel, no watcher and no reload endpoint. Earlier
-versions of this document described a `proxy_config_change` channel, and the
-crate carried a `ConfigReloader` whose channel nobody read alongside a
-`POST /config/reload` that answered "Configuration reload requested" without
-reloading. Both were removed rather than left to be believed; this section was
-the last place still describing them.
+A domain is served while all of these hold:
 
-Certificates are the exception: those are re-read on a timer and do not need a
-restart. See [Serving an issued certificate](#serving-an-issued-certificate).
+- its tenant's `status` is `active`,
+- the domain is `enabled` and its `verification_status` is `verified`,
+- no enabled route of the operator's names that host, exactly or by a wildcard.
+  One that does wins, and the log says so. Reserve your own names (above) so that
+  it does not come to that.
+
+**Suspending a tenant or disabling a domain stops new requests** as soon as it is
+applied, which get whatever an unknown host gets. Requests and WebSockets already
+open are not cut off, and a certificate already issued is still presented.
+
+A tenant's routes match only on their own domain. Against an operator's route for
+*any* host, the usual rules apply: higher `priority` first, then the longer path,
+then the tenant's. Give a route every host must keep, such as a status path, a
+priority above what you let tenants use.
+
+A route whose upstream has been deleted answers `503`.
+
+**One tenant's bad row affects only that tenant.** The API refuses values the proxy
+could not use, but it is not the only way to write these tables, so everything is
+checked again when it is loaded. A tenant with a row that does not pass keeps its
+last good configuration, all of it, until the row is fixed; it is logged with the
+tenant's id. If there is no last good one, as after a restart, the tenant is not
+served. Skipping only the bad row would be worse: a request for a route that is
+missing goes to the next one that matches, which may be one never meant to have it.
+Suspension and disabling always take effect, bad row or not.
+
+Certificates are re-read separately, once a minute. See [Serving an issued certificate](#serving-an-issued-certificate).
 
 ### Serving an issued certificate
 
@@ -694,7 +725,7 @@ UPSTREAM_ID=$(curl -s -X POST http://localhost:8080/api/v1/upstreams \
 curl -X POST "http://localhost:8080/api/v1/upstreams/$UPSTREAM_ID/backends" \
   -H "Authorization: ApiKey $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"address": "10.0.0.1:8080", "scheme": "http"}'
+  -d '{"address": "app-1.customer.example:443", "scheme": "https"}'
 
 # 6. Create route
 curl -X POST "http://localhost:8080/api/v1/domains/$DOMAIN_ID/routes" \

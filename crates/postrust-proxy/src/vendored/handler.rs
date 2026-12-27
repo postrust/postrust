@@ -20,7 +20,22 @@ pub mod headers {
     pub static X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
     pub static X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
     pub static X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
+    /// Which proxies a request has been through (RFC 8586).
+    pub static CDN_LOOP: HeaderName = HeaderName::from_static("cdn-loop");
 }
+
+/// What this proxy calls itself in `CDN-Loop`.
+///
+/// The same for every instance: a loop through several of them behind one
+/// address is counted as the one loop it is.
+const LOOP_ID: &str = "postrust-proxy";
+
+/// How many times a request may be forwarded by proxies of this kind.
+///
+/// More than once, because a backend that is another domain on this same proxy
+/// is a loop only if that one leads back. Small, because every pass holds a
+/// connection on both sides until the last one answers.
+const MAX_PASSES: usize = 4;
 
 /// Headers that are hop-by-hop and must never reach an upstream.
 ///
@@ -330,6 +345,49 @@ impl MessageHandler {
         }
     }
 
+    /// The `CDN-Loop` lines of a request, or `None` if it has been forwarded
+    /// as often as it may be and is going round in circles.
+    ///
+    /// A backend may be the address of this proxy, by whatever name, and a
+    /// tenant chooses its own. Each pass would then cause the next, and one
+    /// request would take every connection there is. Resolving the name does
+    /// not settle it, since what the proxy's public address is, a load
+    /// balancer's say, is not something it knows.
+    ///
+    /// A client can write this header too, and gets only its own request
+    /// refused by it.
+    pub fn passes_so_far(request: &Request<impl hyper::body::Body>) -> Option<Vec<HeaderValue>> {
+        let lines: Vec<HeaderValue> = request
+            .headers()
+            .get_all(&headers::CDN_LOOP)
+            .iter()
+            .cloned()
+            .collect();
+        let passes = lines
+            .iter()
+            .flat_map(|line| line.as_bytes().split(|b| *b == b','))
+            .filter(|entry| {
+                let id = entry.split(|b| *b == b';').next().unwrap_or_default();
+                id.trim_ascii().eq_ignore_ascii_case(LOOP_ID.as_bytes())
+            })
+            .count();
+        (passes < MAX_PASSES).then_some(lines)
+    }
+
+    /// Record this pass after `so_far`, from [`Self::passes_so_far`].
+    ///
+    /// Call this after [`Self::apply_route_headers`]: a route that could add or
+    /// remove the header could hide a loop, and so could a client that names it
+    /// in `Connection`.
+    pub fn record_pass(request: &mut Request<ProxyBody>, so_far: Vec<HeaderValue>) {
+        let headers = request.headers_mut();
+        headers.remove(&headers::CDN_LOOP);
+        for line in so_far {
+            headers.append(headers::CDN_LOOP.clone(), line);
+        }
+        headers.append(headers::CDN_LOOP.clone(), HeaderValue::from_static(LOOP_ID));
+    }
+
     /// Rewrite the Host header for upstream.
     pub fn rewrite_host_header(request: &mut Request<ProxyBody>, upstream_host: &str) {
         if let Ok(value) = HeaderValue::from_str(upstream_host) {
@@ -461,6 +519,14 @@ impl MessageHandler {
     /// Create a 404 Not Found response.
     pub fn not_found() -> Response<ProxyBody> {
         Self::error_response(StatusCode::NOT_FOUND, "Not Found")
+    }
+
+    /// Create a 508 Loop Detected response.
+    pub fn loop_detected() -> Response<ProxyBody> {
+        Self::error_response(
+            StatusCode::LOOP_DETECTED,
+            "The request came back to the proxy that forwarded it",
+        )
     }
 
     /// Create a 501 Not Implemented response.
@@ -1016,5 +1082,38 @@ mod tests {
         assert!(!h.contains_key("upgrade"));
         assert!(!h.contains_key("connection"));
         assert!(!h.contains_key("http2-settings"));
+    }
+
+    #[test]
+    fn passes_are_counted_over_every_line_and_other_proxies_are_not() {
+        let passes = |lines: &[&str]| {
+            let lines: Vec<_> = lines.iter().map(|l| ("cdn-loop", *l)).collect();
+            MessageHandler::passes_so_far(&request_with(&lines, "/")).map(|l| l.len())
+        };
+        assert_eq!(passes(&[]), Some(0));
+        assert_eq!(
+            passes(&["postrust-proxy, postrust-proxy", "postrust-proxy"]),
+            Some(2)
+        );
+        assert_eq!(
+            passes(&["cdn.example; a=1, b, c, d, e, not-postrust-proxy"]),
+            Some(1)
+        );
+        let twice = "Postrust-Proxy ; v=1 , postrust-proxy";
+        assert_eq!(passes(&[twice, twice]), None);
+    }
+
+    #[test]
+    fn a_pass_is_recorded_after_those_before_it() {
+        let mut request = request_with(
+            &[("cdn-loop", "a.example"), ("cdn-loop", "postrust-proxy")],
+            "/",
+        );
+        let so_far = MessageHandler::passes_so_far(&request).unwrap();
+        // As a route that removes the header would leave it.
+        request.headers_mut().remove("cdn-loop");
+        MessageHandler::record_pass(&mut request, so_far);
+        let lines: Vec<_> = request.headers().get_all("cdn-loop").iter().collect();
+        assert_eq!(lines, ["a.example", "postrust-proxy", "postrust-proxy"]);
     }
 }

@@ -79,8 +79,9 @@ transport layer is measured by h2spec, Autobahn and the HTTP Garden
 differential fuzzer (`scripts/h2spec/`, `scripts/autobahn/`,
 `scripts/http-garden/`), and 1.0.0 closes what a security review of the data
 plane and the multi-tenant module found. Two limits stay documented rather
-than promised away: there is no configuration reload, so a change needs a
-restart, and a route's `retry_count` is still unread (see docs/proxy.md).
+than promised away: what is in the configuration file is read once, so a change
+to it needs a restart (one in the database does not), and a route's
+`retry_count` is still unread (see docs/proxy.md).
 
 ## What semver covers in the stable line
 

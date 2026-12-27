@@ -292,8 +292,8 @@ fn embedded_v4(high: u16, low: u16) -> Ipv4Addr {
 ///
 /// A hostname is checked only for what it says, not for what it resolves to:
 /// resolution at write time proves nothing about resolution at connect time,
-/// so whatever eventually connects to a tenant backend must check the address
-/// it actually connects to, with [`is_forbidden_address`].
+/// so the proxy checks the address it is about to connect to, every time, with
+/// [`is_forbidden_address`].
 pub fn validate_backend_address(address: &str) -> ProxyResult<String> {
     let bad = |reason: &str| ProxyError::Validation(format!("invalid backend address: {reason}"));
 

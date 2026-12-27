@@ -5,10 +5,9 @@ against a route table, and forwards it to a backend. It is used to put Postrust
 behind one hostname alongside other services, and to give SaaS customers custom
 domains of their own.
 
-> **On its own `0.x` line, with no stability promise.** The rest of the
-> workspace is heading for 1.0.0; this crate is not, and its version says so.
-> See [Stability and Versioning](./stability.md) for exactly why. It is useful
-> and it is measured — but a minor release may break it.
+> **On a version line of its own.** It follows semver from 1.0.0, separately
+> from the rest of the workspace. See [Stability and
+> Versioning](./stability.md#what-the-proxy-promises) for what that covers.
 
 ## Running it
 
@@ -50,8 +49,8 @@ file alone.
 | --- | --- | --- |
 | HTTP/1.1 | yes | yes (default) |
 | HTTP/2 cleartext (h2c) | yes, on the same port, by sniffing | opt-in per backend |
-| HTTP/2 over TLS | yes, by ALPN | no |
-| WebSocket | `ws://` and `wss://` | `ws://` |
+| HTTP/2 over TLS | yes, by ALPN | opt-in per backend, by ALPN |
+| WebSocket | `ws://` and `wss://` | `ws://` and `wss://` |
 | WebSocket over HTTP/2 (RFC 8441) | yes, translated to an HTTP/1.1 upgrade | — |
 
 **HTTP/2 is per-hop.** A request that arrives over h2 is forwarded as HTTP/1.1
@@ -225,7 +224,8 @@ is not followed and is not a 2xx. If your backends do not serve `/health`, set
 `path` to something they do serve, or set `enabled = false` under
 `[upstreams.health_check]`: otherwise the ones that lack it lose their traffic to
 the ones that have it. Until 2.1.0 these settings were read and no check was
-ever sent. Upstreams changed after start-up are not picked up until a restart.
+ever sent. A check reaches the backend as a request would, over TLS and HTTP/2
+where those are configured, so one that a request could not reach is not healthy.
 
 `timeout_secs` is honoured: an upstream that does not answer in time gets a
 **504**, distinct from the 502 an upstream that refuses gets, because an
@@ -249,22 +249,58 @@ unhealthy_threshold = 3
 
 [[upstreams.backends]]
 address = "10.0.0.1:8080"
-scheme = "http"               # http only for now; see below
+scheme = "http"               # or "https"; see below
 weight = 1                    # share under `weighted`; 0 drains it
 enabled = true
 ```
 
-TLS to a backend is not implemented yet. A backend declared `scheme = "https"`
-is refused rather than dialled in the clear: ordinary requests to it fail with
-502, and WebSocket upgrades are refused before any bytes are sent, so the
-client's `Authorization` header never crosses the link unencrypted. It is not
-health-checked either. A 502 tells the client only that the upstream could not
-be reached; the backend's address and the reason are in the log. Until
-upstream TLS lands, keep the proxy-to-backend link on a trusted network.
+A 502 tells the client only that the upstream could not be reached; the
+backend's address and the reason are in the log.
 
 Under `weighted`, shares are computed over the backends that are eligible at
 that moment. A backend with weight 0 next to others gets nothing; if every
 weight is 0 they are treated as equal.
+
+### TLS to a backend
+
+`scheme = "https"` encrypts the link to a backend, for ordinary requests,
+WebSocket upgrades (`wss://`) and health checks alike:
+
+```toml
+[[upstreams.backends]]
+address = "10.0.0.1:8443"
+scheme = "https"
+http_version = "http11"       # or "h2"
+
+[upstreams.backends.tls]
+ca_file = "/etc/postrust/backend-ca.pem"   # default: the public roots
+server_name = "api.internal"               # default: the host in `address`
+```
+
+- **The certificate is always verified**, and there is no setting that turns
+  that off. It has to chain to a public root, or to `ca_file` if there is one,
+  and be for `server_name`, or for the host in `address` if there is none.
+- **`ca_file` replaces the public roots** rather than adding to them. Naming the
+  authority that issues your backend's certificate should not leave every public
+  one able to issue another.
+- `server_name` is for a backend addressed by IP whose certificate names a host.
+  It is what is asked for in SNI and what the certificate must cover. The `Host`
+  header is not affected.
+- **A failure is a 502**, never a retry in the clear. The log has the reason:
+  `invalid peer certificate: UnknownIssuer`, for one.
+- `http_version` is what is offered in ALPN: `http/1.1`, or `h2` alone. A
+  backend declared `h2` that does not select it gets a 502. A WebSocket is always
+  opened over HTTP/1.1, since that is whose handshake it uses.
+- Backends with different TLS settings never share a connection, even at one
+  address.
+- A `ca_file` that is missing or holds no certificate stops the proxy from
+  starting, as do `tls` settings on an `http` backend. With a database
+  configured, the file is read again on each [reload](#live-reload), so a
+  replaced one is picked up; if it has gone, what it last said still holds.
+
+In the database these are the `tls_ca_file` and `tls_server_name` columns of
+`proxy_upstream_backends`. A tenant's backend can have a server name but
+[not a CA file](./saas-domains.md#create-an-upstream).
 
 ### Rate limiting
 
@@ -332,6 +368,15 @@ above all -- is forwarded as an ordinary request with the upgrade removed, and
 a backend that accepted `h2c` would carry requests the proxy never saw, past
 every route's path and method rules.
 
+**A loop is refused with 508.** A backend can turn out to be the proxy itself,
+under any name that leads back to it, and a tenant chooses its own backends.
+Each request forwarded adds `postrust-proxy` to the `CDN-Loop` header
+([RFC 8586](https://www.rfc-editor.org/rfc/rfc8586)), and one that has been
+forwarded four times already goes no further. It is counted over every instance,
+so a loop through a load balancer ends too. A backend that is another domain on
+the same proxy still works. A route cannot add or remove the header. A server in
+the loop that drops it does hide the loop, so rate limits still matter.
+
 **`TCP_NODELAY` is set** on the accepted socket, the upgraded socket, and the
 pooled upstream connector. Without it Nagle batches small writes and adds
 latency to every small forwarded response.
@@ -345,15 +390,59 @@ file:
 DATABASE_URL=postgres://... postrust-proxy config.toml
 ```
 
-The tables are in `crates/postrust-proxy/migrations/`. Database entries are
-added to whatever the file declared, and **a name declared in both refuses to
-start** — upstream identity is derived from the name, so a duplicate would
-collide in the routing tables and one upstream would silently take the other's
-traffic.
+The tables are in `crates/postrust-proxy/migrations/`; apply all of them.
+Database entries are added to whatever the file declared, and **a name declared
+in both refuses to start** — upstream identity is derived from the name, so a
+duplicate would collide in the routing tables and one upstream would silently
+take the other's traffic.
 
 The trigger is `DATABASE_URL` being set, not `server.database_config` (which
 defaults to `true`): keying off the flag alone would make every file-configured
 proxy try to reach a database that is not there.
+
+### Live reload
+
+**A change in the database is applied without a restart**, normally within a
+second. It does not matter what wrote it — the admin API, the tenant API, or
+`psql` — or which of several proxies on one database it went through.
+
+- Triggers on the tables `NOTIFY` the channel `proxy_config_change`, which every
+  proxy listens on. A burst of changes is applied together.
+- The configuration is read again whenever the listening connection has had to be
+  replaced, and every `server.config_poll_interval_secs` (default 30) in any
+  case. Polling alone is what works through a transaction-pooling PgBouncer,
+  where `LISTEN` hears nothing.
+- The new configuration is read in one transaction, built and checked in full, and
+  then swapped in. A request is routed by the old one or the new one, never by
+  some of each.
+
+**What is under way finishes.** A request already forwarded gets its answer, and
+an open WebSocket stays open, even if its route has gone. That includes a
+suspended tenant's: suspension stops new requests at once, and ends no tunnel.
+
+**What has not changed keeps its state**: its place in the rotation, its backends'
+health, and its clients' rate-limit counts. Health checks start for an upstream
+that is added or changed and stop for one that is removed. A changed rate limit
+starts its clients on fresh counts.
+
+**What cannot be used is not applied**, and the log says why, once per problem.
+The operator's tables stand or fall together: a row that cannot be read, a name or
+id the config file has as well, or a CA file that is not there leaves the last
+good version of all of them serving. Each tenant is separate, so
+[a tenant's bad row](./saas-domains.md#applying-a-configuration-change) holds up
+only that tenant. If the database cannot be reached, everything goes on as it was.
+Only at start-up, with no earlier version to fall back on, is unusable operator
+configuration fatal.
+
+**What is in the file needs a restart**: its routes and upstreams, and all of
+`[server]`, `[tls]` and `[rate_limit]`.
+
+Earlier versions claimed a reload they did not have. A `ConfigReloader`,
+`server.watch_config_file` and a `POST /config/reload` that answered
+"Configuration reload requested" did nothing, and were removed. This is not that
+code brought back: `crates/postrust-proxy/tests/reload.rs` runs it against a real
+proxy and a real PostgreSQL, lost connection included. There is still no reload
+endpoint, because there is nothing for one to do.
 
 ## Admin API
 
@@ -365,6 +454,9 @@ Mutations write through to the database before touching the running config, and
 return `500` if they cannot. With `server.database_config = false` — an explicit
 "this proxy is configured from a file" — they change only the running config and
 last as long as the process.
+
+It manages the operator's configuration only. Tenants' routes and upstreams are
+served by the same proxy but are not listed here and cannot be edited here.
 
 ## Multi-tenant custom domains
 
@@ -402,12 +494,6 @@ Listed rather than left to be discovered:
   design question rather than a missing line.
 - **`tls.acme_directory`** (the old field) is not read either; use
   `tls.acme_directory_url`, or `acme_staging` for Let's Encrypt staging.
-
-**There is no configuration reload.** Changing the config needs a restart.
-`ConfigReloader`, `server.watch_config_file` and `POST /config/reload` used to
-suggest otherwise -- the endpoint answered "Configuration reload requested" and
-sent on a channel nobody read -- and all three are gone rather than left to be
-believed.
 
 ## Origins
 

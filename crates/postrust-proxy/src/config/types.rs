@@ -148,6 +148,27 @@ pub struct ServerConfig {
     /// hop appended to it.
     #[serde(default)]
     pub trust_forwarded_headers: bool,
+
+    /// Seconds between reads of the database configuration when nothing has
+    /// announced a change.
+    ///
+    /// The safety net behind LISTEN/NOTIFY, which is what normally applies a
+    /// change within a second: it catches a notification lost while the
+    /// listening connection was down, and it is the only mechanism where
+    /// LISTEN cannot work, such as through a transaction-pooling PgBouncer.
+    /// `0` is read as 1.
+    #[serde(default = "default_config_poll_interval_secs")]
+    pub config_poll_interval_secs: u64,
+
+    /// Let tenants' backends be at private addresses.
+    ///
+    /// Off by default: a tenant chooses its own backend address, and the proxy
+    /// sits on a network the tenant does not, so a backend at `10.0.0.5` or
+    /// `169.254.169.254` is the tenant reaching into the platform. The address
+    /// a name resolves to is what is checked, on every connection. Turn it on
+    /// only where every tenant is trusted with the proxy's own network.
+    #[serde(default)]
+    pub allow_private_tenant_backends: bool,
 }
 
 impl Default for ServerConfig {
@@ -169,6 +190,8 @@ impl Default for ServerConfig {
             tunnel_idle_timeout_secs: default_tunnel_idle_timeout_secs(),
             allowed_upgrade_protocols: default_allowed_upgrade_protocols(),
             trust_forwarded_headers: false,
+            config_poll_interval_secs: default_config_poll_interval_secs(),
+            allow_private_tenant_backends: false,
         }
     }
 }
@@ -280,7 +303,7 @@ impl Default for RateLimitDefaults {
 }
 
 /// A proxy route configuration.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     /// Route ID (database)
     pub id: Option<Uuid>,
@@ -328,10 +351,15 @@ pub struct Route {
     /// Route enabled
     #[serde(default = "default_true")]
     pub enabled: bool,
+
+    /// The tenant this route belongs to, for one loaded from the tenant
+    /// tables; `None` for the operator's own. Not something a file can set.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<Uuid>,
 }
 
 /// Route matching criteria.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouteMatch {
     /// Host pattern (supports wildcards)
     pub host: Option<String>,
@@ -358,10 +386,9 @@ pub struct RouteMatch {
 /// regex compilation on the hot path for each regex route a request was
 /// compared against.
 ///
-/// The cache is unbounded, which is safe because the keys come from the
-/// configuration: routes are loaded from a TOML file or the proxy's own tables,
-/// both of which an operator controls, and the set changes only when the
-/// configuration does.
+/// The keys come from the configuration, tenants' routes included, and a proxy
+/// that reloads sees many configurations in its life: [`retain_regexes`] drops
+/// the patterns no route uses any more.
 ///
 /// A pattern that does not compile is cached as `None`, so a typo costs one
 /// failed compilation rather than one per request.
@@ -395,6 +422,18 @@ fn compiled_regex(pattern: &str) -> Option<Regex> {
     compiled
 }
 
+/// Forget the compiled form of every pattern `routes` does not use.
+pub(crate) fn retain_regexes(routes: &[Route]) {
+    let used: std::collections::HashSet<&str> = routes
+        .iter()
+        .filter(|r| r.match_.path_type == PathMatchType::Regex)
+        .filter_map(|r| r.match_.path.as_deref())
+        .collect();
+    if let Ok(mut cache) = REGEX_CACHE.write() {
+        cache.retain(|pattern, _| used.contains(pattern.as_str()));
+    }
+}
+
 impl RouteMatch {
     /// Whether a request matches these criteria.
     ///
@@ -418,27 +457,33 @@ impl RouteMatch {
     /// Host, exactly or by a leading `*.` wildcard.
     ///
     /// `*` alone means any host, which is what an absent host also means.
-    fn host_matches(&self, host: &str) -> bool {
+    pub(crate) fn host_matches(&self, host: &str) -> bool {
         let Some(pattern) = self.host.as_deref() else {
             return true;
         };
-        let pattern = pattern.trim().to_ascii_lowercase();
-        let host = host.trim().to_ascii_lowercase();
+        // Compared in place: this runs for every route on every request, and a
+        // proxy with tenants has a great many routes.
+        let pattern = pattern.trim();
+        let host = host.trim();
 
-        if pattern == "*" || pattern.is_empty() {
-            return true;
-        }
-        if pattern == host {
+        if pattern == "*" || pattern.is_empty() || pattern.eq_ignore_ascii_case(host) {
             return true;
         }
         // `*.example.com` covers one label, not the apex and not two labels --
         // the same rule certificates use.
-        match pattern.strip_prefix("*.") {
-            Some(suffix) if !suffix.is_empty() => host
-                .strip_suffix(&format!(".{suffix}"))
-                .is_some_and(|label| !label.is_empty() && !label.contains('.')),
+        match (pattern.strip_prefix("*."), host.split_once('.')) {
+            (Some(suffix), Some((label, rest))) => {
+                !suffix.is_empty() && !label.is_empty() && rest.eq_ignore_ascii_case(suffix)
+            }
             _ => false,
         }
+    }
+
+    /// Whether this is limited to some host or hosts, rather than any.
+    pub(crate) fn names_a_host(&self) -> bool {
+        self.host
+            .as_deref()
+            .is_some_and(|host| !matches!(host.trim(), "" | "*"))
     }
 
     /// Path, by the declared [`PathMatchType`].
@@ -511,7 +556,7 @@ pub enum PathMatchType {
 }
 
 /// Per-route rate limiting.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RouteRateLimit {
     /// Requests per window
     pub requests: u32,
@@ -523,7 +568,7 @@ pub struct RouteRateLimit {
 }
 
 /// Rate limit key type.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateLimitKey {
     /// Rate limit by client IP
@@ -536,7 +581,7 @@ pub enum RateLimitKey {
 }
 
 /// An upstream (group of backend servers).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Upstream {
     /// Upstream ID (database)
     pub id: Option<Uuid>,
@@ -562,6 +607,11 @@ pub struct Upstream {
     /// Upstream enabled
     #[serde(default = "default_true")]
     pub enabled: bool,
+
+    /// The tenant this upstream belongs to, for one loaded from the tenant
+    /// tables; `None` for the operator's own. Not something a file can set.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<Uuid>,
 }
 
 impl Upstream {
@@ -608,7 +658,7 @@ pub enum LoadBalanceStrategy {
 }
 
 /// A backend server.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Backend {
     /// Backend ID (database)
     pub id: Option<Uuid>,
@@ -634,8 +684,53 @@ pub struct Backend {
     /// HTTP/2 is a per-hop protocol. Set `http_version = "h2c"` for a backend
     /// that speaks cleartext HTTP/2 with prior knowledge. There is no
     /// negotiation: h2c has no ALPN to fall back on, so this has to be declared.
+    ///
+    /// For an `https` backend it is what the proxy offers in ALPN: `http/1.1`,
+    /// or `h2` and nothing else, in which case a backend that does not select
+    /// it is refused rather than spoken to in another protocol.
     #[serde(default)]
     pub http_version: UpstreamHttpVersion,
+
+    /// How to verify the backend, for `scheme = "https"`.
+    #[serde(default)]
+    pub tls: BackendTls,
+
+    /// Connect only to public addresses, whatever the name resolves to.
+    ///
+    /// Set on every tenant's backend unless
+    /// [`ServerConfig::allow_private_tenant_backends`] says otherwise. Not
+    /// something a file can set.
+    #[serde(default, skip_deserializing)]
+    pub public_only: bool,
+}
+
+/// How an `https` backend's certificate is verified.
+///
+/// It always is. With nothing set, the certificate has to chain to a public
+/// root and cover the host in the backend's `address`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BackendTls {
+    /// PEM file of the certificate authorities to trust for this backend,
+    /// **instead of** the public roots.
+    ///
+    /// Instead of, not as well as: naming the CA that issues a backend's
+    /// certificate should not leave every public CA able to issue another.
+    /// An operator's setting only; a tenant's backend cannot carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+
+    /// The name to ask for in SNI and to require of the certificate, in place
+    /// of the host in `address`. For a backend addressed by IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
+impl BackendTls {
+    /// Whether nothing is set.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Which HTTP version to speak to an upstream.
@@ -646,13 +741,14 @@ pub enum UpstreamHttpVersion {
     #[default]
     #[serde(alias = "http1", alias = "http/1.1")]
     Http11,
-    /// Cleartext HTTP/2 with prior knowledge.
+    /// HTTP/2: cleartext with prior knowledge for an `http` backend, and
+    /// negotiated by ALPN for an `https` one.
     #[serde(alias = "http2", alias = "h2")]
     H2c,
 }
 
 /// Health check configuration.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct HealthCheckConfig {
     /// Health check enabled
@@ -744,6 +840,9 @@ fn default_http2_keepalive_timeout_secs() -> u64 {
 }
 fn default_tunnel_idle_timeout_secs() -> u64 {
     300
+}
+fn default_config_poll_interval_secs() -> u64 {
+    30
 }
 fn default_allowed_upgrade_protocols() -> Vec<String> {
     vec!["websocket".into()]

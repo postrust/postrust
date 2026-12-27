@@ -53,6 +53,13 @@ impl TokenBucket {
         }
     }
 
+    /// Whether this bucket enforces the limit `new(capacity, refill_rate)`
+    /// would.
+    pub(crate) fn enforces(&self, capacity: u64, refill_rate: f64) -> bool {
+        let other = Self::new(capacity, refill_rate);
+        self.capacity == other.capacity && self.refill_rate == other.refill_rate
+    }
+
     /// Try to consume a token.
     ///
     /// Returns `true` if a token was available and consumed, `false` otherwise.

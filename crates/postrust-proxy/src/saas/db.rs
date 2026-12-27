@@ -977,14 +977,15 @@ async fn insert_backend(
     req: &CreateBackendRequest,
 ) -> ProxyResult<DomainBackend> {
     let backend = sqlx::query_as::<_, DomainBackend>(
-        "INSERT INTO proxy_domain_backends (upstream_id, address, scheme, weight) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO proxy_domain_backends (upstream_id, address, scheme, weight, tls_server_name) \
+         VALUES ($1, $2, $3, $4, $5) \
          RETURNING *",
     )
     .bind(upstream_id)
     .bind(&req.address)
     .bind(&req.scheme)
     .bind(req.weight)
+    .bind(&req.tls_server_name)
     .fetch_one(&mut *conn)
     .await?;
     Ok(backend)
