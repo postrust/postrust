@@ -1081,6 +1081,16 @@ impl QueryBuilder {
                 "" => &plan.function.name,
                 alias => alias,
             };
+            // As over a table: one row for each combination of the plain columns.
+            let select = &tree.root.select;
+            if select.iter().any(|f| f.aggregate.is_some()) {
+                let plain = select.iter().filter(|f| f.aggregate.is_none());
+                for (i, field) in plain.enumerate() {
+                    frag.push(if i == 0 { " GROUP BY " } else { ", " });
+                    frag.push(&escape_ident(&field.field.name));
+                }
+            }
+
             for (i, term) in tree.root.order.iter().enumerate() {
                 frag.push(if i == 0 { " ORDER BY " } else { ", " });
                 let order = Self::build_order_term(term, rows).into_fragment();

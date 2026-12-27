@@ -2179,9 +2179,8 @@ struct CsvColumn {
 /// one is left alone; the casts are taken out here because the result of one
 /// may be such a type too.
 ///
-/// `None` where the columns are not known before the query runs: a function
-/// returning a `record`, or a composite type that is no table's. Those rows
-/// are written from their JSON.
+/// `None` where the columns are not known before the query runs, as with a
+/// function returning a `record`. Those rows are written from their JSON.
 fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
     let tree = match plan {
         DbActionPlan::Read(tree) => tree,

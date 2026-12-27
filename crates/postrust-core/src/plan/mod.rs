@@ -549,8 +549,12 @@ fn routine_output_table(
                     data_type: pg_type.clone(),
                     nominal_type: pg_type.clone(),
                     qualified_type: String::new(),
-                    foreign_type: false,
-                    domain_type: None,
+                    // Named with its schema, which need not be the caller's to use.
+                    foreign_type: pg_type.contains('.'),
+                    // Named as none, so that no data representation applies: a
+                    // field of a row type is written as it is, where a
+                    // column's is not.
+                    domain_type: Some(String::new()),
                     max_len: None,
                     default: None,
                     enum_values: Vec::new(),

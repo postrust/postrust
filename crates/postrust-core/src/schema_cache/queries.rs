@@ -981,7 +981,22 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
             -- parameters, and they are the only account of the result's shape
             -- -- there is no table to read it off. `proallargtypes` is a
             -- plain 1-indexed array and lines up with `proargnames`.
+            --
+            -- Any other row type names them itself. Those of a table the cache
+            -- holds are dropped once it is known which those are.
             COALESCE((
+                SELECT json_agg(
+                    json_build_object(
+                        'name', a.attname,
+                        'type', pg_catalog.format_type(a.atttypid, NULL)
+                    ) ORDER BY a.attnum
+                )
+                FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = row_type.typrelid
+                  AND row_type.typtype = 'c'
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+            ), (
                 SELECT json_agg(
                     json_build_object(
                         'name', COALESCE(p.proargnames[i], ''),
@@ -992,13 +1007,16 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
                     1, COALESCE(array_length(p.proallargtypes, 1), 0)) AS i
                 WHERE p.proargmodes[i] IN ('o', 't', 'b')
             ), '[]'::json) as out_params,
-            CASE
-                WHEN p.proretset THEN 'SETOF ' || pg_catalog.format_type(rt.base_type, NULL)
+            CASE WHEN p.proretset THEN 'SETOF ' ELSE '' END ||
+            CASE row_type.typtype
+                -- With its schema whatever the `search_path`: it is looked up
+                -- among the tables, and need not be of the function's schema.
+                WHEN 'c' THEN quote_ident(row_type_schema.nspname) || '.'
+                              || quote_ident(row_type.typname)
                 ELSE pg_catalog.format_type(rt.base_type, NULL)
             END as return_type,
             p.proretset as returns_set,
-            (SELECT t.typtype::text FROM pg_catalog.pg_type t WHERE t.oid = rt.base_type)
-                as ret_typtype,
+            row_type.typtype::text as ret_typtype,
             -- A domain named after a media type says the value already is
             -- that media type: `returns "image/png"` is a PNG, not a row to
             -- serialise. Only a single value can be one, so a set-returning
@@ -1023,6 +1041,8 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         JOIN resolved rt ON rt.oid = p.prorettype
+        JOIN pg_catalog.pg_type row_type ON row_type.oid = rt.base_type
+        JOIN pg_catalog.pg_namespace row_type_schema ON row_type_schema.oid = row_type.typnamespace
         WHERE n.nspname = ANY($1)
           AND p.prokind IN ('f', 'p')
           -- A parameter with no name cannot be given an argument by name, so

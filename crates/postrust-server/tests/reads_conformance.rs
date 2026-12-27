@@ -137,12 +137,62 @@ async fn schema() {
             "CREATE FUNCTION {s}.three_rows() RETURNS TABLE(n int, label text) LANGUAGE sql AS \
              $$ SELECT g, 'n' || g FROM generate_series(1, 3) g $$"
         ),
+        // And rows of a type that no table in the cache has.
+        format!("CREATE TYPE {s}.tagged AS (n int, tags text[], at timestamptz)"),
+        format!(
+            "CREATE FUNCTION {s}.tagged_rows() RETURNS SETOF {s}.tagged LANGUAGE sql AS \
+             $$ VALUES (1, '{{a,b}}'::text[], '2026-01-02Z'::timestamptz), \
+             (2, '{{c}}', '2025-01-02Z') $$"
+        ),
+        format!("CREATE TABLE {s}.\"Odd\" (n int, tags text[])"),
+        format!("INSERT INTO {s}.\"Odd\" VALUES (1, '{{a}}')"),
+        format!(
+            "CREATE FUNCTION {s}.odd_rows() RETURNS SETOF {s}.\"Odd\" LANGUAGE sql AS \
+             $$ SELECT * FROM {s}.\"Odd\" $$"
+        ),
+        format!("CREATE TABLE {s}.parts (n int, tags text[]) PARTITION BY RANGE (n)"),
+        format!("CREATE TABLE {s}.part PARTITION OF {s}.parts FOR VALUES FROM (0) TO (9)"),
+        format!("INSERT INTO {s}.parts VALUES (1, '{{p}}')"),
+        format!(
+            "CREATE FUNCTION {s}.part_rows() RETURNS SETOF {s}.part LANGUAGE sql AS \
+             $$ SELECT * FROM {s}.part $$"
+        ),
+        // One in a schema that is not exposed, one that no role of the API may
+        // read, and a type with fields of other types.
+        format!("DROP SCHEMA IF EXISTS {s}_hidden CASCADE"),
+        format!("CREATE SCHEMA {s}_hidden"),
+        format!("CREATE TABLE {s}_hidden.secrets (id int, tags text[])"),
+        format!("INSERT INTO {s}_hidden.secrets VALUES (1, '{{h}}'), (2, '{{i}}')"),
+        format!(
+            "CREATE FUNCTION {s}.hidden_rows() RETURNS SETOF {s}_hidden.secrets LANGUAGE sql \
+             SECURITY DEFINER AS $$ SELECT * FROM {s}_hidden.secrets $$"
+        ),
+        // Tables that could be taken for what a function returns: one with the
+        // name of a type in another schema, and one named as no type at all.
+        format!("CREATE TABLE {s}.secrets (other int)"),
+        format!("CREATE TABLE {s}.record (other int)"),
+        format!("CREATE TYPE {s}.shade AS ENUM ('light', 'dark')"),
+        format!(
+            "CREATE TYPE {s}.painted AS (id int, shade {s}.shade, color public.rc_color, \
+             span interval)"
+        ),
+        format!(
+            "CREATE FUNCTION {s}.painted_rows() RETURNS SETOF {s}.painted LANGUAGE sql AS \
+             $$ VALUES (1, 'dark'::{s}.shade, 255::public.rc_color, '1 day'::interval), \
+             (2, 'light', 1, '2 days') $$"
+        ),
         format!("CREATE FUNCTION {s}.answer() RETURNS int LANGUAGE sql AS $$ SELECT 42 $$"),
         format!(
             "CREATE FUNCTION {s}.all_todos() RETURNS SETOF {s}.todos LANGUAGE sql AS \
              $$ SELECT * FROM {s}.todos $$"
         ),
         format!("GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO web_anon"),
+        format!("CREATE TABLE {s}.locked (id int, tags text[])"),
+        format!("INSERT INTO {s}.locked VALUES (1, '{{l}}'), (2, '{{m}}')"),
+        format!(
+            "CREATE FUNCTION {s}.unlocked() RETURNS SETOF {s}.locked LANGUAGE sql \
+             SECURITY DEFINER AS $$ SELECT * FROM {s}.locked $$"
+        ),
         format!("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {s} TO web_anon"),
     ];
     for statement in statements {
@@ -439,10 +489,6 @@ async fn reads_match_postgrest() {
                     json!([{"stage": "todo", "count": 1}]),
                 ),
             ] {
-                // `build_call` writes no GROUP BY.
-                if rows.starts_with("/rpc") && query.contains("count") {
-                    continue;
-                }
                 let (status, body) = get(&router, compat, &format!("{rows}?{query}")).await;
                 assert_eq!(status, StatusCode::OK, "compat={compat} {body}");
                 assert_eq!(body, expected, "compat={compat} {rows}?{query}");
@@ -460,6 +506,63 @@ async fn reads_match_postgrest() {
                 StatusCode::BAD_REQUEST,
                 "compat={compat} {query} {body}"
             );
+        }
+        // The rows of any other row type are read as a table's. A field this server does not
+        // decode itself was null, and what was asked of the rows was ignored.
+        for (query, expected) in [
+            (
+                "select=n,tags&order=n",
+                json!([{"n": 1, "tags": ["a", "b"]}, {"n": 2, "tags": ["c"]}]),
+            ),
+            ("select=n&tags=cs.{c}", json!([{"n": 2}])),
+            ("select=n&tags=eq.{a,b}", json!([{"n": 1}])),
+            ("select=n&at=lt.2025-06-01T00:00:00Z", json!([{"n": 2}])),
+            (
+                "select=at,n.sum()&order=at&limit=1",
+                json!([{"at": "2025-01-02T00:00:00+00:00", "sum": 2}]),
+            ),
+        ] {
+            let path = format!("/rpc/tagged_rows?{query}");
+            let (status, body) = get(&router, compat, &path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(body, expected, "compat={compat} {path}");
+        }
+        let (status, _) = ask("/rpc/tagged_rows?select=nope").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "compat={compat}");
+        let (_, body) = ask("/rpc/odd_rows").await;
+        assert_eq!(body, json!([{"n": 1, "tags": ["a"]}]), "compat={compat}");
+        let (_, body) = ask("/rpc/part_rows").await;
+        assert_eq!(body, json!([{"n": 1, "tags": ["p"]}]), "compat={compat}");
+        for (path, expected) in [
+            (
+                "/rpc/hidden_rows?select=tags&id=eq.1",
+                json!([{"tags": ["h"]}]),
+            ),
+            (
+                "/rpc/unlocked?select=tags&id=eq.2",
+                json!([{"tags": ["m"]}]),
+            ),
+            (
+                "/rpc/painted_rows?select=id&shade=eq.dark",
+                json!([{"id": 1}]),
+            ),
+            (
+                "/rpc/painted_rows?select=id&span=gt.1 day",
+                json!([{"id": 2}]),
+            ),
+            (
+                "/rpc/painted_rows?select=id&order=shade",
+                json!([{"id": 2}, {"id": 1}]),
+            ),
+            // A field's domain is not written as a column's is.
+            (
+                "/rpc/painted_rows?select=color&color=eq.255",
+                json!([{"color": 255}]),
+            ),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(body, expected, "compat={compat} {path}");
         }
 
         // OUT parameters: one row.

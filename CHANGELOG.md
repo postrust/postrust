@@ -41,6 +41,15 @@ releases are described by their tags and the pull requests behind them.
   enum that was also selected, `select=*` included, sorted by its letters rather
   than in the enum's own order, and an array by its length first. With
   `select=id:name&order=id` the rows came ordered by name.
+- **A function's rows are read as a table's whatever row type it returns**: a
+  composite type, a table in a schema that is not exposed or that no role of the
+  API may use, a partition, or a table whose name takes quotes. A field of a type
+  this server does not decode itself, an array say, was null in them, and
+  `select`, filters and `order` were ignored.
+- **A field of a function's rows is written as its type writes it.** One of a
+  domain with a data representation was written by that, for `RETURNS TABLE`,
+  which PostgREST does for the columns of a table alone.
+- **The rows of a function can be aggregated** by its other columns.
 
 ## 5.0.0
 
