@@ -3,135 +3,36 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
-## postrust-proxy, unreleased
-
-The proxy applies changes in its database while it runs, speaks TLS to its
-backends, and serves the tenants in its database, which it never did before.
-Fields added to public types make this a major version of `postrust-proxy`.
-Nothing outside it changes.
-
-### Upgrading
-
-- **Apply the migrations before starting the new version**:
-  `20261227000001_proxy_live_reload.sql` adds columns it reads and the triggers it
-  listens to. The old version runs on the migrated tables. All of the crate's
-  migrations are needed wherever `DATABASE_URL` is set and
-  `server.database_config` is on, with tenants or without.
-- **Tenants' domains start being served.** Up to 2.1.0 the proxy did not read the
-  `proxy_domain_*` tables, though docs/saas-domains.md said it did at start-up. If
-  there are active tenants with verified, enabled domains in yours, look at them
-  first.
-- **A change to `proxy_routes`, `proxy_upstreams` or `proxy_upstream_backends`
-  takes effect at once**, where it used to wait for a restart. Make a change of
-  several rows in one transaction.
-- **An `https` backend that always answered 502 is now connected to**, with its
-  certificate verified. One with a private certificate needs `tls.ca_file`.
-- **Health checks use the protocol requests do.** A backend declared
-  `http_version = "h2c"` was checked over HTTP/1.1.
-- **Rust**: `Route` has a new field `tenant_id`; `Upstream` has `tenant_id`;
-  `Backend` has `tls` and `public_only`; `BackendRequest` has `tls`; and
-  `DomainBackend` and `CreateBackendRequest` have `tls_server_name`. Code that
-  builds one with a struct literal has to name them.
-
-### Added
-
-- **Live reload.** Routes, upstreams, backends, tenants and domains changed in the
-  database are applied without a restart and without dropping a request or a
-  WebSocket, by every proxy on that database, whoever wrote the row. It is driven
-  by `LISTEN`/`NOTIFY`, with a poll behind it every
-  `server.config_poll_interval_secs` (30). A configuration that cannot be used
-  leaves the last good one serving, and one tenant's bad row holds up only that
-  tenant. In Rust it is `reload::DatabaseReloader`. See
-  [proxy.md](docs/proxy.md#live-reload).
-- **TLS to backends.** `scheme = "https"` works for requests, WebSockets and health
-  checks. The certificate is always verified, against the public roots or a
-  backend's own `tls.ca_file`, and for its address or `tls.server_name`.
-  `http_version = "h2"` negotiates HTTP/2. A tenant's backend may set
-  `tls_server_name`; it cannot name a CA file. See
-  [proxy.md](docs/proxy.md#tls-to-a-backend).
-- **Tenants' domains are served**, while the tenant is active and the domain
-  enabled and verified. A tenant's backend is connected to only at a public
-  address, checked on every connection after the name is resolved, unless
-  `server.allow_private_tenant_backends` is set.
-
-### Fixed
-
-- **A request that comes back to the proxy is refused with 508** once it has been
-  forwarded four times, counted in the `CDN-Loop` header. A tenant whose backend
-  was its own domain could otherwise use up every connection with one request.
-- **A changed rate limit applies to clients already being counted.** Each kept the
-  limit it was first seen under for as long as it kept sending.
-
-## Unreleased
-
-Two settings for running Postrust as a service for others. Neither is on unless
-it is set.
-
-### Added
-
-- **`PGRST_DB_DIRECT_URI`, a second URI for what has to keep its connection.**
-  Behind a pooler in transaction mode, such as PgBouncer, a `LISTEN` is accepted
-  and hears nothing, so schema reloads never came, and subscriptions and event
-  triggers waited for a poll. With this set, those three listen on a small pool
-  of its own, and queries stay on `PGRST_DB_URI`. One that does not connect stops
-  the start. Plugins reach it with `AppState::session_pool`, and a
-  `postrust_events::Worker` run by itself is given it with `listen_on`. See
-  [configuration.md](docs/configuration.md#behind-a-connection-pooler).
-- **`PGRST_OUTBOUND_DENY_PRIVATE` refuses requests to addresses that are not
-  public**: loopback, private, link-local with the cloud's metadata service,
-  carrier-grade NAT, and the IPv6 forms of them. It covers event and cron
-  triggers, actions, remote schemas, the authentication webhook,
-  `validate_input`, JWKS URLs and the storage plugin's object store, and is
-  enforced on the address connected to, so a name that changes what it resolves
-  to does not get past it. `HTTP_PROXY` and its like are not used while it is on.
-  See [configuration.md](docs/configuration.md#outbound-requests), which also
-  says what it does not cover.
-- **`postrust_server::outbound::Client`**, for a plugin's own requests to be held
-  to that setting.
-
-## Unreleased
-
-### Fixed
-
-- **GraphQL compares a `numeric` with every digit it is given.** A number that
-  is not a 64-bit integer was sent as a double, so `{_eq: 20000000000000000002}`
-  matched every amount near it. **An update or a delete meant for one row could
-  change others**, within what the caller's role may write; a permission's
-  `filter` holding such a number passed rows it should have withheld; and a
-  `_by_pk` or a function argument could find nothing. It affected
-  `where`, keys, function arguments, permission filters and a stream's cursor,
-  for numbers with more digits than a double has, about 15. The same number
-  written as a string was exact, as was REST. 4.0.1 has the fault too.
-- **A `_stream` reads on when a row limit is below its `batch_size`.** With a
-  permission's `limit` or `PGRST_DB_MAX_ROWS` the smaller, each batch waited for
-  the next change or refresh, though there were rows left to send.
-
-## 5.0.0-alpha.1
+## 5.0.0
 
 A plugin API, and what was built on it: Hasura metadata read directly, event
 and cron triggers, actions, remote schemas, a storage plugin and an audit log.
 GraphQL moves much closer to Hasura -- `_stream` subscriptions, the allowlist,
 webhook authentication, Hasura's JWT configuration, `validate_input`, and
-roles granted privileges by column -- and it closes the security findings
-listed below, which affect every release up to 4.0.1.
+roles granted privileges by column. Two REST changes are by @thisismydesign: a
+CSV response holds PostgreSQL's own spelling of a value, and the root can serve
+PostgREST's OpenAPI document. Two settings are for running Postrust as a service
+for others: a direct URI beside a pooler, and a refusal to send requests to
+private addresses.
 
-**This is an alpha.** The plugin API (`postrust_server::Plugin`,
-`SchemaExtender`, `observe`) is new and not settled, and the plugin crates
-(`postrust-events`, `postrust-actions`, `postrust-remote-schema`,
-`postrust-storage`, `postrust-audit`, `postrust-hasura-metadata`) are not
-published to crates.io. Cargo does not select a prerelease unless asked for
-it by name, and the `latest` image tags stay on 4.0.1.
+It has everything in 4.0.2, and with it every security fix below. **Anyone on
+4.0.1 or earlier who serves GraphQL should take this release or 4.0.2.**
 
-It has everything in 4.0.1, and two REST changes by @thisismydesign: a CSV
-response holds PostgreSQL's own spelling of a value, and the root can serve
-PostgREST's OpenAPI document. `postrust-worker` and `postrust-proxy` are
-unchanged, at 1.4.1 and 2.1.0.
+**The plugin crates are not published to crates.io.** `postrust-events`,
+`postrust-actions`, `postrust-remote-schema`, `postrust-storage`,
+`postrust-audit` and `postrust-hasura-metadata` are built from this repository,
+at its tag, and are versioned on their own: semver does not cover them yet. The
+API they are written against, `postrust_server::Plugin`, is part of
+`postrust-server` and is covered by its semver.
+
+Released beside it: `postrust-proxy` 3.0.0, described below, and
+`postrust-worker` 2.0.0, which answers REST as this release does.
 
 ### Upgrading
 
-Try it beside a 4.x server rather than in its place. Ask for it by name:
-`postrust/postrust:5.0.0-alpha.1`, or `postrust-server = "=5.0.0-alpha.1"`.
-From 4.0.0, read 4.0.1's notes as well.
+From 4.x, change the tag or the version, after reading what applies to you
+here. From 4.0.1 or earlier, read the notes of the releases between as well.
+From 5.0.0-alpha.1, nothing has to change.
 
 **REST**
 
@@ -173,6 +74,11 @@ From 4.0.0, read 4.0.1's notes as well.
 - **Some refusals carry another `extensions.code`**, Hasura's. Check a client that
   switches on it.
 
+**Worker**
+
+- **`postrust-worker` is 2.0.0** for the REST changes above. No setting or binding
+  changes.
+
 **Tokens**
 
 - **A PEM block in `PGRST_JWT_SECRET` stops the server from starting.** Give the
@@ -188,6 +94,11 @@ From 4.0.0, read 4.0.1's notes as well.
 
 ### Security
 
+- **A null under `_cast` is refused, and an upsert does not reach a
+  `backend_only` update.** `{meta: {_cast: {String: null}}}` was read as no
+  condition, and a role whose update permission is for a backend alone could
+  still overwrite rows with an insert's `on_conflict`. Both are open in
+  5.0.0-alpha.1, and closed in 4.0.2.
 - **A null where a filter condition belongs is refused.** In a GraphQL
   `where`, a null in place of an expression -- `where: {owner: null}`,
   `{_not: null}`, a member of `_and` or `_or`, `{tasks_aggregate: null}`, or
@@ -269,6 +180,25 @@ From 4.0.0, read 4.0.1's notes as well.
 
 ### Added
 
+- **`PGRST_DB_DIRECT_URI`, a second URI for what has to keep its connection.**
+  Behind a pooler in transaction mode, such as PgBouncer, a `LISTEN` is accepted
+  and hears nothing, so schema reloads never came, and subscriptions and event
+  triggers waited for a poll. With this set, those three listen on a small pool
+  of its own, and queries stay on `PGRST_DB_URI`. One that does not connect stops
+  the start. Plugins reach it with `AppState::session_pool`, and a
+  `postrust_events::Worker` run by itself is given it with `listen_on`. See
+  [configuration.md](docs/configuration.md#behind-a-connection-pooler).
+- **`PGRST_OUTBOUND_DENY_PRIVATE` refuses requests to addresses that are not
+  public**: loopback, private, link-local with the cloud's metadata service,
+  carrier-grade NAT, and the IPv6 forms of them. It covers event and cron
+  triggers, actions, remote schemas, the authentication webhook,
+  `validate_input`, JWKS URLs and the storage plugin's object store, and is
+  enforced on the address connected to, so a name that changes what it resolves
+  to does not get past it. `HTTP_PROXY` and its like are not used while it is on.
+  See [configuration.md](docs/configuration.md#outbound-requests), which also
+  says what it does not cover.
+- **`postrust_server::outbound::Client`**, for a plugin's own requests to be held
+  to that setting.
 - **The OpenAPI document PostgREST serves at its root.** Swagger 2.0, one path
   per relation and function the caller's role may use, equal to PostgREST 16.1's
   as JSON on its own fixture schema. It names tables, columns and comments to
@@ -640,6 +570,18 @@ From 4.0.0, read 4.0.1's notes as well.
 
 ### Fixed
 
+- **GraphQL compares a `numeric` with every digit it is given.** A number that
+  is not a 64-bit integer was sent as a double, so `{_eq: 20000000000000000002}`
+  matched every amount near it. **An update or a delete meant for one row could
+  change others**, within what the caller's role may write; a permission's
+  `filter` holding such a number passed rows it should have withheld; and a
+  `_by_pk` or a function argument could find nothing. It affected
+  `where`, keys, function arguments, permission filters and a stream's cursor,
+  for numbers with more digits than a double has, about 15. The same number
+  written as a string was exact, as was REST. It is fixed in 4.0.2 too.
+- **A `_stream` reads on when a row limit is below its `batch_size`.** With a
+  permission's `limit` or `PGRST_DB_MAX_ROWS` the smaller, each batch waited for
+  the next change or refresh, though there were rows left to send.
 - **A function returning one value answers a CSV request in compatibility
   mode.** The body was empty. The column is `pgrst_scalar`, as in PostgREST.
 - **GraphQL: a `numeric` keeps every digit.** `_set: {budget:
@@ -732,6 +674,188 @@ From 4.0.0, read 4.0.1's notes as well.
   relationship naming a source other than `default`, and an event trigger
   with `columns` on an insert or a delete each stopped a plugin loading an
   export; the last now sends the whole row, as Hasura does.
+
+## 5.0.0-alpha.1
+
+The prerelease of 5.0.0. Its notes are 5.0.0's, without
+`PGRST_DB_DIRECT_URI`, `PGRST_OUTBOUND_DENY_PRIVATE`, and the first entry under
+Security and the first two under Fixed.
+
+## postrust-proxy 3.0.0
+
+The proxy applies changes in its database while it runs, speaks TLS to its
+backends, and serves the tenants in its database, which it never did before.
+Fields added to public types make this a major version of `postrust-proxy`.
+Nothing outside it changes.
+
+### Upgrading
+
+- **Apply the migrations before starting the new version**:
+  `20261227000001_proxy_live_reload.sql` adds columns it reads and the triggers it
+  listens to. The old version runs on the migrated tables. All of the crate's
+  migrations are needed wherever `DATABASE_URL` is set and
+  `server.database_config` is on, with tenants or without.
+- **Tenants' domains start being served.** Up to 2.1.0 the proxy did not read the
+  `proxy_domain_*` tables, though docs/saas-domains.md said it did at start-up. If
+  there are active tenants with verified, enabled domains in yours, look at them
+  first.
+- **A change to `proxy_routes`, `proxy_upstreams` or `proxy_upstream_backends`
+  takes effect at once**, where it used to wait for a restart. Make a change of
+  several rows in one transaction.
+- **An `https` backend that always answered 502 is now connected to**, with its
+  certificate verified. One with a private certificate needs `tls.ca_file`.
+- **Health checks use the protocol requests do.** A backend declared
+  `http_version = "h2c"` was checked over HTTP/1.1.
+- **Rust**: `Route` has a new field `tenant_id`; `Upstream` has `tenant_id`;
+  `Backend` has `tls` and `public_only`; `BackendRequest` has `tls`; and
+  `DomainBackend` and `CreateBackendRequest` have `tls_server_name`. Code that
+  builds one with a struct literal has to name them.
+
+### Added
+
+- **Live reload.** Routes, upstreams, backends, tenants and domains changed in the
+  database are applied without a restart and without dropping a request or a
+  WebSocket, by every proxy on that database, whoever wrote the row. It is driven
+  by `LISTEN`/`NOTIFY`, with a poll behind it every
+  `server.config_poll_interval_secs` (30). A configuration that cannot be used
+  leaves the last good one serving, and one tenant's bad row holds up only that
+  tenant. In Rust it is `reload::DatabaseReloader`. See
+  [proxy.md](docs/proxy.md#live-reload).
+- **TLS to backends.** `scheme = "https"` works for requests, WebSockets and health
+  checks. The certificate is always verified, against the public roots or a
+  backend's own `tls.ca_file`, and for its address or `tls.server_name`.
+  `http_version = "h2"` negotiates HTTP/2. A tenant's backend may set
+  `tls_server_name`; it cannot name a CA file. See
+  [proxy.md](docs/proxy.md#tls-to-a-backend).
+- **Tenants' domains are served**, while the tenant is active and the domain
+  enabled and verified. A tenant's backend is connected to only at a public
+  address, checked on every connection after the name is resolved, unless
+  `server.allow_private_tenant_backends` is set.
+
+### Fixed
+
+- **A request that comes back to the proxy is refused with 508** once it has been
+  forwarded four times, counted in the `CDN-Loop` header. A tenant whose backend
+  was its own domain could otherwise use up every connection with one request.
+- **A changed rate limit applies to clients already being counted.** Each kept the
+  limit it was first seen under for as long as it kept sending.
+
+## 4.0.2
+
+Security fixes, and two faults in how numbers reach PostgreSQL. **Anyone serving
+GraphQL should upgrade, and so should anyone whose `PGRST_JWT_SECRET` is a PEM
+block.** Each finding below affects 4.0.1 and earlier. A GraphQL delete or update
+whose `where` was a variable nobody set reached every row the role may write, one
+meant for a single `numeric` value could reach its neighbours, and a number could
+be stored as another.
+
+These are the fixes of 5.0.0 that apply to 4.x and matter most.
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a
+Worker built again takes the JWT fix with `cargo update`.
+
+### Upgrading
+
+Change the tag, or run `cargo update`. No Rust API is removed or changed. Then:
+
+- **Convert Hasura metadata again**, with this release's
+  `scripts/hasura-names.py`, if it uses `backend_only` on an update or a delete,
+  or a `session_argument` that is not called `hasura_session`. An earlier
+  converter left both out of the document, so upgrading the server alone does
+  not close those two. In a document written by hand, add
+  `"backend_only": true` to the permission, and
+  `"functions": {"schema.fn": {"session_argument": "claims"}}`.
+- **A `PGRST_JWT_SECRET` that is a PEM block stops the server from starting.**
+  Give the key as a JWK, or set `PGRST_JWT_JWKS_URL`. Anybody who had the public
+  key could sign tokens, so treat that server's past tokens as unproven.
+- **Set `allow_aggregations: true`** for a role that aggregates through a
+  relationship, a filter on one, or a function. Without it those fields are no
+  longer in the role's schema.
+- **A null inside a GraphQL `where` is an error** where an expression belongs:
+  `{owner: null}`, `{_not: null}`, `{_is_null: null}`, or a variable left unset
+  in one of those places. A client that sends one to mean "no filter" has to
+  leave the key out. The same null in a permission's `filter` or `check` makes
+  every request under that permission fail: look for one before upgrading.
+- **An insert that overwrites on conflict is refused** where the role's update
+  permission is `backend_only`, unless a backend asks.
+
+If rows may have been changed or deleted this way, look for `update_` and
+`delete_` mutations whose `where` was null, or held a null or an unset variable,
+or compared a `numeric` with a number of more than 15 digits. A fraction stored
+as a whole number is a very large one, such as 4617878467915022336 for 5.5.
+
+### Security
+
+- **A null where a filter condition belongs is refused.** In a GraphQL `where`,
+  a null in place of an expression was read as no condition: `{owner: null}`,
+  `{_not: null}`, a member of `_and` or `_or`, `{tasks_aggregate: null}`,
+  `{meta: {_cast: {String: null}}}`, or a variable nobody set in any of those
+  places. `{_is_null: null}` was read as `IS NOT NULL`. On an update or a delete,
+  no condition is every row the caller may write:
+  `delete_project(where: {owner: null})` deleted them all, and so did
+  `delete_project(where: $where)` with `$where` unset, for a role whose
+  permission has a filter. It stayed within what the caller's role could
+  already write. Each is now a `validation-failed` error, as in Hasura. A read
+  whose whole `where` is null is unchanged: it is a read with no `where`.
+- **A PEM block as the JWT secret is refused at start-up.** A PEM public key or
+  certificate in `PGRST_JWT_SECRET` -- the form Hasura's `key` takes -- was used
+  as an HS256 secret, so anyone holding the public key could sign a token the
+  server believed. It affected only servers configured that way.
+- **`backend_only` is read on an update and a delete permission.** It was read
+  on an insert alone, so a role's backend-only update or delete was open to any
+  caller speaking as that role, without the admin secret. An insert with
+  `on_conflict` that overwrites a row is an update, and is refused with it.
+- **A function's session argument is the server's, whatever it is called.**
+  Hasura's `session_argument` may name any `json` argument. Only one called
+  `hasura_session` was filled from the caller's session; any other was an
+  argument of the GraphQL field, so a client could write there the session the
+  function trusts and be answered as another user. The role's own row filter
+  still applied to what came back. The document now carries the name, the
+  converter writes it, and the argument is filled by the server and absent from
+  the schema.
+- **`allow_aggregations` is enforced on every route to an aggregate.** A role
+  without it on a table could still aggregate that table's rows through a
+  relationship's `<name>_aggregate` field, an aggregate predicate in `where`, or
+  the `<function>_aggregate` field of a function returning them; only the
+  table's own root was withheld. The aggregates covered only rows and columns
+  the role could already read. Ordering by a relationship's aggregate stays
+  available without it, as in Hasura.
+- **`_not` over nothing matches no row.** `{_not: {}}` was left out of the query
+  and `{_not: {_or: [{}]}}` matched every row, in a `where` and in a
+  permission's filter alike. Hasura matches none for either, and so does this
+  now. An `_or` with an empty member is still read more strictly than Hasura
+  outside a `_not`.
+- **A reserved session variable spelled with an underscore is dropped.** An
+  `x-hasura-admin_secret` header or claim was kept as a session variable
+  (holding whatever the caller sent, not the server's secret) and shown to SQL
+  as `x-hasura-admin-secret`.
+- **The computed field of a table a role cannot read is not a root field.** For
+  a role with no permission on the table, a function taking that table's row was
+  served as a query field whose argument is a row the client writes out. The
+  rows it returned were still filtered by the role's permission on their own
+  table.
+
+### Fixed
+
+- **GraphQL compares a `numeric` with every digit it is given.** A number that is
+  not a 64-bit integer was sent as a double, so `{_eq: 20000000000000000002}`
+  matched every amount near it. **An update or a delete meant for one row could
+  change others**, within what the caller's role may write; a permission's
+  `filter` holding such a number passed rows it should have withheld; and a
+  `_by_pk` or a function argument could find nothing. It affected numbers with
+  more digits than a double has, about 15, in `where`, keys, function arguments
+  and what is written. The same number written as a string was exact, as was
+  REST. A `_by_pk` or a write answers with every digit too, where a double would
+  lose some.
+- **A number sent after a number of another kind is the number stored.** The same
+  statement sent on one connection with a whole number and then a fraction --
+  `total: 5` and then `total: 5.5` in the same GraphQL mutation -- reused the
+  statement prepared for the first, and PostgreSQL read the second value's bytes
+  as the first one's type: 5.5 was stored as 4617878467915022336, and a filter
+  compared with a number nobody sent. Some such requests failed instead
+  ("insufficient data left in message"). It affected the server, not the Worker,
+  in the releases built on sqlx 0.9, from 3.0.0. A statement is now prepared once
+  for each set of types it is sent.
+
 ## 4.0.1
 
 Three REST fixes, all by @thisismydesign. **Anyone with a column whose name

@@ -866,6 +866,20 @@ impl NameOverrides {
         })
     }
 
+    /// The document as one role has it without a backend behind it: its
+    /// `backend_only` writes are not granted.
+    pub(crate) fn without_backend_only(&self, role: &str) -> Self {
+        let mut names = self.clone();
+        for table in names.tables.values_mut() {
+            if let Some(granted) = table.permissions.get_mut(role) {
+                granted.insert = granted.insert.take().filter(|p| !p.backend_only);
+                granted.update = granted.update.take().filter(|p| !p.backend_only);
+                granted.delete = granted.delete.take().filter(|p| !p.backend_only);
+            }
+        }
+        names
+    }
+
     /// Whether a role was granted this function by a function permission.
     ///
     /// Only asked of a function exposed as a mutation -- see [`FunctionNames`]

@@ -604,6 +604,51 @@ async fn a_backend_only_write_is_not_reached_through_another() {
     }
 }
 
+/// An insert that overwrites on conflict is an update, and a role that may
+/// insert does not reach an update that is a backend's alone that way.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_backend_only_update_is_not_reached_by_an_upsert() {
+    let server = Server::new(
+        "combined_backend_upsert",
+        "",
+        document(
+            json!({"select": {"columns": "*", "filter": {}}}),
+            json!({
+                "select": {"columns": "*", "filter": {}},
+                "insert": {"columns": "*", "check": {}},
+                "update": {"columns": "*", "filter": {}, "backend_only": true},
+            }),
+        ),
+    )
+    .await;
+    let upsert = |columns: &str| {
+        format!(
+            r#"mutation {{ insert_notes(objects: [{{id: 11, slug: "a", owner: 2, body: "z"}}],
+                 on_conflict: {{constraint: notes_slug_key, update_columns: [{columns}]}}) {{ affected_rows }} }}"#
+        )
+    };
+    let answer = server.ask(&upsert("body")).await;
+    assert!(refused(&answer), "{answer}");
+    // Leaving a row that is there alone is not an update.
+    let answer = server.ask(&upsert("")).await;
+    assert_eq!(
+        answer["data"]["insert_notes"]["affected_rows"], 0,
+        "{answer}"
+    );
+    let backend = [
+        ("x-hasura-admin-secret", ADMIN),
+        ("x-hasura-role", "user"),
+        ("x-hasura-user-id", "2"),
+        ("x-hasura-use-backend-only-permissions", "true"),
+    ];
+    let answer = server.post(&upsert("body"), &backend).await;
+    assert_eq!(
+        answer["data"]["insert_notes"]["affected_rows"], 1,
+        "{answer}"
+    );
+}
+
 /// The webhook is asked whatever the write is called, and with all of it.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]

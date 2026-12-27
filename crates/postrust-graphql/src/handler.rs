@@ -208,6 +208,14 @@ fn build_role_schemas(
             ));
             let mut role_config = config.clone();
             role_config.role = Some(role.to_string());
+            // The resolvers read the document again when they run, so what is
+            // a backend's alone is taken out of the copy this schema carries
+            // and not only out of its fields: an insert that overwrites on
+            // conflict asks the update permission, with no update field in
+            // sight.
+            if !backend {
+                role_config.names = config.names.without_backend_only(role);
+            }
 
             let generated = build_schema(&view, &role_config);
             // A live query mirrors this role's own query root and re-reads
@@ -449,6 +457,10 @@ impl GraphQLState {
         let mut view = crate::grants::cache_for_database(&tracked, &config.names);
         if let Some(role) = role {
             view = crate::role::cache_for_role(&view, &config.names, role, backend);
+            // See `build_role_schemas`.
+            if !backend {
+                config.names = config.names.without_backend_only(role);
+            }
         }
         let generated = build_schema(&view, &config);
         let subscription_fields = config
@@ -10008,6 +10020,8 @@ fn comparison_sql(
                     )))
                 }
             };
+            // A null here was no condition: see `expression`.
+            expression(comparisons, target)?;
             let serde_json::Value::Object(ops) = comparisons else {
                 continue;
             };
@@ -13390,6 +13404,7 @@ mod tests {
             serde_json::json!({"_or": [{"id": {"_eq": 1}}, null]}),
             serde_json::json!({"_not": 3}),
             serde_json::json!({"id": {"_is_null": null}}),
+            serde_json::json!({"id": {"_cast": {"String": null}}}),
         ] {
             let error = build_condition(&refused, &scope, &mut 1, &mut Vec::new(), &mut 0)
                 .expect_err(&refused.to_string());
