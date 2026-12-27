@@ -59,6 +59,7 @@ async fn setup(pool: &PgPool, test: &str) {
         "CREATE TABLE {schema}.defaults (id serial PRIMARY KEY, note text DEFAULT 'x')",
         "CREATE TABLE {schema}.documents (_id int PRIMARY KEY, _v text)",
         "CREATE FUNCTION {schema}.documents_from(_from int) RETURNS SETOF {schema}.documents LANGUAGE sql AS $$ SELECT * FROM {schema}.documents WHERE _id >= _from $$",
+        r#"CREATE TABLE {schema}.prices (id int PRIMARY KEY, v text, n int, "a$1" text, "a$2" text)"#,
         "CREATE FUNCTION {schema}.nothing() RETURNS void LANGUAGE sql AS $$ SELECT $$",
         "CREATE FUNCTION {schema}.numbers() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1, 3) $$",
         "GRANT ALL ON ALL TABLES IN SCHEMA {schema} TO web_anon",
@@ -354,6 +355,34 @@ async fn max_affected_strict_on_a_function_that_returns_one_value() {
     assert_eq!(lenient.status, StatusCode::NO_CONTENT, "{}", lenient.body);
     let set = send(&app, "POST", "/api/rpc/numbers", &strict, "{}").await;
     assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+}
+
+/// A `like` pattern and a name are written into the statement, and a `$1` in
+/// one was counted on like a placeholder: these reached the other row.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_value_or_a_name_that_looks_like_a_placeholder_is_left_alone() {
+    let pool = pool().await;
+    setup(&pool, "dollar").await;
+    let app = app(pool.clone(), "dollar").await;
+    let returning = [("Prefer", "return=representation")];
+
+    let two = r#"[{"id":1,"v":"costs $1","a$1":"x","a$2":"y"},
+                  {"id":2,"v":"costs $2","a$1":"y","a$2":"x"}]"#;
+    let created = send(&app, "POST", "/api/prices", &[], two).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // The new value is the first parameter here, and the filter on `id` below.
+    for filter in ["v=like.*$1", "a$1=eq.x"] {
+        let uri = format!("/api/prices?{filter}&select=id");
+        let updated = send(&app, "PATCH", &uri, &returning, r#"{"n":1}"#).await;
+        assert_eq!(updated.body, r#"[{"id":1}]"#, "PATCH {filter}");
+    }
+    let uri = "/api/prices?id=gt.0&v=like.*$1&select=id";
+    for method in ["GET", "DELETE"] {
+        let answer = send(&app, method, uri, &returning, "").await;
+        assert_eq!(answer.body, r#"[{"id":1}]"#, "{method}");
+    }
 }
 
 /// A filter on such a column was dropped without a word, so an update or a
