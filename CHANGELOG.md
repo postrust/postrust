@@ -89,6 +89,23 @@ it is set.
 - **`postrust_server::outbound::Client`**, for a plugin's own requests to be held
   to that setting.
 
+## Unreleased
+
+### Fixed
+
+- **GraphQL compares a `numeric` with every digit it is given.** A number that
+  is not a 64-bit integer was sent as a double, so `{_eq: 20000000000000000002}`
+  matched every amount near it. **An update or a delete meant for one row could
+  change others**, within what the caller's role may write; a permission's
+  `filter` holding such a number passed rows it should have withheld; and a
+  `_by_pk` or a function argument could find nothing. It affected
+  `where`, keys, function arguments, permission filters and a stream's cursor,
+  for numbers with more digits than a double has, about 15. The same number
+  written as a string was exact, as was REST. 4.0.1 has the fault too.
+- **A `_stream` reads on when a row limit is below its `batch_size`.** With a
+  permission's `limit` or `PGRST_DB_MAX_ROWS` the smaller, each batch waited for
+  the next change or refresh, though there were rows left to send.
+
 ## 5.0.0-alpha.1
 
 A plugin API, and what was built on it: Hasura metadata read directly, event
@@ -132,6 +149,16 @@ From 4.0.0, read 4.0.1's notes as well.
 - **Convert Hasura metadata again** with this release's converter. A document
   converted earlier lacks the name of a function's session argument, and with
   `PGRST_GRAPHQL_TRACKED_ONLY` it withholds functions it does not name.
+- **What converting again turns on.** `backend_only` on an update or a delete
+  permission is enforced: such a call needs `x-hasura-use-backend-only-permissions:
+  true` and the admin secret. `query_root_fields` and `subscription_root_fields`
+  are honoured, so a root field a role was not given in Hasura is gone from its
+  schema.
+- **A role's schema has only what its database role is granted**, with a
+  permission document or without. A table, a column or a mutation without the
+  grant is "not found in type" where it was "permission denied", and is missing
+  from introspection: generate client code as a role that has the grants. Reload
+  any schema cache you store; one from 4.x has no column privileges in it.
 - **Set `allow_aggregations: true`** for a role that aggregates through a
   relationship or a function; without it those fields are gone.
 - **A null compared with a column is refused**, so a variable a client forgets to

@@ -2801,6 +2801,7 @@ dependencies = [
  "axum",
  "chrono",
  "indexmap",
+ "jsonwebtoken 9.3.1",
  "opentelemetry",
  "opentelemetry_sdk",
  "postrust-auth",
@@ -2917,6 +2918,7 @@ dependencies = [
  "jsonwebtoken 9.3.1",
  "opentelemetry",
  "opentelemetry_sdk",
+ "postrust-actions",
  "postrust-auth",
  "postrust-core",
  "postrust-server",
@@ -2929,6 +2931,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tower 0.5.3",
  "tracing",
  "uuid",
 ]
