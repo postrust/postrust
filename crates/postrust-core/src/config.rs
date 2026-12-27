@@ -979,6 +979,16 @@ impl AppConfig {
         if let Ok(v) = get("PGRST_OPENAPI_ROOT") {
             config.openapi_root = env_bool("PGRST_OPENAPI_ROOT", &v)?;
         }
+        if let (true, Some(uri)) = (config.openapi_root, &config.openapi_server_proxy_uri) {
+            // Kept all the same: the admin UI's document can use a path.
+            let absolute = uri.parse::<http::Uri>();
+            if !absolute.is_ok_and(|uri| uri.scheme().is_some()) {
+                tracing::warn!(
+                    "PGRST_OPENAPI_SERVER_PROXY_URI={uri:?} is not an absolute URL: the OpenAPI \
+                     document at the root names the address listened on instead"
+                );
+            }
+        }
         if let Ok(v) = get("PGRST_OPENAPI_SECURITY_ACTIVE") {
             config.openapi_security_active = env_bool("PGRST_OPENAPI_SECURITY_ACTIVE", &v)?;
         }

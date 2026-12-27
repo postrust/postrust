@@ -683,8 +683,9 @@ first.
 **At the root of the REST API**: the document PostgREST serves there, Swagger
 2.0, describing every exposed relation and function. Tools written against
 PostgREST read this one. It names tables, columns, defaults and comments to
-anyone who asks, the anonymous role included, and lists every column of a table
-the role holds any privilege on. So it is served only with
+anyone who asks, the anonymous role included, and of a table the role holds any
+privilege on it lists each column that some role of the API may use. So it is
+served only with
 `PGRST_OPENAPI_ROOT=true`, in either mode; PostgREST serves it unless told not to.
 
 Switched on, it is the answer to `GET /` in
@@ -699,12 +700,18 @@ curl http://localhost:3000/api -H "Accept: application/openapi+json"
 
 `follow-privileges` lists what the role of the request may use, so two callers
 may get two documents; `ignore-privileges` lists what the API serves to any role
-it can switch to, whoever asks; `disabled` answers with 404 and `PGRST126`. Comments on the schema, relations, columns and
-functions become its titles, summaries and descriptions, as in
+it can switch to, whoever asks; `disabled` answers a `GET` with 404 and
+`PGRST126`. Comments on the schema, relations, columns and functions become its
+titles, summaries and descriptions, as in
 [PostgREST](https://postgrest.org/en/stable/references/api/openapi.html).
 
-It is made from the catalogue on every request. A relation or function appears
-once the schema cache has it, so reload the cache after a migration.
+`PGRST_OPENAPI_SERVER_PROXY_URI` is the address of the server, and has to be an
+absolute URL here. In default mode `/api` is added to its path.
+
+It is made from the catalogue on every request, which takes time and memory in
+proportion to the schema: several hundred megabytes for one of 5,000 tables. A
+relation, column or function appears once the schema cache has it, so reload the
+cache after a migration.
 
 **At `/admin/openapi.json`**, with the `admin-ui` feature: OpenAPI 3.0, for the
 server as a whole. `disabled` answers that path with 404 too. The other two both

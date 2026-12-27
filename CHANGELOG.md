@@ -3,6 +3,23 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **The OpenAPI document of a large schema takes less memory and time.** For
+  5,000 tables one request took 2.5 GB and 6 seconds; it takes 450 MB and one
+  second. The query also looked each column's domain up in a list of all of
+  them.
+- **A request's role needs no right to `information_schema` to get the
+  document.** It was refused, with `42501` in compatibility mode.
+- **The document has the columns the schema cache has.** One added since the
+  cache was loaded, or that no role may use, was listed, and refused when asked
+  for. PostgREST does list the latter. Of two foreign keys
+  on one column it names the one PostgREST does.
+- **A `PGRST_OPENAPI_SERVER_PROXY_URI` that is not an absolute URL is warned
+  about** at start-up. The document at the root cannot use it.
+
 ## 5.0.0
 
 A plugin API, and what was built on it: Hasura metadata read directly, event

@@ -1769,8 +1769,8 @@ async fn execute_plan<'s, S: State>(
             // Return appropriate metadata based on the info type
             let response_data = match info_plan {
                 InfoPlan::OpenApiSpec => {
-                    if let Some(answer) = describe_schema(state, api_request, auth).await? {
-                        return Ok(answer);
+                    if let Some(document) = describe_schema(state, api_request, auth).await? {
+                        return Ok((document, None));
                     }
                     // Return basic server info for root endpoint
                     serde_json::json!({
@@ -1813,11 +1813,11 @@ async fn execute_plan<'s, S: State>(
 /// the schema holds. Then it is any `GET` of the root in compatibility mode, as
 /// in PostgREST, and by default one that asks for it by its media type. The
 /// root otherwise answers with a few words about this server.
-async fn describe_schema<'s, S: State>(
-    state: &'s S,
+async fn describe_schema<S: State>(
+    state: &S,
     api_request: &ApiRequest,
     auth: &postrust_auth::AuthResult,
-) -> Result<Option<(QueryResult, Option<<S::Db as Db>::Tx<'s>>)>, postrust_core::Error> {
+) -> Result<Option<QueryResult>, postrust_core::Error> {
     use postrust_core::api_request::{Action, DbAction, MediaType};
 
     let config = state.config();
@@ -1872,17 +1872,23 @@ async fn describe_schema<'s, S: State>(
     }
     .instrument(span)
     .await?;
+    // Done with here, so that no connection waits for the document.
+    tx.commit()
+        .instrument(commit_span())
+        .await
+        .map_err(query_failed)?;
 
     let schema_cache = state.schema_cache().await;
     let document = described.document(config, &schema_cache, schema, state.base_path());
     let result = QueryResult {
         status: StatusCode::OK,
-        rows: vec![document],
-        singular: true,
-        media_type: Some(MediaType::OpenApi),
+        raw_body: Some((
+            MediaType::OpenApi.content_type().to_string(),
+            document.into_bytes(),
+        )),
         ..Default::default()
     };
-    Ok(Some((result, Some(tx))))
+    Ok(Some(result))
 }
 
 /// Begin a transaction and make it the caller's.
