@@ -96,6 +96,14 @@ async fn schema() {
              first_id int REFERENCES {s}.todos(id))"
         ),
         format!("INSERT INTO {s}.lists VALUES (1, 'one', 1), (2, 'two', 3)"),
+        // An enum whose order is not that of its letters.
+        format!("CREATE TYPE {s}.stage AS ENUM ('todo', 'done', 'archived')"),
+        format!("CREATE TABLE {s}.tasks (id int PRIMARY KEY, stage {s}.stage)"),
+        format!("INSERT INTO {s}.tasks VALUES (1, 'done'), (2, 'todo'), (3, 'archived')"),
+        format!(
+            "CREATE FUNCTION {s}.all_tasks() RETURNS SETOF {s}.tasks LANGUAGE sql AS \
+             $$ SELECT * FROM {s}.tasks $$"
+        ),
         // Arrays and JSON.
         format!("CREATE TABLE {s}.arrays (id int PRIMARY KEY, nums int[], data jsonb)"),
         format!(
@@ -152,6 +160,7 @@ async fn router(compat_mode: bool) -> Router {
     config.db_anon_role = Some("web_anon".to_string());
     config.db_pool_size = 2;
     config.compat_mode = compat_mode;
+    config.db_aggregates_enabled = true;
     Builder::new(config, Host::SERVER)
         .build()
         .await
@@ -408,6 +417,50 @@ async fn reads_match_postgrest() {
         assert_eq!(body, json!([{"n": 3, "label": "n3"}]), "compat={compat}");
         let (_, body) = ask("/rpc/three_rows?select=n::text&n=eq.2").await;
         assert_eq!(body, json!([{"n": "2"}]), "compat={compat}");
+
+        // Ordered by the column, whatever the answer has under its name: the
+        // enum rendered as JSON, or another column altogether.
+        for rows in ["/tasks", "/rpc/all_tasks"] {
+            for (query, expected) in [
+                (
+                    "select=stage&order=stage",
+                    json!([{"stage": "todo"}, {"stage": "done"}, {"stage": "archived"}]),
+                ),
+                (
+                    "order=stage.desc&limit=1",
+                    json!([{"id": 3, "stage": "archived"}]),
+                ),
+                (
+                    "select=id:stage&order=id",
+                    json!([{"id": "done"}, {"id": "todo"}, {"id": "archived"}]),
+                ),
+                (
+                    "select=stage,id.count()&order=stage&limit=1",
+                    json!([{"stage": "todo", "count": 1}]),
+                ),
+            ] {
+                // `build_call` writes no GROUP BY.
+                if rows.starts_with("/rpc") && query.contains("count") {
+                    continue;
+                }
+                let (status, body) = get(&router, compat, &format!("{rows}?{query}")).await;
+                assert_eq!(status, StatusCode::OK, "compat={compat} {body}");
+                assert_eq!(body, expected, "compat={compat} {rows}?{query}");
+            }
+        }
+
+        // A name that only the select gives is none to order by.
+        for query in [
+            "select=x:stage&order=x",
+            "select=total:id.count()&order=total",
+        ] {
+            let (status, body) = get(&router, compat, &format!("/tasks?{query}")).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "compat={compat} {query} {body}"
+            );
+        }
 
         // OUT parameters: one row.
         let (_, plain) = ask("/rpc/out_params").await;

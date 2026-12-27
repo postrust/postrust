@@ -58,8 +58,9 @@ impl QueryBuilder {
         //
         // A term naming an embedded resource is left for the caller: it orders
         // by a column of another table, which this query has no way to reach.
+        let rows = plan.from_alias.as_deref().unwrap_or(&plan.from.name);
         for term in plan.order.iter().filter(|t| t.relation.is_none()) {
-            let order = Self::build_order_term(term);
+            let order = Self::build_order_term(term, rows);
             builder = builder.order_by(order);
         }
 
@@ -609,14 +610,19 @@ impl QueryBuilder {
         Ok(frag)
     }
 
-    /// Build an ORDER BY term.
-    fn build_order_term(term: &CoercibleOrderTerm) -> OrderExpr {
+    /// Build an ORDER BY term over `rows`, the name the rows go by.
+    ///
+    /// A column is written with that name. On its own it would mean the column
+    /// of the *result*, where there is one of the same name, and what is
+    /// selected there need not sort alike: an enum that is rendered as JSON
+    /// sorts by its letters, and an alias is another column altogether.
+    fn build_order_term(term: &CoercibleOrderTerm, rows: &str) -> OrderExpr {
         // A computed field is a call, not a column, and ordering by its name
         // asks for a column the table does not have. Everything that reads a
         // field reference has to go through the same place, or the ones that
         // do not silently mean something else.
         let mut order = if term.field.json_path.is_empty() && term.field.computed.is_none() {
-            OrderExpr::new(&term.field.name)
+            OrderExpr::raw(Self::qualified_column_sql(Some(rows), &term.field))
         } else {
             let mut frag = SqlFragment::new();
             push_field_ref(&mut frag, &term.field);
@@ -1058,9 +1064,13 @@ impl QueryBuilder {
                 frag.append(expr);
             }
 
+            let rows = match tree.root.from.name.as_str() {
+                "" => &plan.function.name,
+                alias => alias,
+            };
             for (i, term) in tree.root.order.iter().enumerate() {
                 frag.push(if i == 0 { " ORDER BY " } else { ", " });
-                let order = Self::build_order_term(term).into_fragment();
+                let order = Self::build_order_term(term, rows).into_fragment();
                 frag.append(order);
             }
 
