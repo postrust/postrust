@@ -912,6 +912,7 @@ async fn execute_plan<'s, S: State>(
                             aggregate_cast: None,
                             cast: None,
                             alias: Some(PARENT_ROW_COLUMN.to_string()),
+                            native: false,
                         });
                 }
                 adjusted
@@ -2160,9 +2161,8 @@ struct CsvColumn {
 /// write out, and say which columns those are, in order.
 ///
 /// A column this process cannot decode is otherwise selected as JSON, whose
-/// text is not the value's. The builder does that by type, so a field without
-/// one is left alone; the casts are taken out here because the result of one
-/// may be such a type too.
+/// text is not the value's. The casts are taken out here, since [`write_as_text`]
+/// applies them.
 ///
 /// `None` where the columns are not known before the query runs: a function
 /// returning a `record`, or a composite type that is no table's. Those rows
@@ -2194,16 +2194,17 @@ fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
         return None;
     }
     let columns = select.iter_mut().filter_map(|field| {
-        field.field.ir_type.clear();
+        field.native = true;
         // What `Prefer: timezone` renders a `timestamptz` with. Its text is
         // in the session's zone too.
         if field.field.transform.as_deref() == Some("to_jsonb") {
             field.field.transform = None;
         }
-        // Inside an aggregate the cast is part of what is computed.
-        let cast = match field.aggregate {
-            Some(_) => None,
+        // Inside an aggregate the cast is part of what is computed. The one on
+        // its result is not.
+        let cast = match &field.aggregate {
             None => field.cast.take(),
+            Some(_) => field.aggregate_cast.take(),
         };
         // The wrapper that joins the embeds has dropped what is only for them.
         (!is_for_embeds(field)).then(|| CsvColumn {

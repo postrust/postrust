@@ -10,6 +10,8 @@ releases are described by their tags and the pull requests behind them.
 - **`order` takes a column, and no longer a name that only the `select` gives.**
   `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
   are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
+- **Rust**: `postrust_core::plan::CoercibleSelectField` has a new field,
+  `native`, which a struct literal has to name.
 
 ### Fixed
 
@@ -27,6 +29,12 @@ releases are described by their tags and the pull requests behind them.
   with every column of the table beside it.
 - **A media type that the schema renders is given the columns that were asked
   for.** Those selected to join an embed were passed on as well.
+- **A `time with time zone` is answered**, `"03:04:05+02"`. It was null.
+- **A `real` has its own digits**, `0.1` where it was `0.10000000149011612`, and
+  a `NaN` in one is `"NaN"` where it was null.
+- **`max`, `min`, `sum` and `avg` answer over an array, an enum, an `interval`
+  and `money`**, cast or not, and over a `real` with a `NaN` or an infinity in
+  it. They gave null.
 
 ## 5.0.0
 

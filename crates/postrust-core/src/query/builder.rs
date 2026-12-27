@@ -87,6 +87,21 @@ impl QueryBuilder {
             return Ok(frag);
         }
 
+        // An aggregate other than a count gives a value of the type it is over,
+        // or of one like it: the greatest array is an array, and a sum of
+        // `real`s a `real`. So it needs the rendering that type does.
+        let aggregate_as_json = match (&field.aggregate, &field.aggregate_cast, &field.cast) {
+            (None, ..) => false,
+            _ if field.native => false,
+            (Some(_), Some(cast), _) => !decodable_cast(cast),
+            (Some(crate::api_request::AggregateFunction::Count), None, _) => false,
+            (Some(_), None, Some(cast)) => !decodable_cast(cast),
+            (Some(_), None, None) => !decodable_type(&field.field.ir_type),
+        };
+        if aggregate_as_json {
+            frag.push("to_jsonb(");
+        }
+
         // Aggregate function
         if let Some(agg) = &field.aggregate {
             frag.push(agg.to_sql());
@@ -99,6 +114,9 @@ impl QueryBuilder {
             if let Some(cast) = &field.aggregate_cast {
                 frag.push("::");
                 frag.push(cast);
+            }
+            if aggregate_as_json {
+                frag.push(")");
             }
             frag.push(" AS ");
             frag.push(&escape_ident(&Self::output_name(field)));
@@ -119,7 +137,8 @@ impl QueryBuilder {
         // generic fallback would render it some other way instead. A `bytea`
         // with a base64 representation came out as `\x` and hex, which is
         // PostgreSQL's rendering of bytes and not the schema's.
-        let render_as_json = field.aggregate.is_none()
+        let render_as_json = !field.native
+            && field.aggregate.is_none()
             && field.cast.is_none()
             && field.field.transform.is_none()
             && field.field.json_path.is_empty()
@@ -140,7 +159,8 @@ impl QueryBuilder {
         // all, `oid_array_col::_int4` -- would come back null for the same
         // reason an unreadable column does, so the database renders the cast
         // value: `to_jsonb(col::_int4)`.
-        let cast_as_json = field.aggregate.is_none()
+        let cast_as_json = !field.native
+            && field.aggregate.is_none()
             && field
                 .cast
                 .as_deref()
@@ -191,6 +211,9 @@ impl QueryBuilder {
             if let Some(cast) = &field.aggregate_cast {
                 frag.push("::");
                 frag.push(cast);
+            }
+            if aggregate_as_json {
+                frag.push(")");
             }
             // An aggregate is an expression, so it needs a name.
             frag.push(" AS ");
@@ -1426,6 +1449,9 @@ fn json_path_alias(column: &str, path: &crate::api_request::JsonPath) -> String 
 /// to decode and the column comes back null, so it is rendered in the database
 /// instead. An empty type is a field with no column behind it, such as
 /// `count()`, and never reaches this.
+///
+/// `time with time zone` is one that fails, and `real` one that comes back with
+/// digits it does not have, read as the double that JSON's numbers are.
 fn decodable_type(data_type: &str) -> bool {
     matches!(
         data_type,
@@ -1434,7 +1460,6 @@ fn decodable_type(data_type: &str) -> bool {
             | "bigint"
             | "numeric"
             | "decimal"
-            | "real"
             | "double precision"
             | "boolean"
             | "text"
@@ -1444,7 +1469,6 @@ fn decodable_type(data_type: &str) -> bool {
             | "date"
             | "time"
             | "time without time zone"
-            | "time with time zone"
             | "timestamp"
             | "timestamp without time zone"
             | "timestamp with time zone"
@@ -1469,8 +1493,6 @@ fn decodable_cast(cast: &str) -> bool {
             | "int4"
             | "bigint"
             | "int8"
-            | "real"
-            | "float4"
             | "double precision"
             | "float8"
             | "numeric"
@@ -1488,7 +1510,6 @@ fn decodable_cast(cast: &str) -> bool {
             | "date"
             | "time"
             | "time without time zone"
-            | "time with time zone"
             | "timestamp"
             | "timestamp without time zone"
             | "timestamp with time zone"

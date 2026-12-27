@@ -104,6 +104,13 @@ async fn schema() {
             "CREATE FUNCTION {s}.all_tasks() RETURNS SETOF {s}.tasks LANGUAGE sql AS \
              $$ SELECT * FROM {s}.tasks $$"
         ),
+        // Types whose text only PostgreSQL writes as it should be.
+        format!("CREATE TABLE {s}.clocks (id int PRIMARY KEY, tz timetz, r real)"),
+        format!("INSERT INTO {s}.clocks VALUES (1, '03:04:05+02', 0.1), (2, NULL, 'NaN')"),
+        format!("CREATE TABLE {s}.rates (r real PRIMARY KEY, name text)"),
+        format!("CREATE TABLE {s}.rated (id int, r real REFERENCES {s}.rates)"),
+        format!("INSERT INTO {s}.rates VALUES (0.1, 'tenth')"),
+        format!("INSERT INTO {s}.rated VALUES (1, 0.1)"),
         // Arrays and JSON.
         format!("CREATE TABLE {s}.arrays (id int PRIMARY KEY, nums int[], data jsonb)"),
         format!(
@@ -461,6 +468,52 @@ async fn reads_match_postgrest() {
                 "compat={compat} {query} {body}"
             );
         }
+        // A `timetz` was null, and a `real` 0.10000000149011612.
+        let (_, body) = ask("/clocks?order=id").await;
+        assert_eq!(
+            body,
+            json!([{"id": 1, "tz": "03:04:05+02", "r": 0.1}, {"id": 2, "tz": null, "r": "NaN"}]),
+            "compat={compat}"
+        );
+        // So were they as the result of an aggregate, and an array still was.
+        let (status, body) =
+            ask("/clocks?select=tz.max(),s:r.min(),n:r.min()::float4&id=eq.1").await;
+        assert_eq!(status, StatusCode::OK, "compat={compat} {body}");
+        assert_eq!(
+            body,
+            json!([{"max": "03:04:05+02", "s": 0.1, "n": 0.1}]),
+            "compat={compat}"
+        );
+        for (query, expected) in [
+            ("select=count()::real", json!([{"count": 2}])),
+            (
+                "select=tz::timetz.max(),r::real.min()",
+                json!([{"max": "03:04:05+02", "min": 0.1}]),
+            ),
+            // In the order of the type, which for a `real` ends with NaN, and
+            // for JSON begins with what is text.
+            ("select=r&order=r", json!([{"r": 0.1}, {"r": "NaN"}])),
+            ("select=r&order=r.desc&limit=1", json!([{"r": "NaN"}])),
+        ] {
+            let (status, body) = get(&router, compat, &format!("/clocks?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {query} {body}");
+            assert_eq!(body, expected, "compat={compat} {query}");
+        }
+        let (_, body) = ask("/arrays?select=nums.max(),c:nums.count()").await;
+        assert_eq!(body, json!([{"max": [4, 5], "c": 3}]), "compat={compat}");
+        // An embed is joined on the value, and not on how it is rendered.
+        let (_, body) = ask("/rated?select=r,rates(*)").await;
+        assert_eq!(
+            body,
+            json!([{"r": 0.1, "rates": {"r": 0.1, "name": "tenth"}}]),
+            "compat={compat}"
+        );
+        let (_, body) = ask("/clocks?select=a:tz::timetz,b:r::float4&id=eq.1").await;
+        assert_eq!(
+            body,
+            json!([{"a": "03:04:05+02", "b": 0.1}]),
+            "compat={compat}"
+        );
 
         // OUT parameters: one row.
         let (_, plain) = ask("/rpc/out_params").await;

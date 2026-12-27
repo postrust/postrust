@@ -260,6 +260,7 @@ fn build_select_fields(items: &[SelectItem], table: &Table) -> Result<Vec<Coerci
                     aggregate_cast: aggregate_cast.clone(),
                     cast: cast.clone(),
                     alias: alias.clone(),
+                    native: false,
                 });
             }
             // Relations are handled separately
