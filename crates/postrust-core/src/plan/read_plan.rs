@@ -52,7 +52,10 @@ impl ReadPlan {
         // stored as. The cast it declared does the rendering, in the database,
         // which is also the only place that knows about it.
         for field in select.iter_mut() {
-            if field.field.transform.is_some() || field.aggregate.is_some() {
+            if field.field.transform.is_some()
+                || field.aggregate.is_some()
+                || is_join(&field.field.name, &field.alias)
+            {
                 continue;
             }
             let Some(column) = table.get_column(&field.field.name) else {
@@ -159,6 +162,12 @@ impl ReadPlan {
     }
 }
 
+/// Whether a column is selected for relationships to join on. It is left as it
+/// is, since how a value is rendered is not how it compares.
+fn is_join(column: &str, alias: &Option<String>) -> bool {
+    *alias == Some(crate::embed::join_name(column))
+}
+
 /// Build select fields from select items.
 fn build_select_fields(items: &[SelectItem], table: &Table) -> Result<Vec<CoercibleSelectField>> {
     if items.is_empty() {
@@ -214,19 +223,20 @@ fn build_select_fields(items: &[SelectItem], table: &Table) -> Result<Vec<Coerci
                         .filter(|c| !c.takes_arguments),
                 };
 
-                let pg_type = if field.name.is_empty() || legacy_count {
-                    String::new()
-                } else if let Some(computed) = computed {
-                    computed.data_type.clone()
-                } else {
-                    table
-                        .get_column(&field.name)
-                        .ok_or_else(|| {
-                            Error::ColumnNotFound(format!("{}.{}", table.name, field.name))
-                        })?
-                        .data_type
-                        .clone()
-                };
+                let pg_type =
+                    if field.name.is_empty() || legacy_count || is_join(&field.name, alias) {
+                        String::new()
+                    } else if let Some(computed) = computed {
+                        computed.data_type.clone()
+                    } else {
+                        table
+                            .get_column(&field.name)
+                            .ok_or_else(|| {
+                                Error::ColumnNotFound(format!("{}.{}", table.name, field.name))
+                            })?
+                            .data_type
+                            .clone()
+                    };
 
                 let (field, aggregate) = if legacy_count {
                     (

@@ -892,8 +892,10 @@ async fn execute_plan<'s, S: State>(
 
                 if let Some(tree) = tree {
                     // An empty select means every column; naming the row would
-                    // otherwise replace them rather than join them.
-                    if tree.root.select.is_empty() {
+                    // otherwise replace them rather than join them. One that
+                    // names embeds alone is not empty, though no column is left
+                    // of it here.
+                    if tree.root.select.is_empty() && api_request.query_params.select.is_empty() {
                         tree.root
                             .select
                             .push(postrust_core::plan::CoercibleSelectField::simple("*", ""));
@@ -989,6 +991,9 @@ async fn execute_plan<'s, S: State>(
                 && declared_media_type(db_plan, api_request).is_none()
                 && (!is_mutation(db_plan) || wants_representation(api_request));
             let mut db_plan = db_plan.clone();
+            if let (true, Some(tree)) = (selects_embeds(api_request), read_tree_mut(&mut db_plan)) {
+                one_of_each_name(&mut tree.root.select);
+            }
             let csv_columns = match as_csv {
                 true => native_columns(&mut db_plan),
                 false => None,
@@ -1144,9 +1149,17 @@ async fn execute_plan<'s, S: State>(
                     }
                 }
 
-                let mut projection = String::from("src.*");
+                // Without the columns that are only there for the embeds. A
+                // media handler that takes the table's row is given one of them.
+                let row_for_handler = matches!(&media_handler, Some((_, _, true, _)));
+                let mut projection = match read_tree(db_plan) {
+                    Some(tree) => projected_names(&tree.root.select, row_for_handler),
+                    None => String::from("src.*"),
+                };
                 for (field_name, expression) in &embed_level.expressions {
-                    projection.push_str(", ");
+                    if !projection.is_empty() {
+                        projection.push_str(", ");
+                    }
                     projection.push_str(expression);
                     projection.push_str(" AS ");
                     projection.push_str(&postrust_sql::escape_ident(field_name));
@@ -1522,33 +1535,7 @@ async fn execute_plan<'s, S: State>(
                 _ => None,
             };
 
-            // Drop columns that were only selected to join the embeds.
-            //
-            // Except where the embed answers to that very name: embedding
-            // through a column -- `?select=client_id(*)` -- keys the result by
-            // the column it joined on, and the embed is what the client asked
-            // for. Stripping by name would take it along with the column.
-            let embed_keys: std::collections::HashSet<&str> = embed_level
-                .expressions
-                .iter()
-                .map(|(key, _)| key.as_str())
-                .collect();
-
-            for column in added_join_columns
-                .iter()
-                .filter(|column| !embed_keys.contains(column.as_str()))
-            {
-                for row in json_rows.iter_mut() {
-                    if let Some(object) = row.as_object_mut() {
-                        object.remove(column);
-                    }
-                }
-            }
-
-            // A spread's columns belong to the object above it. This happens
-            // after the join columns are dropped, not before: a spread may
-            // legitimately produce a column of the same name as one added for
-            // joining, and dropping it afterwards would take the wrong one.
+            // A spread's columns belong to the object above it.
             let spread_columns: std::collections::HashMap<String, Vec<String>> =
                 embed_level.spread_columns.iter().cloned().collect();
             for row in json_rows.iter_mut() {
@@ -2164,8 +2151,6 @@ struct CsvColumn {
     name: String,
     /// The cast the request asked of it.
     cast: Option<String>,
-    /// Whether it is the whole row, taken for the embeds and not written.
-    is_row: bool,
     /// Whether it is [`postrust_core::query::INSERTED_COLUMN`], which is read
     /// by this process and not written.
     is_inserted: bool,
@@ -2199,7 +2184,6 @@ fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
             return Some(vec![CsvColumn {
                 name: call.function.name.clone(),
                 cast: None,
-                is_row: false,
                 is_inserted: false,
             }]);
         }
@@ -2209,7 +2193,7 @@ fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
     if select.is_empty() || select.iter().any(|field| field.field.name == "*") {
         return None;
     }
-    let columns = select.iter_mut().map(|field| {
+    let columns = select.iter_mut().filter_map(|field| {
         field.field.ir_type.clear();
         // What `Prefer: timezone` renders a `timestamptz` with. Its text is
         // in the session's zone too.
@@ -2221,12 +2205,12 @@ fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
             Some(_) => None,
             None => field.cast.take(),
         };
-        CsvColumn {
+        // The wrapper that joins the embeds has dropped what is only for them.
+        (!is_for_embeds(field)).then(|| CsvColumn {
             name: postrust_core::query::QueryBuilder::output_name(field),
             cast,
-            is_row: field.field.full_row,
             is_inserted: field.field.name == postrust_core::query::INSERTED_COLUMN,
-        }
+        })
     });
     Some(columns.collect())
 }
@@ -2254,9 +2238,6 @@ fn as_text(value: &str) -> String {
 fn write_as_text(sql: &str, columns: &[CsvColumn], embeds: &[(String, String)]) -> String {
     let mut projection = Vec::new();
     for (index, column) in columns.iter().enumerate() {
-        if column.is_row {
-            continue;
-        }
         let value = match &column.cast {
             _ if column.is_inserted => format!("c{index}"),
             Some(cast) => as_text(&format!("c{index}::{cast}")),
@@ -2272,14 +2253,82 @@ fn write_as_text(sql: &str, columns: &[CsvColumn], embeds: &[(String, String)]) 
     let names: Vec<String> = (0..columns.len() + embeds.len())
         .map(|index| format!("c{index}"))
         .collect();
+    // Embeds without a column may be all that was asked for.
+    let names = match names.is_empty() {
+        true => String::new(),
+        false => format!("({})", names.join(", ")),
+    };
 
     let (with_clause, inner) = split_leading_cte(sql);
     format!(
         "{with_clause}SELECT {} FROM (SELECT * FROM ({inner}) AS pgrst_rows OFFSET 0) \
-         AS pgrst_csv({})",
+         AS pgrst_csv{names}",
         projection.join(", "),
-        names.join(", ")
     )
+}
+
+/// Whether a column is selected for the embeds alone: one they are joined on, or
+/// the whole row, which a computed relationship takes.
+fn is_for_embeds(field: &postrust_core::plan::CoercibleSelectField) -> bool {
+    let joins = |alias: &String| *alias == postrust_core::embed::join_name(&field.field.name);
+    field.field.full_row
+        || field.field.name == PARENT_ROW_COLUMN
+        || field.alias.as_ref().is_some_and(joins)
+}
+
+/// The columns of the parent's query that were asked for, by name, for the
+/// wrapper that joins the embeds. `with_row` keeps the whole row as well.
+fn projected_names(select: &[postrust_core::plan::CoercibleSelectField], with_row: bool) -> String {
+    if select.iter().any(|field| field.field.name == "*") {
+        return "src.*".to_string();
+    }
+    let name = postrust_core::query::QueryBuilder::output_name;
+    let columns = select
+        .iter()
+        .filter(|field| !is_for_embeds(field) || (with_row && name(field) == PARENT_ROW_COLUMN))
+        .map(|field| format!("src.{}", postrust_sql::escape_ident(&name(field))));
+    columns.collect::<Vec<_>>().join(", ")
+}
+
+/// Leave one column of each name, in the place of the first and with the value
+/// of the last, which is what a JSON object keeps of them. Around an embed they
+/// are told apart by name, of which PostgreSQL reads 63 bytes.
+fn one_of_each_name(select: &mut Vec<postrust_core::plan::CoercibleSelectField>) {
+    let mut kept: Vec<(String, postrust_core::plan::CoercibleSelectField)> = Vec::new();
+    for field in std::mem::take(select) {
+        let name = postrust_core::query::QueryBuilder::output_name(&field);
+        let same = |other: &str| other.bytes().take(63).eq(name.bytes().take(63));
+        match kept.iter_mut().find(|(other, _)| same(other)) {
+            Some(first) => first.1 = field,
+            None => kept.push((name, field)),
+        }
+    }
+    select.extend(kept.into_iter().map(|(_, field)| field));
+}
+
+/// Whether the request embeds anything into its rows.
+fn selects_embeds(api_request: &ApiRequest) -> bool {
+    use postrust_core::api_request::SelectItem;
+    let select = &api_request.query_params.select;
+    select
+        .iter()
+        .any(|item| !matches!(item, SelectItem::Field { .. }))
+}
+
+/// The part of a plan that says which rows come back, and how.
+fn read_tree(plan: &DbActionPlan) -> Option<&postrust_core::plan::ReadPlanTree> {
+    match plan {
+        DbActionPlan::Read(tree) => Some(tree),
+        DbActionPlan::Call { read, .. } | DbActionPlan::MutateRead { read, .. } => read.as_ref(),
+    }
+}
+
+/// The same, to change it.
+fn read_tree_mut(plan: &mut DbActionPlan) -> Option<&mut postrust_core::plan::ReadPlanTree> {
+    match plan {
+        DbActionPlan::Read(tree) => Some(tree),
+        DbActionPlan::Call { read, .. } | DbActionPlan::MutateRead { read, .. } => read.as_mut(),
+    }
 }
 
 /// The table a read targets, if the request is a read.
@@ -2301,16 +2350,14 @@ fn read_target(
         // that table does.
         //
         // Which table that is was settled when the overload was chosen: a
-        // name may carry several signatures returning different things, and
-        // asking the cache again by name answers for whichever comes first.
-        // It also knows the answer for a return type this side cannot read
+        // name may carry several signatures returning different things. It
+        // also knows the answer for a return type this side cannot read
         // off the name at all, such as a domain over a table.
         Action::Db(DbAction::Routine { qi, .. }) => match db_plan {
             Some(DbActionPlan::Call { read, .. }) => {
                 read.as_ref().map(|tree| tree.root.from.clone())
             }
-            _ => schema_cache
-                .routine_returned_table(qi)
+            _ => postrust_core::plan::called_table(api_request, qi, schema_cache)
                 .map(|table| table.qualified_identifier()),
         },
         _ => None,
@@ -2821,32 +2868,9 @@ fn add_embed_join_columns(
         return Ok(Vec::new());
     }
 
-    // `*` already names every column, so no join column needs adding -- and
-    // adding one anyway selects it twice, which makes `src.*` ambiguous. The
-    // relations are still walked: a computed relationship needs the parent's
-    // row carried out, and `*` does not provide that.
-    let selects_everything = select
-        .iter()
-        .any(|item| matches!(item, SelectItem::Field { field, .. } if field.name == "*"));
-
-    // Only a column selected under its own name serves as a join key. An
-    // aliased one -- `myId:id` -- arrives in the result as `myId`, so the
-    // correlation would look for a column the inner query no longer has; the
-    // same goes for one that was cast or reached into with a JSON path.
-    let selected: std::collections::HashSet<String> = select
-        .iter()
-        .filter_map(|item| match item {
-            SelectItem::Field {
-                field,
-                aggregate: None,
-                cast: None,
-                alias: None,
-                ..
-            } if field.json_path.is_empty() => Some(field.name.clone()),
-            _ => None,
-        })
-        .collect();
-
+    // One is added whatever else is selected, under a name of its own. The
+    // client's column of that name may be another one renamed, or the same one
+    // cast or rendered as JSON; see `EmbedPlan::carried`.
     let mut added = Vec::new();
 
     for item in select.clone() {
@@ -2905,20 +2929,17 @@ fn add_embed_join_columns(
                 .collect(),
         };
 
-        if selects_everything {
-            continue;
-        }
-
         for column in join_columns {
-            if !selected.contains(&column) && !added.contains(&column) {
+            let name = postrust_core::embed::join_name(&column);
+            if !added.contains(&name) {
                 api_request.query_params.select.push(SelectItem::Field {
                     field: Field::simple(&column),
                     aggregate: None,
                     aggregate_cast: None,
                     cast: None,
-                    alias: None,
+                    alias: Some(name.clone()),
                 });
-                added.push(column);
+                added.push(name);
             }
         }
     }
@@ -3455,7 +3476,9 @@ fn build_embed_orders(
             });
         }
 
-        let plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?;
+        // Always over the query that carries them: a nested embed is ordered by
+        // `embed_order_sql`.
+        let plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?.carried();
 
         let child_alias = ctx.next_alias();
 
@@ -3718,7 +3741,11 @@ fn build_embed_expressions(
                     &parent_qi.schema,
                 )
             })?;
-        let plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?;
+        let mut plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?;
+        // At the top the parent is a query, and further down a table.
+        if path.is_empty() {
+            plan = plan.carried();
+        }
 
         // No row to pass: the caller said the parent's is not expressible
         // here, and a computed relationship is a function of it.

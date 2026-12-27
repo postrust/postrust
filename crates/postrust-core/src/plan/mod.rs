@@ -314,6 +314,17 @@ fn select_overload<'a>(
     }
 }
 
+/// The table whose rows the called function returns, by the overload that this
+/// request calls. `None` too where none is, which planning the call reports.
+pub fn called_table<'a>(
+    request: &ApiRequest,
+    qi: &QualifiedIdentifier,
+    schema_cache: &'a SchemaCache,
+) -> Option<&'a crate::schema_cache::Table> {
+    let routine = select_overload(schema_cache.get_routines(qi)?, request).ok()??;
+    schema_cache.returned_table(routine)
+}
+
 /// Whether a signature's parameters are exactly what the request supplied.
 ///
 /// Required parameters must all be given and optional ones may be; an argument

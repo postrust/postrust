@@ -1093,6 +1093,9 @@ impl QueryBuilder {
 /// `character varying(255)`, or the `ARRAY`/`USER-DEFINED` placeholders that
 /// `information_schema` reports) yields `None` and the value is bound
 /// uncast, preserving the previous behaviour.
+/// What the names of the columns that relationships join on begin with.
+pub const JOIN_PREFIX: &str = "pgrst_join_";
+
 /// The column that says whether a row was created or merged into.
 pub const INSERTED_COLUMN: &str = "pgrst_inserted";
 

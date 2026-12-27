@@ -17,6 +17,16 @@ releases are described by their tags and the pull requests behind them.
   enum that was also selected, `select=*` included, sorted by its letters rather
   than in the enum's own order, and an array by its length first. With
   `select=id:name&order=id` the rows came ordered by name.
+- **An embed is joined on the column itself**, not on what the answer has under
+  its name. `select=client_id:name,clients(*)` and `select=client_id::text,clients(*)`
+  failed, and so did an embed by a key that is an enum or has a data
+  representation of its own.
+- **An embed over a function is that of the overload which is called.** It was
+  looked up by the first of the name, and could be refused.
+- **A `select` of a computed relationship alone answers with it alone**, and not
+  with every column of the table beside it.
+- **A media type that the schema renders is given the columns that were asked
+  for.** Those selected to join an embed were passed on as well.
 
 ## 5.0.0
 
