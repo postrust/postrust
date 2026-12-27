@@ -864,3 +864,91 @@ async fn the_server_starts_only_with_an_outbox_it_can_use() {
     settled(&pool, name, &[("delivered", 1)]).await;
     assert_eq!(hook.received().len(), 1);
 }
+
+/// An address stops the start. A name fails the delivery, and the log of it
+/// says why without the address.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_webhook_at_a_private_address_is_refused_where_that_is_asked_for() {
+    let (schema, name) = ("events_private", "it-private");
+    let mut hook = Webhook::start(ok).await;
+    let mut config = AppConfig::default();
+    config.db_uri = database_url();
+    config.db_schemas = vec![schema.to_string()];
+    config.outbound_deny_private = true;
+    let start = |triggers: Vec<EventTrigger>, cron: Vec<CronTrigger>| {
+        let plugin = EventTriggers::new(triggers)
+            .unwrap()
+            .cron_triggers(cron)
+            .unwrap();
+        Builder::new(config.clone(), Host::SERVER)
+            .plugin(plugin)
+            .build()
+    };
+    let pool = admin().await;
+
+    let by_address = trigger(name, schema, vec![Operation::Insert], &hook);
+    install(&pool, schema, std::slice::from_ref(&by_address)).await;
+    let cron = CronTrigger::new("it-private-cron", "0 0 1 1 *", &hook.url);
+    for (triggers, cron) in [(vec![by_address], vec![]), (vec![], vec![cron])] {
+        let refused = match start(triggers, cron).await {
+            Ok(_) => panic!("it started"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(refused.contains("not a public one"), "{refused}");
+        assert!(refused.contains(name), "{refused}");
+    }
+
+    hook.url = hook.url.replace("127.0.0.1", "localhost");
+    let mut by_name = trigger(name, schema, vec![Operation::Insert], &hook);
+    by_name.retry_conf.num_retries = 0;
+    install(&pool, schema, std::slice::from_ref(&by_name)).await;
+    let _app = start(vec![by_name], vec![]).await.unwrap();
+    run(&pool, format!("INSERT INTO {schema}.orders VALUES (1)")).await;
+    settled(&pool, name, &[("dead", 1)]).await;
+    let (_, status, response) = attempts(&pool, name).await.remove(0);
+    assert_eq!(status, None);
+    assert!(response.contains("not a public one"), "{response}");
+    assert!(!response.contains("127.0.0.1"), "{response}");
+    assert_eq!(hook.received().len(), 0);
+}
+
+/// Through PgBouncer with `pool_mode = transaction`, which `POOLER_URL` names:
+/// an event is found at once with a direct URI, and by the poll without.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL, and POOLER_URL to test anything"]
+async fn an_event_is_found_at_once_past_a_pooler() {
+    let Ok(pooler) = std::env::var("POOLER_URL") else {
+        eprintln!("POOLER_URL is not set: nothing was tested");
+        return;
+    };
+    let schema = "events_pooled";
+    let pool = admin().await;
+    for (name, direct) in [
+        ("it-pooled", None),
+        ("it-pooled-direct", Some(database_url())),
+    ] {
+        let hook = Webhook::start(ok).await;
+        let trigger = trigger(name, schema, vec![Operation::Insert], &hook);
+        install(&pool, schema, std::slice::from_ref(&trigger)).await;
+        let mut config = AppConfig::default();
+        config.db_uri = pooler.clone();
+        config.db_schemas = vec![schema.to_string()];
+        config.db_prepared_statements = false;
+        let at_once = direct.is_some();
+        config.db_direct_uri = direct;
+        Builder::new(config, Host::SERVER)
+            .plugin(EventTriggers::new(vec![trigger]).unwrap())
+            .build()
+            .await
+            .unwrap();
+        // Past the look every loop takes when it starts. Five seconds until
+        // the next.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let inserted = Instant::now();
+        run(&pool, format!("INSERT INTO {schema}.orders VALUES (1)")).await;
+        settled(&pool, name, &[("delivered", 1)]).await;
+        let took = inserted.elapsed();
+        assert_eq!(took < Duration::from_secs(2), at_once, "{name}: {took:?}");
+    }
+}

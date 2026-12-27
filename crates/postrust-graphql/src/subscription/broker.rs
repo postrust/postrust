@@ -9,8 +9,7 @@ use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::broadcast;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
 use tracing::{debug, error, info};
 
 /// Default channel capacity for broadcast channels
@@ -26,6 +25,10 @@ pub struct PgNotification {
     /// Process ID that sent the notification
     pub process_id: u32,
 }
+
+/// Channels for a listener to add to those it has, and where to say how it
+/// went.
+type Added = (Vec<String>, oneshot::Sender<Result<(), sqlx::Error>>);
 
 /// Message broker that distributes PostgreSQL NOTIFY events to subscribers.
 pub struct NotifyBroker {
@@ -47,6 +50,11 @@ pub struct NotifyBroker {
     /// to arrive -- on a quiet table, never. Dropping the broker ends them
     /// the same way.
     stops: watch::Sender<u64>,
+    /// Whether every channel goes over one connection; see
+    /// [`NotifyBroker::with_one_connection`].
+    one_connection: bool,
+    /// The way to that connection's listener, once there is one.
+    listener: Mutex<Option<mpsc::Sender<Added>>>,
 }
 
 impl NotifyBroker {
@@ -64,6 +72,21 @@ impl NotifyBroker {
             running: Arc::new(RwLock::new(false)),
             listening: Arc::new(RwLock::new(HashSet::new())),
             stops: watch::channel(0).0,
+            one_connection: false,
+            listener: Mutex::new(None),
+        }
+    }
+
+    /// Create a broker that never holds more than one connection of `pool`:
+    /// channels added later are listened to on the connection there is.
+    ///
+    /// For a small pool that is there for listening. [`NotifyBroker::new`]
+    /// takes another connection each time channels are added, which a schema
+    /// that keeps growing would exhaust one with.
+    pub fn with_one_connection(pool: PgPool) -> Self {
+        Self {
+            one_connection: true,
+            ..Self::new(pool)
         }
     }
 
@@ -83,7 +106,8 @@ impl NotifyBroker {
     }
 
     /// Listen on whichever of `channels` the broker is not listening on yet,
-    /// over one new connection.
+    /// over one new connection, or the one there is for a broker made
+    /// [`with_one_connection`](Self::with_one_connection).
     ///
     /// The channels already listened to are left alone, so a subscriber on
     /// one of them misses nothing while channels are added. On an error none
@@ -108,6 +132,20 @@ impl NotifyBroker {
             }
         }
 
+        let mut current = self.listener.lock().await;
+        if let Some(listener) = current.as_ref() {
+            let (done, added) = oneshot::channel();
+            if listener.send((new.clone(), done)).await.is_ok() {
+                // No answer is a listener that is gone, and a new one is
+                // started below.
+                if let Ok(added) = added.await {
+                    added.map_err(BrokerError::Database)?;
+                    listening.extend(new);
+                    return Ok(());
+                }
+            }
+        }
+
         let mut listener = PgListener::connect_with(&self.pool)
             .await
             .map_err(BrokerError::Database)?;
@@ -119,6 +157,11 @@ impl NotifyBroker {
             info!("Listening on PostgreSQL channel: {}", channel);
         }
         listening.extend(new);
+        // Without `one_connection` the sender is dropped here, and the
+        // listener is never asked for more.
+        let (add, mut additions) = mpsc::channel::<Added>(1);
+        *current = self.one_connection.then_some(add);
+        drop(current);
         drop(listening);
 
         let channels = Arc::clone(&self.channels);
@@ -127,10 +170,18 @@ impl NotifyBroker {
 
         tokio::spawn(async move {
             loop {
-                let received = tokio::select! {
+                let (added, received) = tokio::select! {
+                    // A stop first, so that nothing is added to a listener
+                    // that is about to end.
+                    biased;
                     _ = stops.wait_for(|stops| *stops != started_under) => break,
-                    received = listener.try_recv() => received,
+                    Some(added) = additions.recv() => (Some(added), Ok(None)),
+                    received = listener.try_recv() => (None, received),
                 };
+                if let Some((channels, done)) = added {
+                    let _ = done.send(add_channels(&mut listener, channels).await);
+                    continue;
+                }
                 match received {
                     Ok(Some(notification)) => {
                         let pg_notification = PgNotification {
@@ -172,8 +223,13 @@ impl NotifyBroker {
     /// Stop the broker, and every connection it is listening on.
     pub async fn stop(&self) {
         *self.running.write().await = false;
-        self.listening.write().await.clear();
+        // Held to the end, so that a `listen` waiting for it starts a
+        // listener of its own rather than asking the one being stopped.
+        let mut listening = self.listening.write().await;
+        listening.clear();
+        *self.listener.lock().await = None;
         self.stops.send_modify(|stops| *stops += 1);
+        drop(listening);
         info!("Broker stop requested");
     }
 
@@ -251,6 +307,16 @@ impl NotifyBroker {
     pub async fn channel_count(&self) -> usize {
         self.channels.read().await.len()
     }
+}
+
+/// Listen on `channels` too. On an error those added so far stay, and asking
+/// again listens to them once more, which PostgreSQL takes as once.
+async fn add_channels(listener: &mut PgListener, channels: Vec<String>) -> Result<(), sqlx::Error> {
+    for channel in &channels {
+        listener.listen(channel).await?;
+        info!("Listening on PostgreSQL channel: {}", channel);
+    }
+    Ok(())
 }
 
 /// Errors that can occur in the broker.

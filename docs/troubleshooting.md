@@ -92,10 +92,26 @@ See [Database errors in their own words](./configuration.md#database-errors-in-t
 The table has no trigger, so changes are found by the periodic refresh, every 30
 seconds. See [PostgreSQL setup](./realtime.md#postgresql-setup).
 
+If the trigger is there, a pooler may be in the way: see the next section.
+
 ## Errors behind PgBouncer
 
 `prepared statement "..." does not exist` means the pooler is in transaction mode.
 Set `PGRST_DB_PREPARED_STATEMENTS=false`.
+
+In that mode notifications are lost without an error: `NOTIFY pgrst, 'reload
+schema'` does nothing, and subscriptions and event triggers are late. Set
+`PGRST_DB_DIRECT_URI` to a URI that reaches PostgreSQL itself. See
+[Behind a connection pooler](./configuration.md#behind-a-connection-pooler).
+
+`unsupported startup parameter: extra_float_digits` is PgBouncer's. Give it
+`ignore_startup_parameters = extra_float_digits`.
+
+## "the address is not a public one"
+
+`PGRST_OUTBOUND_DENY_PRIVATE` is on, and a webhook, an action, a remote schema or
+another configured URL leads to a private address. See
+[Outbound Requests](./configuration.md#outbound-requests).
 
 ## A write with tx=rollback was saved
 

@@ -1,30 +1,26 @@
 //! Requests this server makes to somebody else's.
 //!
-//! What is refused today: a URL that is not `http` or `https`, when the
-//! trigger is configured, and a redirect, which is answered as a failure
-//! rather than followed. Following one would let whoever runs the webhook
-//! point this server, headers included, at an address nobody configured.
+//! What is refused: a URL that is not `http` or `https`, when the trigger is
+//! configured, and a redirect, which is answered as a failure rather than
+//! followed. Following one would let whoever runs the webhook point this
+//! server, headers included, at an address nobody configured.
 //!
-//! # Hook point: SSRF address policy
+//! And an address that is not public, where `PGRST_OUTBOUND_DENY_PRIVATE` is
+//! set; [`postrust_server::outbound`] has how. It is off unless asked for: a
+//! trigger's webhook comes from the operator's configuration, and an internal
+//! one is a normal thing to configure. A one-off scheduled event's webhook
+//! comes from a request, though only an administrator's, and only on a server
+//! that was told to take them, with
+//! [`EventTriggers::scheduled_events`](crate::EventTriggers::scheduled_events).
 //!
-//! Not implemented: nothing here stops a webhook that names, or resolves to,
-//! a loopback, private or link-local address (a cloud metadata service, say).
-//! A trigger's webhook comes from the operator's configuration, and an internal
-//! one is a normal thing to configure, so a policy needs a setting before it
-//! can have a default. A one-off scheduled event's webhook comes from a
-//! request, though only an administrator's, and only on a server that was told
-//! to take them: with
-//! [`EventTriggers::scheduled_events`](crate::EventTriggers::scheduled_events)
-//! an administrator can have this server post to any address it can reach, and
-//! read the start of the answer. When one is added it takes both of these:
-//!
-//! - [`client`], through `reqwest::ClientBuilder::dns_resolver`: a resolver
-//!   that drops the addresses not allowed. It has to be there and not a lookup
-//!   made beforehand, because a name can resolve differently the second time.
-//! - [`parse_webhook`], for a host that is already an address: no resolver is
-//!   asked about one.
+//! A configured webhook that is itself such an address stops the server from
+//! starting. Everything else is found when something is delivered, and fails
+//! the attempt: a name, which can resolve differently each time, and what a
+//! transform or a one-off event says.
 
 use crate::config::ConfigError;
+use postrust_server::outbound::Client;
+pub(crate) use postrust_server::outbound::Error;
 use reqwest::Url;
 
 /// What this server is called in a request, unless a trigger's headers say
@@ -34,12 +30,9 @@ pub(crate) const AGENT: &str = concat!("postrust-events/", env!("CARGO_PKG_VERSI
 
 /// The client every delivery goes through. Timeouts are per trigger, so they
 /// are set on each request.
-pub(crate) fn client() -> Result<reqwest::Client, ConfigError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        // SSRF HOOK POINT: `.dns_resolver(...)`. See the module documentation.
-        .build()
-        .map_err(|e| ConfigError::HttpClient(describe(e)))
+pub(crate) fn client() -> Result<Client, ConfigError> {
+    Client::new(|| reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))
+        .map_err(|e| ConfigError::HttpClient(Error::from(e).describe()))
 }
 
 /// The URL of `trigger`'s webhook, with its templates filled in. The errors
@@ -63,22 +56,7 @@ pub(crate) fn parse_webhook(trigger: &str, webhook: &str) -> Result<Url, ConfigE
     if !matches!(url.scheme(), "http" | "https") {
         return Err(refused("the scheme is not http or https".to_string()));
     }
-    // SSRF HOOK POINT: `url.host()` as an address. See the module documentation.
     Ok(url)
-}
-
-/// What went wrong, with the causes reqwest keeps behind its own summary, and
-/// without the URL, which may hold a credential.
-pub(crate) fn describe(e: reqwest::Error) -> String {
-    let e = e.without_url();
-    let mut message = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
 }
 
 #[cfg(test)]

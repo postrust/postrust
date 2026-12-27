@@ -32,6 +32,7 @@ pub mod lenient_uri;
 pub mod observe;
 #[cfg(feature = "otel")]
 pub mod otel;
+pub mod outbound;
 pub mod plugin;
 pub mod state;
 pub mod telemetry;

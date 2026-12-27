@@ -215,7 +215,16 @@ impl Builder {
         // error, and is better reported before the database is connected to
         // than after. Made once, here, and handed to the state.
         let jwt = jwt_config(&self.config)?;
-        let mut app = assemble(self.config, self.host, nests, jwt, self.plugins.clone()).await?;
+        let direct = direct_options(&self.config)?;
+        let mut app = assemble(
+            self.config,
+            self.host,
+            nests,
+            jwt,
+            direct,
+            self.plugins.clone(),
+        )
+        .await?;
         // The plugins' layers inside the caller's: a layer given to
         // `Builder::layer` is the outermost, as it says it is.
         for plugin in &self.plugins {
@@ -248,6 +257,14 @@ pub const RESERVED_PREFIXES: &[&str] = &[
 
 /// Where the built-in custom router is mounted.
 const CUSTOM_PREFIX: &str = "/_";
+
+/// How many connections to `PGRST_DB_DIRECT_URI` there may be. The server holds
+/// one for schema reloads and one for subscriptions, each only where it is
+/// turned on, and event triggers hold a third. The rest is for plugins.
+const DIRECT_POOL_SIZE: u32 = 5;
+
+/// How long one of them that nobody uses is kept.
+const DIRECT_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The caller's routers, each under its prefix once the prefix is checked.
 type Nests = Vec<(String, Router<Arc<AppState>>)>;
@@ -369,6 +386,71 @@ fn jwt_config(config: &postrust_core::AppConfig) -> Result<postrust_auth::JwtCon
     crate::jwks::attach(jwt, config).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// How to connect to `PGRST_DB_DIRECT_URI`, if it is set.
+///
+/// The error repeats nothing of it, and not what the parser says either: that
+/// can quote a part, and a password with a `/` or a `?` in it is one of the
+/// ways to get here.
+fn direct_options(config: &postrust_core::AppConfig) -> Result<Option<PgConnectOptions>> {
+    let Some(uri) = &config.db_direct_uri else {
+        return Ok(None);
+    };
+    // sqlx takes any scheme.
+    let named = ["postgres://", "postgresql://"];
+    match uri.parse() {
+        Ok(options) if named.iter().any(|scheme| uri.starts_with(scheme)) => Ok(Some(options)),
+        _ => anyhow::bail!(
+            "PGRST_DB_DIRECT_URI is not a PostgreSQL connection URI \
+             (postgres://user:password@host:port/database, with special characters in the \
+             password percent-encoded). It is not repeated here, since it may hold a password"
+        ),
+    }
+}
+
+/// The pool for what needs a connection to itself.
+///
+/// Nothing is kept open in it: a connection is made when something listens,
+/// and closed soon after it stops. On a host with background work one is made
+/// first all the same, and closed, to find out now that the address is wrong
+/// rather than from notifications that never came.
+async fn connect_direct(
+    uri: &str,
+    options: PgConnectOptions,
+    config: &postrust_core::AppConfig,
+    host: Host,
+) -> Result<sqlx::PgPool> {
+    info!("Direct database connection: {}", mask_db_uri(uri));
+    let timeout = std::time::Duration::from_secs(config.db_pool_timeout);
+    if host.background_tasks {
+        use sqlx::Connection as _;
+        // Not through the pool, which tries a refused connection again until
+        // its timeout and then says only that it timed out.
+        let connecting = sqlx::PgConnection::connect_with(&options);
+        let why = match tokio::time::timeout(timeout, connecting).await {
+            Ok(Ok(connection)) => {
+                let _ = connection.close().await;
+                None
+            }
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some(format!("no answer within {timeout:?}")),
+        };
+        if let Some(why) = why {
+            anyhow::bail!(
+                "could not connect to PGRST_DB_DIRECT_URI ({}): {why}",
+                mask_db_uri(uri)
+            );
+        }
+    } else {
+        info!("PGRST_DB_DIRECT_URI is not used by the server itself: this host does not listen");
+    }
+    Ok(PgPoolOptions::new()
+        .max_connections(DIRECT_POOL_SIZE)
+        .min_connections(0)
+        .idle_timeout(DIRECT_IDLE)
+        .acquire_timeout(timeout)
+        .connect_lazy_with(options))
+}
+
 /// Everything [`Builder::build`] does once the caller's prefixes and the JWT
 /// configuration are checked.
 async fn assemble(
@@ -376,6 +458,7 @@ async fn assemble(
     host: Host,
     nests: Nests,
     jwt: postrust_auth::JwtConfig,
+    direct: Option<PgConnectOptions>,
     plugins: crate::plugin::Plugins,
 ) -> Result<App> {
     info!("Database: {}", mask_db_uri(&config.db_uri));
@@ -406,6 +489,15 @@ async fn assemble(
 
     info!("Connected to database");
 
+    let direct_pool = match (&config.db_direct_uri, direct) {
+        (Some(uri), Some(options)) => Some(connect_direct(uri, options, &config, host).await?),
+        _ => None,
+    };
+    if config.outbound_deny_private {
+        info!("Outbound requests are made to public addresses only");
+        crate::outbound::warn_of_proxies();
+    }
+
     // Load schema cache
     let schema_cache = postrust_core::SchemaCache::load_with_search_path(
         &pool,
@@ -419,7 +511,9 @@ async fn assemble(
     }
 
     // Create app state
-    let state = Arc::new(AppState::with_jwt(pool, schema_cache, config.clone(), jwt));
+    let mut state = AppState::with_jwt(pool, schema_cache, config.clone(), jwt);
+    state.direct_pool = direct_pool;
+    let state = Arc::new(state);
 
     // The pool and the token cache, for the metrics read when collected.
     #[cfg(feature = "otel")]
@@ -518,11 +612,17 @@ async fn assemble(
         // Create GraphQL state with subscriptions enabled
         let schema_cache_snapshot = state.schema_cache.read().await.clone();
         let schema_cache_arc = Arc::new(schema_cache_snapshot);
+        // Makes the input checks the metadata asks for, and so has a say in
+        // whether it can.
+        let validator = Arc::new(
+            crate::validate::HttpValidator::new(config.outbound_deny_private)
+                .map_err(|e| anyhow::anyhow!(e))?,
+        );
         // What Hasura keeps in metadata and a schema cannot carry: the names,
         // and what each role may do. Absent, every name is derived exactly as
         // before and there is no permission layer at all. Read again on every
         // reload; see `spawn_graphql_rebuilder`.
-        let graphql_names = load_graphql_names(&state.pool, true).await?;
+        let graphql_names = load_graphql_names(&state.pool, &validator, true).await?;
 
         // An enum table's members are rows, not schema, so they are read here
         // rather than reflected, and again each time the schema is rebuilt:
@@ -583,6 +683,7 @@ async fn assemble(
             graphql_config.clone(),
         ) {
             Ok(graphql_state) => {
+                let graphql_state = listening(graphql_state, &state);
                 // Initialize subscription broker
                 if !host.websockets {
                     info!("GraphQL subscriptions disabled: this host cannot hold a WebSocket");
@@ -636,6 +737,7 @@ async fn assemble(
                 state.clone(),
                 current.clone(),
                 graphql_config,
+                validator.clone(),
                 schema_reloads,
                 metadata_changed,
             );
@@ -703,9 +805,7 @@ async fn assemble(
                 },
                 config: Arc::new(state.config.clone()),
                 metadata_changes,
-                validator: Arc::new(
-                    crate::validate::HttpValidator::new().map_err(|e| anyhow::anyhow!(e))?,
-                ),
+                validator: validator.clone(),
                 auth_hook: crate::auth_hook::AuthHook::from_config(&config)
                     .map_err(|e| anyhow::anyhow!(e))?
                     .map(Arc::new),
@@ -1967,6 +2067,7 @@ async fn assemble(
 #[cfg(feature = "graphql")]
 async fn load_graphql_names(
     pool: &sqlx::PgPool,
+    validator: &crate::validate::HttpValidator,
     announce: bool,
 ) -> Result<postrust_graphql::names::NameOverrides> {
     let found = match graphql_metadata_document(pool, announce).await? {
@@ -1992,7 +2093,8 @@ async fn load_graphql_names(
             "{var}: {TRACKED_ONLY_VAR} is set and the document names no table, so nothing              would be served"
         );
     }
-    crate::validate::check_document(&names).map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
+    crate::validate::check_document(&names, validator)
+        .map_err(|e| anyhow::anyhow!("{var}: {e}"))?;
     if !announce {
         return Ok(names);
     }
@@ -2189,14 +2291,15 @@ fn spawn_schema_reloader(
 
     tokio::spawn(async move {
         loop {
-            let mut listener = match sqlx::postgres::PgListener::connect_with(&state.pool).await {
-                Ok(listener) => listener,
-                Err(e) => {
-                    error!("Schema reloader could not connect: {}; retrying", e);
-                    tokio::time::sleep(RETRY).await;
-                    continue;
-                }
-            };
+            let mut listener =
+                match sqlx::postgres::PgListener::connect_with(state.session_pool()).await {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        error!("Schema reloader could not connect: {}; retrying", e);
+                        tokio::time::sleep(RETRY).await;
+                        continue;
+                    }
+                };
 
             if let Err(e) = listener.listen(&channel).await {
                 error!("Schema reloader could not LISTEN on {}: {}", channel, e);
@@ -2240,6 +2343,18 @@ fn spawn_schema_reloader(
     });
 }
 
+/// `graphql` listening where `state` says to, rather than on its own pool.
+#[cfg(feature = "graphql")]
+fn listening(
+    graphql: postrust_graphql::handler::GraphQLState,
+    state: &AppState,
+) -> postrust_graphql::handler::GraphQLState {
+    match &state.direct_pool {
+        Some(pool) => graphql.listen_on(pool.clone()),
+        None => graphql,
+    }
+}
+
 /// Rebuild the GraphQL schema each time the REST schema cache is reloaded.
 ///
 /// The new state is built beside the old one and swapped in only once it is
@@ -2255,6 +2370,7 @@ fn spawn_graphql_rebuilder(
     state: Arc<AppState>,
     current: Arc<std::sync::RwLock<Option<Arc<postrust_graphql::handler::GraphQLState>>>>,
     mut config: postrust_graphql::schema::SchemaConfig,
+    validator: Arc<crate::validate::HttpValidator>,
     mut reloads: tokio::sync::watch::Receiver<u64>,
     metadata_changed: tokio::sync::watch::Sender<u64>,
 ) {
@@ -2273,7 +2389,7 @@ fn spawn_graphql_rebuilder(
             // a notification and not a restart. One that can no longer be
             // read, or that would now grant by saying nothing, is not a
             // reason to serve without it: the one in use stays in use.
-            match load_graphql_names(&state.pool, false).await {
+            match load_graphql_names(&state.pool, &validator, false).await {
                 Ok(names) => {
                     if names != config.names {
                         info!("GraphQL metadata changed and was read again");
@@ -2287,7 +2403,7 @@ fn spawn_graphql_rebuilder(
             }
             config.enum_values = read_enum_values(&state.pool, &cache, &config.names).await;
             let mut next = match GraphQLState::new(state.pool.clone(), cache, config.clone()) {
-                Ok(next) => next,
+                Ok(next) => listening(next, &state),
                 Err(e) => {
                     error!(
                         "GraphQL schema rebuild failed, keeping the previous one: {}",
@@ -2450,6 +2566,32 @@ mod tests {
             mask_db_uri("postgres://app:SECRET@db:5432/x"),
             "postgres://app@db:5432/x"
         );
+    }
+
+    /// Refused with what to look for, and without the URI, whose password is
+    /// often why it does not parse.
+    #[test]
+    fn a_direct_uri_that_cannot_be_used_is_refused_without_repeating_it() {
+        let with = |uri: Option<&str>| {
+            let mut config = postrust_core::AppConfig::default();
+            config.db_direct_uri = uri.map(str::to_string);
+            direct_options(&config)
+        };
+        assert!(with(None).unwrap().is_none());
+        for good in ["postgres://app:pw@db/x", "postgresql:///x?host=/tmp"] {
+            assert!(with(Some(good)).unwrap().is_some(), "{good}");
+        }
+        for bad in [
+            "SECRET",
+            "https://app:SECRET@db/x",
+            "postgres://app:SEC/RET@db:5432/x",
+            "postgres://app:pw@db:SECRET/x",
+            "postgres://app@db/x?sslmode=SECRET",
+        ] {
+            let error = with(Some(bad)).unwrap_err().to_string();
+            assert!(error.contains("PGRST_DB_DIRECT_URI"), "{error}");
+            assert!(!error.contains("SEC"), "{error}");
+        }
     }
 
     fn routes(prefixes: &[&str]) -> Vec<(String, Router<Arc<AppState>>)> {

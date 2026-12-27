@@ -612,6 +612,44 @@ async fn test_listen_adds_channels_without_doubling_existing_ones() {
     broker.stop().await;
 }
 
+/// However many times channels are added, and after a stop.
+#[tokio::test]
+#[ignore] // Requires running PostgreSQL database
+async fn test_a_broker_with_one_connection_holds_no_more_than_that() {
+    let admin = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&get_database_url())
+        .await
+        .expect("Failed to connect to database");
+    // With nothing to spare, a second connection would time out.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&get_database_url())
+        .await
+        .unwrap();
+    let broker = NotifyBroker::with_one_connection(pool);
+    broker.start(vec![unique_table_name()]).await.unwrap();
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let channel = unique_table_name();
+            broker.listen(vec![channel.clone()]).await.unwrap();
+            let mut subscribed = broker.subscribe_or_create(&channel).await;
+            sqlx::query("SELECT pg_notify($1, 'ping')")
+                .bind(&channel)
+                .execute(&admin)
+                .await
+                .unwrap();
+            let notification = timeout(Duration::from_secs(5), subscribed.next())
+                .await
+                .expect("Timeout waiting for notification")
+                .unwrap();
+            assert_eq!(notification.payload, "ping");
+        }
+        broker.stop().await;
+    }
+}
+
 #[tokio::test]
 #[ignore] // Requires running PostgreSQL database
 async fn test_a_rebuilt_state_keeps_the_broker_and_listens_on_new_tables() {

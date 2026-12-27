@@ -30,6 +30,9 @@ Subscriptions let an application:
 One connection to PostgreSQL is shared by every subscriber: the server listens
 on a channel per table and fans each notification out to whoever asked for it.
 
+That connection has to stay the same one, which a pooler in transaction mode does
+not give. See [Behind a connection pooler](#behind-a-connection-pooler).
+
 ## What a subscription is here
 
 **A subscription is a live query.** `subscription { orders(where: {status:
@@ -200,6 +203,23 @@ subscriber sees nothing from a mutation that failed.
 subscriptions has to be connected to the primary; one pointed at a read replica
 would be answered by the refresh alone.
 
+## Behind a connection pooler
+
+Through PgBouncer in transaction mode, a `LISTEN` is accepted and nothing ever
+arrives. Subscriptions still answer, from the periodic refresh, so what you see
+is a delay and not an error. Set `PGRST_DB_DIRECT_URI` (*new in 5.0*) to a URI
+that reaches PostgreSQL itself: the server listens on that, and runs its queries
+through the pooler as before.
+
+```bash
+PGRST_DB_URI="postgres://authenticator:pass@pgbouncer:6432/mydb"
+PGRST_DB_DIRECT_URI="postgres://authenticator:pass@postgres:5432/mydb"
+PGRST_DB_PREPARED_STATEMENTS=false
+```
+
+[configuration.md](./configuration.md#behind-a-connection-pooler) has what else
+uses it and what it costs.
+
 ## Client integration
 
 ### JavaScript/TypeScript
@@ -349,6 +369,11 @@ by hand:
 LISTEN postrust_public_orders;
 -- then, from another session, change a row
 ```
+
+**The trigger publishes, and the server still hears nothing.** If
+`PGRST_DB_URI` goes through a pooler in transaction mode, set
+`PGRST_DB_DIRECT_URI`. See
+[Behind a connection pooler](#behind-a-connection-pooler).
 
 **The server is not listening on the channel.** Channels are collected at
 startup from the tables in the exposed schemas. A table created since the

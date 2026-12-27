@@ -103,6 +103,8 @@ impl Socket {
     }
 
     /// Run a query or a mutation: its one answer, once it is complete.
+    // Not every test that includes this does.
+    #[allow(dead_code)]
     pub async fn run(&mut self, id: &str, payload: Value) -> Value {
         self.subscribe(id, payload).await;
         let mut answer = self.message().await;

@@ -11,6 +11,7 @@ use crate::metrics;
 use crate::outbound;
 use crate::payload::Event;
 use chrono::{DateTime, Utc};
+use postrust_server::outbound::Client;
 use serde_json::Value;
 use sqlx::postgres::PgListener;
 use sqlx::PgPool;
@@ -27,7 +28,9 @@ const RECONNECT: Duration = Duration::from_secs(5);
 /// Delivers events for a set of triggers. Cheap to clone.
 #[derive(Clone)]
 pub struct Worker {
-    client: reqwest::Client,
+    client: Client,
+    /// Where to listen, if not on the pool the events are in.
+    listen_pool: Option<PgPool>,
     queues: Vec<Arc<EventQueue>>,
 }
 
@@ -54,8 +57,35 @@ impl Worker {
             .collect::<Result<_, _>>()?;
         Ok(Worker {
             client: outbound::client()?,
+            listen_pool: None,
             queues,
         })
+    }
+
+    /// Listen for new events on a connection of `pool`, and not of the one
+    /// given to [`Self::run`].
+    ///
+    /// For a worker whose own pool goes through a pooler in transaction mode,
+    /// such as PgBouncer, where a `LISTEN` hears nothing and an event waits for
+    /// the next poll. The plugin does this where `PGRST_DB_DIRECT_URI` is set.
+    pub fn listen_on(mut self, pool: PgPool) -> Self {
+        self.listen_pool = Some(pool);
+        self
+    }
+
+    /// Whether to refuse webhooks at addresses that are not public. The plugin
+    /// goes by the application's `outbound_deny_private`; a worker without it
+    /// by the environment's `PGRST_OUTBOUND_DENY_PRIVATE`, unless told here.
+    pub fn deny_private(self, deny: bool) -> Self {
+        self.client.deny_private(deny);
+        self
+    }
+
+    /// Refuse a webhook whose host is an address deliveries may not go to.
+    pub(crate) fn check(&self) -> Result<(), ConfigError> {
+        self.queues
+            .iter()
+            .try_for_each(|queue| queue.target.check(&queue.name, &self.client))
     }
 
     /// Deliver events until the pool is closed or the future is dropped.
@@ -64,7 +94,8 @@ impl Worker {
     /// what a notification cannot carry: a retry that has come due, and events
     /// captured while this worker was not listening.
     ///
-    /// Holds one connection of `pool` for the listening. Dropping the future
+    /// Holds one connection for the listening, of `pool` unless
+    /// [`Self::listen_on`] said another. Dropping the future
     /// abandons the deliveries in flight; their events are delivered again
     /// once their leases run out.
     pub async fn run(self, pool: PgPool) {
@@ -88,7 +119,7 @@ impl Worker {
                 wake,
             ));
         }
-        listen(&pool, &wakes).await;
+        listen(self.listen_pool.as_ref().unwrap_or(&pool), &wakes).await;
     }
 }
 

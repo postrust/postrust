@@ -225,6 +225,9 @@ security policy reads. Two things a Lambda cannot do are left out:
   `LISTEN` for schema reloads would be asleep when the `NOTIFY` arrived. A new
   deployment, or a cold start, loads the schema afresh.
 
+For the same reason `PGRST_DB_DIRECT_URI` is not connected to there: it is for
+listening. It is checked for its form, and a plugin can use it.
+
 The schema cache is loaded once per sandbox, in the init phase, so a warm
 invocation does not pay for it and a database that cannot be reached fails the
 init -- which Lambda reports and retries -- rather than every request.

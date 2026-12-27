@@ -62,6 +62,33 @@ Nothing outside it changes.
 - **A changed rate limit applies to clients already being counted.** Each kept the
   limit it was first seen under for as long as it kept sending.
 
+## Unreleased
+
+Two settings for running Postrust as a service for others. Neither is on unless
+it is set.
+
+### Added
+
+- **`PGRST_DB_DIRECT_URI`, a second URI for what has to keep its connection.**
+  Behind a pooler in transaction mode, such as PgBouncer, a `LISTEN` is accepted
+  and hears nothing, so schema reloads never came, and subscriptions and event
+  triggers waited for a poll. With this set, those three listen on a small pool
+  of its own, and queries stay on `PGRST_DB_URI`. One that does not connect stops
+  the start. Plugins reach it with `AppState::session_pool`, and a
+  `postrust_events::Worker` run by itself is given it with `listen_on`. See
+  [configuration.md](docs/configuration.md#behind-a-connection-pooler).
+- **`PGRST_OUTBOUND_DENY_PRIVATE` refuses requests to addresses that are not
+  public**: loopback, private, link-local with the cloud's metadata service,
+  carrier-grade NAT, and the IPv6 forms of them. It covers event and cron
+  triggers, actions, remote schemas, the authentication webhook,
+  `validate_input`, JWKS URLs and the storage plugin's object store, and is
+  enforced on the address connected to, so a name that changes what it resolves
+  to does not get past it. `HTTP_PROXY` and its like are not used while it is on.
+  See [configuration.md](docs/configuration.md#outbound-requests), which also
+  says what it does not cover.
+- **`postrust_server::outbound::Client`**, for a plugin's own requests to be held
+  to that setting.
+
 ## 5.0.0-alpha.1
 
 A plugin API, and what was built on it: Hasura metadata read directly, event

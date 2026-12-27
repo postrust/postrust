@@ -21,26 +21,30 @@ use postrust_auth::jwks::{Fetch, FetchError, FetchResponse, FETCH_TIMEOUT, MAX_J
 use postrust_auth::{JwtConfig, JwtKeyError};
 use postrust_core::AppConfig;
 
-use crate::{AppState, Host};
+use crate::{outbound, AppState, Host};
 
 /// An HTTP client for fetching a JWKS.
 pub(crate) struct ReqwestFetch {
-    client: reqwest::Client,
+    client: outbound::Client,
     timeout: Duration,
     max_bytes: usize,
 }
 
 impl ReqwestFetch {
-    pub(crate) fn new() -> Result<Self, reqwest::Error> {
-        Self::with_limits(FETCH_TIMEOUT, MAX_JWKS_BYTES)
+    /// `deny_private` is `outbound_deny_private` of the configuration.
+    pub(crate) fn new(deny_private: bool) -> Result<Self, reqwest::Error> {
+        let fetch = Self::with_limits(FETCH_TIMEOUT, MAX_JWKS_BYTES)?;
+        fetch.client.deny_private(deny_private);
+        Ok(fetch)
     }
 
     fn with_limits(timeout: Duration, max_bytes: usize) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let client = outbound::Client::new(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
+        })?;
         Ok(Self {
             client,
             timeout,
@@ -75,16 +79,17 @@ impl Fetch for ReqwestFetch {
                 self.max_bytes
             ))
         };
-        let mut response = self
-            .client
-            .get(url)
-            .header(
-                reqwest::header::ACCEPT,
-                "application/jwk-set+json, application/json",
-            )
-            .send()
-            .await
-            .map_err(|e| FetchError::new(describe(&e, self.timeout)))?;
+        let request = self.client.requests().get(url).header(
+            reqwest::header::ACCEPT,
+            "application/jwk-set+json, application/json",
+        );
+        let mut response = self.client.send(request).await.map_err(|e| {
+            FetchError::new(match e {
+                e if e.is_refused() => e.describe(),
+                outbound::Error::Request(e) => describe(&e, self.timeout),
+                e => e.to_string(),
+            })
+        })?;
         let header = |name: reqwest::header::HeaderName| {
             response
                 .headers()
@@ -133,9 +138,17 @@ fn attach_one(jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, JwtKeyErr
     if jwt.jwks_url.is_none() && (hasura || config.jwt_jwks_url.is_none()) {
         return Ok(jwt);
     }
-    let fetch = ReqwestFetch::new().map_err(|e| {
+    let fetch = ReqwestFetch::new(config.outbound_deny_private).map_err(|e| {
         JwtKeyError::JwksUrl(format!("no HTTP client: {}", describe(&e, FETCH_TIMEOUT)))
     })?;
+    // A name is looked up at each fetch. An address will not become another.
+    let url = jwt.jwks_url.as_ref().or(config.jwt_jwks_url.as_ref());
+    if let Some(url) = url.and_then(|url| reqwest::Url::parse(url).ok()) {
+        fetch
+            .client
+            .check(&url)
+            .map_err(|e| JwtKeyError::JwksUrl(e.to_string()))?;
+    }
     let builder = match &jwt.jwks_url {
         Some(url) if hasura => Some(
             postrust_auth::Jwks::builder(url.as_str(), fetch)
@@ -228,7 +241,7 @@ mod tests {
                 ),
         )
         .await;
-        let fetch = ReqwestFetch::new().unwrap();
+        let fetch = ReqwestFetch::new(false).unwrap();
 
         let ok = fetch.get(&format!("{base}/jwks")).await.unwrap();
         assert_eq!(ok.status, 200);
@@ -262,7 +275,7 @@ mod tests {
             assert!(e.to_string().contains("larger than 1024"), "{path}: {e}");
         }
         // The real cap, on the server's own client.
-        let real = ReqwestFetch::new().unwrap();
+        let real = ReqwestFetch::new(false).unwrap();
         assert_eq!(real.max_bytes, MAX_JWKS_BYTES);
     }
 
@@ -295,5 +308,27 @@ mod tests {
         let jwks = jwt.jwks.expect("attached");
         assert!(!jwks.is_loaded());
         assert_eq!(jwks.status().refresh_interval.as_secs(), 300);
+    }
+
+    #[tokio::test]
+    async fn keys_at_a_private_address_are_refused_where_that_is_asked_for() {
+        let base = serve(Router::new().route("/jwks", get(|| async { "{\"keys\":[]}" }))).await;
+        let by_name = base.replace("127.0.0.1", "localhost");
+        assert_ne!(base, by_name);
+        let url = format!("{by_name}/jwks");
+        assert!(ReqwestFetch::new(false).unwrap().get(&url).await.is_ok());
+        let refused = ReqwestFetch::new(true).unwrap().get(&url).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("not a public one"), "{refused}");
+        assert!(!refused.contains("127.0.0.1"), "{refused}");
+
+        // An address stops the start.
+        let mut config = AppConfig::default();
+        config.outbound_deny_private = true;
+        config.jwt_jwks_url = Some(format!("{base}/jwks"));
+        let refused = attach(JwtConfig::default(), &config).unwrap_err();
+        assert!(refused.to_string().contains("not a public one"));
+        config.jwt_jwks_url = Some("https://idp.example/jwks".into());
+        assert!(attach(JwtConfig::default(), &config).is_ok());
     }
 }

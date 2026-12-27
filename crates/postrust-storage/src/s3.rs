@@ -7,6 +7,7 @@
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use postrust_server::outbound::{Client, Error};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::Duration;
@@ -99,7 +100,7 @@ pub struct S3 {
     endpoint: Option<Url>,
     public_endpoint: Option<Url>,
     path_style: Option<bool>,
-    client: reqwest::Client,
+    client: Client,
 }
 
 impl fmt::Debug for S3 {
@@ -133,14 +134,15 @@ impl S3 {
                 "the access key or its secret for the object store is empty".into(),
             ));
         }
-        let client = reqwest::Client::builder()
-            // The store answers for itself. A redirect would take a signed
-            // request somewhere the operator did not name.
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|e| InvalidS3(format!("no HTTP client: {e}")))?;
+        let client = Client::new(|| {
+            reqwest::Client::builder()
+                // The store answers for itself. A redirect would take a signed
+                // request somewhere the operator did not name.
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(TIMEOUT)
+        })
+        .map_err(|e| InvalidS3(format!("no HTTP client: {e}")))?;
         Ok(S3 {
             bucket,
             region: "us-east-1".into(),
@@ -233,6 +235,21 @@ impl S3 {
     pub fn path_style(mut self, path_style: bool) -> Self {
         self.path_style = Some(path_style);
         self
+    }
+
+    /// Whether to refuse a store at an address that is not public, and an
+    /// error if this one's endpoint is one. The plugin goes by the
+    /// application's setting; until it does, or without it, the environment's
+    /// `PGRST_OUTBOUND_DENY_PRIVATE` holds.
+    pub(crate) fn deny_private(&self, deny: bool) -> Result<(), InvalidS3> {
+        self.client.deny_private(deny);
+        match &self.endpoint {
+            Some(url) => self
+                .client
+                .check(url)
+                .map_err(|e| InvalidS3(format!("the object store's endpoint: {e}"))),
+            None => Ok(()),
+        }
     }
 
     fn is_path_style(&self) -> bool {
@@ -423,7 +440,10 @@ impl S3 {
         match response.status().as_u16() {
             200 => {
                 // Until it is read to its end, the copy may not be over.
-                let _ = response.bytes().await.map_err(S3Error::transport)?;
+                let _ = response
+                    .bytes()
+                    .await
+                    .map_err(|e| S3Error::transport(e.into()))?;
                 Ok(true)
             }
             404 | 412 => Ok(false),
@@ -438,14 +458,14 @@ impl S3 {
             "DELETE" => reqwest::Method::DELETE,
             _ => reqwest::Method::HEAD,
         };
-        let mut request = self.client.request(method, url);
+        let mut request = self.client.requests().request(method, url);
         for (name, value) in &signed.headers {
             request = request.header(*name, value);
         }
         if signed.method == "PUT" {
             request = request.body("").timeout(COPY_TIMEOUT);
         }
-        request.send().await.map_err(S3Error::transport)
+        self.client.send(request).await.map_err(S3Error::transport)
     }
 }
 
@@ -489,7 +509,7 @@ pub(crate) struct Head {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum S3Error {
     #[error("the object store could not be asked: {0}")]
-    Transport(reqwest::Error),
+    Transport(String),
     #[error("the object store answered {0} with {1}")]
     Status(&'static str, u16),
     #[error("the object store answered {0} without a size or an etag")]
@@ -497,8 +517,8 @@ pub(crate) enum S3Error {
 }
 
 impl S3Error {
-    fn transport(error: reqwest::Error) -> Self {
-        S3Error::Transport(error.without_url())
+    fn transport(error: Error) -> Self {
+        S3Error::Transport(error.describe())
     }
 }
 
@@ -730,5 +750,30 @@ mod tests {
 
         let error = from(&[("S3_ACCESS_KEY", "own")]).unwrap_err();
         assert_eq!(error.to_string(), "S3_SECRET_KEY is not set");
+    }
+
+    /// By address when the server starts, and by name when it is asked.
+    #[tokio::test]
+    async fn a_store_at_a_private_address_is_refused_where_that_is_asked_for() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let s3 = example()
+            .endpoint(&format!("http://127.0.0.1:{port}"))
+            .unwrap();
+        assert_eq!(s3.deny_private(false), Ok(()));
+        assert!(s3.deny_private(true).is_err());
+
+        let s3 = example()
+            .endpoint(&format!("http://localhost:{port}"))
+            .unwrap();
+        // The clone the routes were given, before the setting was known.
+        let given = s3.clone();
+        assert_eq!(s3.deny_private(true), Ok(()));
+        let error = given.head("k").await.unwrap_err().to_string();
+        assert!(error.contains("not a public one"), "{error}");
+        assert!(!error.contains("127.0.0.1") && !error.contains("X-Amz"));
+        let connected = tokio::time::timeout(Duration::from_millis(100), listener.accept());
+        assert!(connected.await.is_err(), "it was connected to");
     }
 }

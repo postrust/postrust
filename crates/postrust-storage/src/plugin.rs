@@ -169,6 +169,8 @@ impl Plugin for Storage {
     fn init<'a>(&'a self, ctx: &'a PluginContext) -> Init<'a> {
         Box::pin(async move {
             self.check().map_err(anyhow::Error::msg)?;
+            self.s3
+                .deny_private(ctx.state.config.outbound_deny_private)?;
             preflight::check(&ctx.state).await
         })
     }
