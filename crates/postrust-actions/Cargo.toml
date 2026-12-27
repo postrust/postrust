@@ -53,6 +53,8 @@ postrust-core.workspace = true
 pretty_assertions.workspace = true
 axum.workspace = true
 tower.workspace = true
+# Tokens for callers that are not an administrator: tests/reached.rs.
+jsonwebtoken.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [[test]]

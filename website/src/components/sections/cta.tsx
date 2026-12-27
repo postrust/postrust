@@ -55,6 +55,17 @@ export const CTASection = component$(() => {
             </a>
           </div>
 
+          <p class="mb-12 text-neutral-300">
+            Rather not run it yourself?{" "}
+            <a
+              href="https://postrust.com/"
+              class="font-medium text-white underline"
+            >
+              Postrust Cloud
+            </a>{" "}
+            is planned, and has a waitlist.
+          </p>
+
           {/* Community Links */}
           <div class="flex flex-wrap items-center justify-center gap-8">
             <a

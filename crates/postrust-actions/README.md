@@ -389,7 +389,7 @@ What the handler of a synchronous action does is not part of the database transa
 
 - **Where requests go** is your configuration. No part of a query reaches the URL unless a `url` template puts it there. A template that does not use `$base_url` can name any host, as in Hasura, and the configured headers go with the request, so write the host out. One that uses `$base_url` has to come to a URL at the handler's scheme, host and port, or the action fails -- stricter than Hasura, where `{{$base_url}}{{$body.input.path}}` has a client lengthen the host's name. Put what a client sent through `escapeUri`.
 - **What a template can see** is the payload, the handler's URL and the answer: not the configured headers, the client's, or the environment. What it makes of the session or the answer goes where it says. The admin secret is in none of it.
-- A URL that points to a private address is accepted, since an internal service is a normal thing to configure.
+- A URL that points to a private address is accepted, since an internal service is a normal thing to configure. Set `PGRST_OUTBOUND_DENY_PRIVATE=true` to refuse it, and the same for what a `url` template makes.
 - **What a handler may believe**: `session_variables`, if it knows the request is from here. One that anyone else can reach needs a secret to tell them apart, as a configured header.
 - **At rest**: see [what is stored](#what-is-stored) for an asynchronous action.
 - **Logs**: an error never holds the URL, a header's value, or a value a template had. The log has the first 1 KiB of an answer that could not be used at all (a 5xx, or no JSON), which may have something of your users in it.

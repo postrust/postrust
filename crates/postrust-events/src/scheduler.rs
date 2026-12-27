@@ -31,6 +31,7 @@ use crate::outbound;
 use crate::payload::Occurrence;
 use crate::schedule::{self, too_late, CronTrigger, Schedule, ScheduledEvent, ONE_OFF};
 use chrono::{DateTime, TimeDelta, Utc};
+use postrust_server::outbound::Client;
 use serde_json::{json, Value};
 use sqlx::{PgExecutor, PgPool};
 use std::collections::BTreeSet;
@@ -59,7 +60,7 @@ const LOCK: i32 = 0x5072_7363;
 /// Runs the cron triggers and one-off events. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Scheduler {
-    client: reqwest::Client,
+    client: Client,
     cron: Vec<Arc<CronQueue>>,
     one_off: Option<Arc<OneOffQueue>>,
 }
@@ -100,6 +101,19 @@ impl Scheduler {
             cron,
             one_off: one_off.map(|variables| Arc::new(OneOffQueue { variables })),
         })
+    }
+
+    /// Whether to refuse webhooks at addresses that are not public.
+    pub(crate) fn deny_private(&self, deny: bool) {
+        self.client.deny_private(deny);
+    }
+
+    /// Refuse a cron trigger whose webhook's host is an address deliveries may
+    /// not go to.
+    pub(crate) fn check(&self) -> Result<(), ConfigError> {
+        self.cron
+            .iter()
+            .try_for_each(|queue| queue.target.check(&queue.trigger.name, &self.client))
     }
 
     /// Deliver one-off events too, which may name `variables`.

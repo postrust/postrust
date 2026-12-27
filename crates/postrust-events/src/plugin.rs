@@ -157,7 +157,8 @@ impl EventTriggers {
     ///
     /// Off unless asked for, because it lets an administrator do more than look:
     /// have this server send a request to any address it can reach, one behind
-    /// the firewall included, and read the start of the answer.
+    /// the firewall included, and read the start of the answer. With
+    /// `PGRST_OUTBOUND_DENY_PRIVATE` set, to any public address.
     ///
     /// The server's role needs [`crate::sql::grant_scheduled_sql`].
     pub fn scheduled_events(mut self) -> Self {
@@ -282,18 +283,29 @@ impl Plugin for EventTriggers {
     fn init<'a>(&'a self, ctx: &'a PluginContext) -> Init<'a> {
         // Here and not in `new`, which may well run before there is a meter.
         metrics::start();
-        Box::pin(preflight::check(
-            &ctx.state.pool,
-            &self.triggers,
-            &self.retention,
-            self.has_scheduled(),
-            self.manual,
-        ))
+        let deny = ctx.state.config.outbound_deny_private;
+        self.scheduler.deny_private(deny);
+        let worker = self.worker.clone().deny_private(deny);
+        Box::pin(async move {
+            worker.check()?;
+            self.scheduler.check()?;
+            preflight::check(
+                &ctx.state.pool,
+                &self.triggers,
+                &self.retention,
+                self.has_scheduled(),
+                self.manual,
+            )
+            .await
+        })
     }
 
     fn background(&self, ctx: PluginContext) -> Option<BackgroundTask> {
         let pool = ctx.state.pool.clone();
-        let deliver = self.worker.clone().run(pool.clone());
+        let worker = self.worker.clone();
+        let deliver = worker
+            .listen_on(ctx.state.session_pool().clone())
+            .run(pool.clone());
         let schedule = self.scheduler.clone().run(pool.clone());
         let events = self.names().into_iter();
         let cron = self.cron.iter().map(|trigger| trigger.name.clone());

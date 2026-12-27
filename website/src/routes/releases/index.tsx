@@ -176,48 +176,83 @@ export default component$(() => {
         <div class="container-wide py-12">
           <div class="mb-4 flex items-center gap-3">
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
-              PATCH
+              MAJOR
             </span>
-            <span class="text-sm text-neutral-500">Three REST fixes, one of them to a filter that was dropped</span>
+            <span class="text-sm text-neutral-500">
+              Plugins, and GraphQL much closer to Hasura
+            </span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            A filter on a column whose name begins with{" "}
-            <code class="text-base">_</code> was dropped without an error, so{" "}
-            <code class="text-base">DELETE /t?_id=eq.1</code> deleted every row
-            the caller could. Anyone with such a column should upgrade. Bulk
-            inserts from supabase-js work, and a CSV response quotes column
-            names, arrays and objects that hold a comma.
-          </p>
-          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            <strong>Upgrading:</strong> change the tag. A query parameter that
-            begins with <code class="text-base">_</code> and is not a filter,
-            such as a cache-busting{" "}
-            <code class="text-base">?_=1700000000</code>, is now a 400. The{" "}
-            <a
-              href="https://github.com/postrust/postrust/releases"
+            A{" "}
+            <Link
+              href="/docs/plugins/"
               class="text-primary-600 hover:underline"
             >
-              release notes
-            </a>{" "}
-            list the rest.
+              plugin API
+            </Link>
+            , with plugins for event and cron triggers, actions, remote schemas,
+            file storage and an audit log, built from the repository. GraphQL
+            gains <code class="text-base">_stream</code> subscriptions, the
+            allowlist, webhook authentication and Hasura&rsquo;s own JWT
+            settings, and can read Hasura metadata directly.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            <strong>To try: 5.0.0-alpha.1.</strong> A plugin API, with plugins
-            for event triggers, actions, remote schemas, storage and an audit
-            log; GraphQL much closer to Hasura; CSV values as PostgreSQL writes
-            them; and PostgREST&rsquo;s OpenAPI document at the root with{" "}
-            <code class="text-base">PGRST_OPENAPI_ROOT=true</code>. It is an
-            alpha: run it beside {LATEST}, not in its place, and read its{" "}
+            CSV values are spelled as PostgreSQL spells them, and the root
+            serves PostgREST&rsquo;s OpenAPI document with{" "}
+            <code class="text-base">PGRST_OPENAPI_ROOT=true</code>. Behind a
+            pooler, <code class="text-base">PGRST_DB_DIRECT_URI</code> keeps
+            schema reloads and subscriptions immediate, and{" "}
+            <code class="text-base">PGRST_OUTBOUND_DENY_PRIVATE</code> refuses
+            requests to private addresses.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            <strong>Upgrading:</strong> convert Hasura metadata again, check
+            what reads your CSV, and read the{" "}
             <a
-              href="https://github.com/postrust/postrust/releases/tag/v5.0.0-alpha.1"
+              href="https://github.com/postrust/postrust/releases/tag/v5.0.0"
               class="text-primary-600 hover:underline"
             >
               upgrade notes
             </a>{" "}
-            first.
+            before changing the tag: some GraphQL types and field names change.
+            Released beside it:{" "}
+            <code class="text-base">postrust-proxy</code> 3.0.0, which applies
+            database changes while it runs and speaks TLS to its backends, and{" "}
+            <code class="text-base">postrust-worker</code> 2.0.0.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.2: security fixes, all of them in 5.0.0 as well. A null where a
+            GraphQL filter condition belongs was read as no condition, so a
+            delete or an update whose <code class="text-base">where</code> was a
+            variable nobody set could reach every row the caller may write. A
+            comparison with a <code class="text-base">numeric</code> column is
+            exact, and a number is no longer stored as another. Anyone on 4.x
+            serving GraphQL should upgrade, and so should anyone whose{" "}
+            <code class="text-base">PGRST_JWT_SECRET</code> is a PEM block.
+            Convert Hasura metadata again if it uses{" "}
+            <code class="text-base">backend_only</code> or{" "}
+            <code class="text-base">session_argument</code>; the{" "}
+            <a
+              href="https://github.com/postrust/postrust/releases/tag/v4.0.2"
+              class="text-primary-600 hover:underline"
+            >
+              4.0.2 notes
+            </a>{" "}
+            list the rest.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.1: a filter on a column whose name begins with{" "}
+            <code class="text-base">_</code> was dropped without an error, so{" "}
+            <code class="text-base">DELETE /t?_id=eq.1</code> deleted every row
+            the caller could. Bulk inserts from supabase-js work, and a CSV
+            response quotes column names, arrays and objects that hold a comma.
+            A query parameter that begins with{" "}
+            <code class="text-base">_</code> and is not a filter, such as a
+            cache-busting <code class="text-base">?_=1700000000</code>, is a
+            400.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
             4.0.0: closes the findings of a security review of 3.5.0.

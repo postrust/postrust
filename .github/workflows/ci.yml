@@ -211,6 +211,8 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postrust_test
+      # The same database through PgBouncer, started below.
+      POOLER_URL: postgres://postgres:postgres@localhost:6432/postrust_test
     steps:
       - uses: actions/checkout@v4
 
@@ -236,6 +238,25 @@ jobs:
               PGPASSWORD=postgres psql -h localhost -U postgres -d postrust_test -v ON_ERROR_STOP=1 -f "$f"
             fi
           done
+
+      # crates/postrust-server/tests/direct_uri.rs shows what
+      # `PGRST_DB_DIRECT_URI` is for, against a pooler in transaction mode. Not
+      # a service: it has to reach the one above, on the host's own port.
+      - name: PgBouncer in transaction mode
+        run: |
+          set -euo pipefail
+          docker run -d --name pgbouncer --network host \
+            -e DB_HOST=127.0.0.1 -e DB_USER=postgres -e DB_PASSWORD=postgres \
+            -e LISTEN_PORT=6432 -e POOL_MODE=transaction \
+            -e AUTH_TYPE=scram-sha-256 \
+            -e IGNORE_STARTUP_PARAMETERS=extra_float_digits \
+            edoburu/pgbouncer:v1.26.2-p0
+          for _ in $(seq 1 30); do
+            psql "$POOLER_URL" -c 'SELECT 1' >/dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          docker logs pgbouncer
+          exit 1
 
       # crates/postrust-hasura-metadata/tests/agreement.rs runs
       # scripts/hasura-names.py and compares what it prints with what the Rust

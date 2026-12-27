@@ -22,6 +22,7 @@
 //! - A reserved name in the answer (`X-Hasura-Admin-Secret` and the like) is
 //!   dropped rather than becoming a session variable.
 
+use crate::outbound;
 use axum::http::HeaderMap;
 use postrust_core::AppConfig;
 use std::collections::HashMap;
@@ -86,7 +87,7 @@ pub(crate) enum Answer {
 /// The hook, and how it is asked.
 #[derive(Debug, Clone)]
 pub(crate) struct AuthHook {
-    client: reqwest::Client,
+    client: outbound::Client,
     url: reqwest::Url,
     post: bool,
 }
@@ -124,14 +125,19 @@ impl AuthHook {
             Some(mode) if mode.eq_ignore_ascii_case("post") => true,
             Some(_) => return Err("PGRST_HASURA_AUTH_HOOK_MODE is neither GET nor POST".into()),
         };
-        let client = reqwest::Client::builder()
-            // A redirect would carry the caller's credentials to an address
-            // nobody configured.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(TIMEOUT)
-            .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("the HTTP client for the auth hook could not be built: {e}"))?;
+        let client = outbound::Client::new(|| {
+            reqwest::Client::builder()
+                // A redirect would carry the caller's credentials to an address
+                // nobody configured.
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(TIMEOUT)
+                .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
+        })
+        .map_err(|e| format!("the HTTP client for the auth hook could not be built: {e}"))?;
+        client.deny_private(config.outbound_deny_private);
+        client
+            .check(&url)
+            .map_err(|e| format!("PGRST_HASURA_AUTH_HOOK: {e}"))?;
         Ok(Some(Self { client, url, post }))
     }
 
@@ -162,17 +168,22 @@ impl AuthHook {
                 }
             }
             self.client
+                .requests()
                 .post(self.url.clone())
                 .json(&serde_json::json!({ "headers": sent }))
         } else {
-            let mut call = self.client.get(self.url.clone());
+            let mut call = self.client.requests().get(self.url.clone());
             for (name, value) in forwarded {
                 call = call.header(name, value);
             }
             call
         };
 
-        let mut answer = call.send().await.map_err(|e| plain(&e).to_string())?;
+        let mut answer = self.client.send(call).await.map_err(|e| match e {
+            e if e.is_refused() => e.describe(),
+            outbound::Error::Request(e) => plain(&e).to_string(),
+            e => e.to_string(),
+        })?;
         let status = answer.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Ok(Answer::Unauthorized);
@@ -392,5 +403,28 @@ mod tests {
         assert!(matches!(get, Ok(Some(AuthHook { post: false, .. }))));
         let post = AuthHook::from_config(&config(Some(hook), Some("post"), Some("s")));
         assert!(matches!(post, Ok(Some(AuthHook { post: true, .. }))));
+    }
+
+    #[tokio::test]
+    async fn a_hook_at_a_private_address_is_refused_where_that_is_asked_for() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = config(None, None, Some("s"));
+        config.outbound_deny_private = true;
+
+        // An address stops the start.
+        config.hasura_auth_hook = Some(format!("http://127.0.0.1:{port}/hook"));
+        let refused = AuthHook::from_config(&config).unwrap_err();
+        assert!(refused.contains("PGRST_HASURA_AUTH_HOOK"), "{refused}");
+        assert!(!refused.contains("127.0.0.1"), "{refused}");
+
+        // A name is looked up when the hook is asked, and settles nothing.
+        config.hasura_auth_hook = Some(format!("http://localhost:{port}/hook"));
+        let hook = AuthHook::from_config(&config).unwrap().unwrap();
+        let why = hook.asked(&HeaderMap::new()).await.unwrap_err();
+        assert!(why.contains("not a public one"), "{why}");
+        assert!(matches!(hook.ask(&HeaderMap::new()).await, Answer::Failed));
+        let connected = tokio::time::timeout(Duration::from_millis(100), listener.accept());
+        assert!(connected.await.is_err(), "it was connected to");
     }
 }

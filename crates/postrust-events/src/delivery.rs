@@ -30,6 +30,7 @@ use crate::metrics::{self, Clock, Took};
 use crate::outbound;
 use crate::template;
 use chrono::{DateTime, Utc};
+use postrust_server::outbound::Client;
 use postrust_webhook_transform::{
     Call, Outgoing, Request, RequestTransform, Response, ResponseTransform, Sent,
 };
@@ -390,6 +391,18 @@ impl Target {
         })
     }
 
+    /// Refuse a URL whose host is an address `client` may not connect to. A
+    /// name is looked up when something is delivered, and so is a host that a
+    /// transform makes.
+    pub(crate) fn check(&self, trigger: &str, client: &Client) -> Result<(), ConfigError> {
+        client
+            .check(&self.url)
+            .map_err(|e| ConfigError::InvalidWebhook {
+                trigger: trigger.to_string(),
+                reason: e.to_string(),
+            })
+    }
+
     /// What a webhook that echoes its request would have us log, and the admin
     /// routes show: the URL, its path and query, and the headers' values, with
     /// the credential of a `Bearer x` also on its own, and what each variable
@@ -653,7 +666,7 @@ fn excerpt(body: &[u8]) -> String {
 /// One queue's loop: claim what is due, deliver it, wait for more.
 pub(crate) async fn deliver_all<Q: Queue>(
     pool: PgPool,
-    client: reqwest::Client,
+    client: Client,
     queue: Arc<Q>,
     wake: Arc<Notify>,
 ) {
@@ -702,7 +715,7 @@ pub(crate) async fn deliver_all<Q: Queue>(
 }
 
 /// Attempt one delivery and record how it went.
-async fn deliver<Q: Queue>(pool: PgPool, client: reqwest::Client, queue: Arc<Q>, claimed: Claimed) {
+async fn deliver<Q: Queue>(pool: PgPool, client: Client, queue: Arc<Q>, claimed: Claimed) {
     let (trigger, event_id) = (queue.name(), claimed.id);
     if claimed.too_late {
         error!(
@@ -800,7 +813,7 @@ fn logged_request(headers: &HeaderMap, body: &Value) -> Value {
 
 /// Send `body` to the webhook, both ways as the trigger's transforms have it.
 /// The timeout covers reading the response.
-async fn post(client: &reqwest::Client, target: &Target, body: &Value) -> Attempt {
+async fn post(client: &Client, target: &Target, body: &Value) -> Attempt {
     let mut secrets = target.secrets();
     // A content type set for the trigger stays.
     let mut headers = target.headers.clone();
@@ -844,17 +857,17 @@ async fn post(client: &reqwest::Client, target: &Target, body: &Value) -> Attemp
         }
     };
 
-    let unanswered = |e: reqwest::Error, request: Option<Value>| {
+    let unanswered = |e: outbound::Error, request: Option<Value>| {
         // It has no URL in it, but a cause may quote a part of one.
-        let mut reason = outbound::describe(e).into_bytes();
+        let mut reason = e.describe().into_bytes();
         mask(&mut reason, &secrets);
         Attempt {
             request,
             ..Attempt::unanswered(excerpt(&reason))
         }
     };
-    let request = outgoing.take_request(client).timeout(target.timeout());
-    let mut response = match request.send().await {
+    let request = outgoing.take_request(client.requests());
+    let mut response = match client.send(request.timeout(target.timeout())).await {
         Ok(response) => response,
         Err(e) => return unanswered(e, logged),
     };
@@ -871,7 +884,7 @@ async fn post(client: &reqwest::Client, target: &Target, body: &Value) -> Attemp
                 Ok(Some(chunk)) => whole.extend_from_slice(&chunk),
                 Ok(None) => break,
                 // Without all of it there is nothing to transform.
-                Err(e) => return unanswered(e, logged),
+                Err(e) => return unanswered(e.into(), logged),
             }
         }
         let answer = serde_json::from_slice(&whole).unwrap_or_default();

@@ -78,6 +78,8 @@ pub struct GraphQLState {
     pub subscription_fields: Vec<SubField>,
     /// Notification broker for subscriptions
     pub broker: Arc<RwLock<Option<NotifyBroker>>>,
+    /// The pool to listen on, where it is not `pool`.
+    listen_pool: Option<PgPool>,
 }
 
 /// async-graphql's dynamic resolver requires every union value to carry a
@@ -206,6 +208,14 @@ fn build_role_schemas(
             ));
             let mut role_config = config.clone();
             role_config.role = Some(role.to_string());
+            // The resolvers read the document again when they run, so what is
+            // a backend's alone is taken out of the copy this schema carries
+            // and not only out of its fields: an insert that overwrites on
+            // conflict asks the update permission, with no update field in
+            // sight.
+            if !backend {
+                role_config.names = config.names.without_backend_only(role);
+            }
 
             let generated = build_schema(&view, &role_config);
             // A live query mirrors this role's own query root and re-reads
@@ -352,7 +362,19 @@ impl GraphQLState {
             config,
             subscription_fields,
             broker: Arc::new(RwLock::new(None)),
+            listen_pool: None,
         })
+    }
+
+    /// Listen for notifications on `pool` rather than the one queries use,
+    /// holding at most one connection of it.
+    ///
+    /// For a server whose queries go through a pooler in transaction mode,
+    /// where a `LISTEN` hears nothing. Call it before
+    /// [`init_subscriptions`](Self::init_subscriptions).
+    pub fn listen_on(mut self, pool: PgPool) -> Self {
+        self.listen_pool = Some(pool);
+        self
     }
 
     /// Which schema answers for a caller speaking as `role`, whose requests
@@ -435,6 +457,10 @@ impl GraphQLState {
         let mut view = crate::grants::cache_for_database(&tracked, &config.names);
         if let Some(role) = role {
             view = crate::role::cache_for_role(&view, &config.names, role, backend);
+            // See `build_role_schemas`.
+            if !backend {
+                config.names = config.names.without_backend_only(role);
+            }
         }
         let generated = build_schema(&view, &config);
         let subscription_fields = config
@@ -536,7 +562,10 @@ impl GraphQLState {
             return Ok(());
         }
 
-        let broker = NotifyBroker::new(self.pool.clone());
+        let broker = match &self.listen_pool {
+            Some(pool) => NotifyBroker::with_one_connection(pool.clone()),
+            None => NotifyBroker::new(self.pool.clone()),
+        };
 
         // Collect all channels to listen on
         let channels: Vec<String> = self
@@ -3824,12 +3853,20 @@ fn live<'a>(
                         // A stream sends what is past its cursor and moves
                         // the cursor there; with nothing past it, there is
                         // nothing to send.
-                        if let LiveSource::Stream(_, cursor) = &mut live.source {
+                        if let LiveSource::Stream(spec, cursor) = &mut live.source {
                             let rows = seen.as_array().map(Vec::as_slice).unwrap_or_default();
                             let Some(last) = rows.last() else {
                                 continue;
                             };
-                            live.more = rows.len() as i64 >= cursor.batch;
+                            // Full is what the read could answer with, which
+                            // a ceiling makes less than the batch asked for.
+                            let full = live
+                                .ctx
+                                .data::<GraphQLContext>()
+                                .ok()
+                                .and_then(|gql_ctx| spec.row_ceiling(gql_ctx))
+                                .map_or(cursor.batch, |ceiling| ceiling.min(cursor.batch));
+                            live.more = rows.len() as i64 >= full;
                             match last.get(&cursor.field) {
                                 Some(value) if !value.is_null() => cursor.after = value.clone(),
                                 // A null sorts past every value: nothing can
@@ -3896,6 +3933,23 @@ impl QueryFieldSpec {
     /// for by its key, or what a function returning one row returns.
     fn one_row(&self) -> bool {
         self.is_by_pk || self.call.as_ref().is_some_and(|call| call.one)
+    }
+
+    /// The most rows one read answers with, whatever was asked for.
+    ///
+    /// The permission's ceiling is one more of the configured one's kind, so
+    /// the smaller wins, and a request naming no limit takes it as its own.
+    fn row_ceiling(&self, gql_ctx: &GraphQLContext) -> Option<i64> {
+        let granted = permission_limit(
+            &gql_ctx.caller(),
+            self.names.as_ref(),
+            &self.schema_name,
+            &self.table_name,
+        );
+        match (self.max_rows, granted) {
+            (Some(configured), Some(granted)) => Some(configured.min(granted)),
+            (only, None) | (None, only) => only,
+        }
     }
 }
 
@@ -5472,7 +5526,6 @@ async fn query_rows_joined(
     let type_name = spec.type_name.as_str();
     let is_by_pk = spec.is_by_pk;
     let pk_columns = spec.pk_columns.as_slice();
-    let max_rows = spec.max_rows;
     let relationships = spec.relationships.as_ref();
 
     let pool = ctx.data::<PgPool>()?;
@@ -5498,22 +5551,7 @@ async fn query_rows_joined(
     let limit: Option<i64> = if is_by_pk || joined.as_ref().is_some_and(|joined| joined.one) {
         Some(1)
     } else {
-        // The permission's ceiling is one more of the same kind, so it folds
-        // in the same way: whichever of the three is smallest wins, and a
-        // request naming none takes the lowest that was named.
-        let ceiling = match (
-            max_rows,
-            permission_limit(
-                &gql_ctx.caller(),
-                spec.names.as_ref(),
-                schema_name,
-                table_name,
-            ),
-        ) {
-            (Some(configured), Some(granted)) => Some(configured.min(granted)),
-            (only, None) | (None, only) => only,
-        };
-        match (requested_limit, ceiling) {
+        match (requested_limit, spec.row_ceiling(gql_ctx)) {
             (Some(requested), Some(ceiling)) => Some(requested.min(ceiling)),
             (Some(requested), None) => Some(requested),
             (None, ceiling) => ceiling,
@@ -5846,7 +5884,7 @@ async fn query_rows_joined(
                     type_name,
                     "src",
                     ctx.field().selection_set(),
-                    max_rows,
+                    spec.max_rows,
                     &mut 0,
                     &mut param_idx,
                     &mut bound_values,
@@ -5968,7 +6006,7 @@ async fn query_rows_joined(
         let embed_ctx = EmbedContext {
             schema_cache: cache,
             relationships,
-            max_rows,
+            max_rows: spec.max_rows,
             names: spec.names.as_ref(),
         };
 
@@ -6818,9 +6856,8 @@ fn write_operand(
             serde_json::Value::Array(_) => serde_json::Value::String(array_literal(value)),
             other => other.clone(),
         },
-        // A number bound as one is a double, and a `numeric` has more digits
-        // than a double holds: `12345678901234567890.123456789` was stored as
-        // `12345678901234600000`. Its text is every digit that was written.
+        // Its text is every digit that was written, the zeros at the end that
+        // give a `numeric` its scale included.
         Some(pg_type) if is_exact_number(pg_type) => match value {
             serde_json::Value::Number(number) if number.as_i64().is_none() => {
                 serde_json::Value::String(number.to_string())
@@ -7965,9 +8002,48 @@ fn bound_as(value: &serde_json::Value) -> char {
     match value {
         serde_json::Value::Bool(_) => 'b',
         serde_json::Value::Number(n) if n.as_i64().is_some() => 'i',
-        serde_json::Value::Number(n) if n.as_f64().is_some() => 'f',
+        serde_json::Value::Number(n) => match exact_number(n) {
+            Some(exact) if exact == 0 => 'f',
+            Some(_) => 'n',
+            None => 't',
+        },
         // A null is an absent string, and everything else is written out.
         _ => 't',
+    }
+}
+
+/// A number that is no `int8`, as a `numeric` with every digit it was given.
+///
+/// Never as a double. PostgreSQL compares a `numeric` column with a double by
+/// making a double of the column, so `{_eq: 20000000000000000002}` was true of
+/// every amount near it, and an update or a delete meant for one row reached
+/// them all. A `numeric` parameter is exact, and beside a `float8` column
+/// PostgreSQL makes of it the double that was written.
+///
+/// None for one with more digits or a larger exponent than is worth expanding
+/// here. That is sent as text, which is exact as well: see [`sent_as_text`].
+fn exact_number(number: &serde_json::Number) -> Option<sqlx::types::BigDecimal> {
+    /// Beyond any double, and far within what a `numeric` holds.
+    const LONGEST: usize = 1000;
+
+    let text = number.to_string();
+    let exponent = match text.split_once(['e', 'E']) {
+        Some((_, exponent)) => exponent.parse::<i32>().ok()?,
+        None => 0,
+    };
+    if text.len() > LONGEST || exponent.unsigned_abs() as usize > LONGEST {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Whether a scalar reaches PostgreSQL as text, and so has to be told what it
+/// is compared with.
+fn sent_as_text(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::String(_) => true,
+        serde_json::Value::Number(_) => bound_as(value) == 't',
+        _ => false,
     }
 }
 
@@ -7981,10 +8057,13 @@ fn bind_json_value<'q>(
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 query.bind(i)
-            } else if let Some(f) = n.as_f64() {
-                query.bind(f)
             } else {
-                query.bind(n.to_string())
+                match exact_number(n) {
+                    // A zero is exact as a double too, and keeps its sign.
+                    Some(exact) if exact == 0 => query.bind(n.as_f64().unwrap_or_default()),
+                    Some(exact) => query.bind(exact),
+                    None => query.bind(n.to_string()),
+                }
             }
         }
         serde_json::Value::String(s) => query.bind(s.clone()),
@@ -9941,6 +10020,8 @@ fn comparison_sql(
                     )))
                 }
             };
+            // A null here was no condition: see `expression`.
+            expression(comparisons, target)?;
             let serde_json::Value::Object(ops) = comparisons else {
                 continue;
             };
@@ -10164,10 +10245,10 @@ fn comparison_sql(
             // case-insensitive column; `uuid = text` does not exist. So a
             // written value names the type it is being compared against.
             //
-            // Only a string: a number bound with a cast is sent as binary into
+            // Only what is sent as text: a number bound with a cast is sent as binary into
             // a parameter PostgreSQL has inferred as text, which is the
             // `invalid byte sequence for encoding "UTF8"` this used to answer.
-            _ if operand.is_string() => match column_type {
+            _ if sent_as_text(operand) => match column_type {
                 Some(pg_type) => format!("::{}", pg_type),
                 None => String::new(),
             },
@@ -10227,9 +10308,9 @@ fn comparison_sql(
             }
             let mut placeholders = Vec::with_capacity(items.len());
             for item in items {
-                // Cast only a null, for the reason the binary comparisons
+                // Cast only what is sent as text, for the reason the binary comparisons
                 // give: a cast makes PostgreSQL infer the parameter as text.
-                let cast = match (item.is_null() || item.is_string(), column_type) {
+                let cast = match (sent_as_text(item), column_type) {
                     (true, Some(pg_type)) => format!("::{}", pg_type),
                     _ => String::new(),
                 };
@@ -12427,6 +12508,38 @@ mod tests {
         }
     }
 
+    /// A double is what no number but a zero is bound as, and the text a
+    /// statement is kept under says which it was.
+    #[test]
+    fn a_number_is_bound_with_every_digit() {
+        let bound = |text: &str| {
+            let value: serde_json::Value = serde_json::from_str(text).unwrap();
+            let serde_json::Value::Number(number) = &value else {
+                panic!("{text}");
+            };
+            let exact = exact_number(number).map(|exact| exact.to_plain_string());
+            (bound_as(&value), exact, sent_as_text(&value))
+        };
+        for (text, exact) in [
+            ("20000000000000000001", "20000000000000000001"),
+            ("1.00000000000000000002", "1.00000000000000000002"),
+            ("-0.1", "-0.1"),
+            ("2.5e3", "2500"),
+            ("1e-3", "0.001"),
+        ] {
+            assert_eq!(bound(text), ('n', Some(exact.into()), false), "{text}");
+        }
+        assert_eq!(bound("7").0, 'i');
+        for zero in ["0.0", "-0.0", "0e9"] {
+            assert_eq!(bound(zero).0, 'f', "{zero}");
+        }
+        // Not expanded, and not rounded either.
+        for far in ["1e999999999", "1e-999999999", "1e99999999999999999999"] {
+            assert_eq!(bound(far), ('t', None, true), "{far}");
+        }
+        assert_eq!(bound(&"7".repeat(1001)), ('t', None, true));
+    }
+
     #[test]
     fn federation_integer_keys_reject_strings() {
         let column = entity_key_column("int4", false);
@@ -13291,6 +13404,7 @@ mod tests {
             serde_json::json!({"_or": [{"id": {"_eq": 1}}, null]}),
             serde_json::json!({"_not": 3}),
             serde_json::json!({"id": {"_is_null": null}}),
+            serde_json::json!({"id": {"_cast": {"String": null}}}),
         ] {
             let error = build_condition(&refused, &scope, &mut 1, &mut Vec::new(), &mut 0)
                 .expect_err(&refused.to_string());

@@ -1818,6 +1818,33 @@ async fn a_remote_that_is_not_there_stops_the_start_and_is_named() {
     assert!(!refused.to_string().contains(address), "{refused}");
 }
 
+/// At start-up, and at a request once it has started. Neither the client nor
+/// the log is told the address.
+#[tokio::test]
+async fn a_remote_at_a_private_address_is_refused_where_that_is_asked_for() {
+    let remote = stub::start().await;
+    let by_name = remote.url.replace("127.0.0.1", "localhost");
+    assert_ne!(by_name, remote.url);
+    for url in [&remote.url, &by_name] {
+        let plugin = RemoteSchemas::new([RemoteSchema::new("stub", url)]).unwrap();
+        plugin.deny_private(true);
+        let refused = plugin.load().await.unwrap_err().to_string();
+        assert!(refused.contains("not a public one"), "{refused}");
+        assert!(!refused.contains("127.0.0.1"), "{refused}");
+        assert_eq!(remote.received_with_introspection().len(), 0);
+
+        plugin.deny_private(false);
+        plugin.load().await.unwrap();
+        let gateway = Gateway::build(&plugin, PERMISSIONS).unwrap();
+        plugin.deny_private(true);
+        remote.received_with_introspection();
+        let answer = gateway.ask("{ user(id: 1) { id } }").await;
+        assert!(message(&answer).contains("could not be reached"));
+        assert!(!answer.to_string().contains("public"), "{answer}");
+        assert_eq!(remote.received().len(), 0);
+    }
+}
+
 #[tokio::test]
 async fn an_optional_remote_is_asked_again_and_appears_on_a_rebuild() {
     let answer = json!({ "data": a_list_of_items() }).to_string();

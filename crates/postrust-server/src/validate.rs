@@ -23,6 +23,7 @@
 
 use std::time::Duration;
 
+use crate::outbound;
 use async_graphql::futures_util::future::BoxFuture;
 use postrust_graphql::names::{NameOverrides, ValidateInput, ValidateInputHeader};
 use postrust_graphql::validate::{InputValidator, Rejection, ValidationRequest};
@@ -78,17 +79,20 @@ fn is_forwarded(name: &str) -> bool {
 /// Makes input checks over HTTP.
 #[derive(Debug, Clone)]
 pub(crate) struct HttpValidator {
-    client: reqwest::Client,
+    client: outbound::Client,
 }
 
 impl HttpValidator {
-    pub(crate) fn new() -> Result<Self, String> {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map(|client| Self { client })
-            .map_err(|e| format!("the HTTP client for input checks could not be built: {e}"))
+    /// `deny_private` is `outbound_deny_private` of the configuration.
+    pub(crate) fn new(deny_private: bool) -> Result<Self, String> {
+        let client = outbound::Client::new(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
+        })
+        .map_err(|e| format!("the HTTP client for input checks could not be built: {e}"))?;
+        client.deny_private(deny_private);
+        Ok(Self { client })
     }
 
     async fn ask(
@@ -109,6 +113,7 @@ impl HttpValidator {
 
         let mut call = self
             .client
+            .requests()
             .post(url)
             .timeout(Duration::from_secs(seconds))
             .json(&request.payload());
@@ -130,10 +135,12 @@ impl HttpValidator {
         }
 
         let mut answer = self.client.execute(request).await.map_err(|e| {
-            failed(format!(
-                "http exception when validating input data: {}",
-                plain(&e)
-            ))
+            let why = match e {
+                e if e.is_refused() => e.describe(),
+                outbound::Error::Request(e) => plain(&e),
+                e => e.to_string(),
+            };
+            failed(format!("http exception when validating input data: {why}"))
         })?;
         let status = answer.status();
         if status.is_success() {
@@ -252,13 +259,21 @@ fn resolve_header(
 /// address that cannot be read, or a header with nothing to read it from.
 ///
 /// Found when the document is loaded rather than at the first write, which
-/// would otherwise be the first anyone heard of a misspelt variable.
-pub(crate) fn check_document(names: &NameOverrides) -> Result<(), String> {
+/// would otherwise be the first anyone heard of a misspelt variable. So is an
+/// address `validator` would refuse to call; a name is only looked up then.
+pub(crate) fn check_document(
+    names: &NameOverrides,
+    validator: &HttpValidator,
+) -> Result<(), String> {
     for (table, role, verb, check) in names.input_checks() {
         let at = |why: String| {
             format!("{table}: the {verb} permission of {role:?}: validate_input: {why}")
         };
-        resolve_url(&check.definition.url).map_err(at)?;
+        let url = resolve_url(&check.definition.url).map_err(at)?;
+        validator
+            .client
+            .check(&url)
+            .map_err(|e| at(e.to_string()))?;
         for header in &check.definition.headers {
             resolve_header(header).map_err(at)?;
         }
@@ -321,5 +336,26 @@ mod tests {
         assert!(resolve_header(&header(None, None)).is_err());
         assert!(resolve_header(&header(Some("a"), Some("B"))).is_err());
         assert!(resolve_header(&header(None, Some("POSTRUST_TEST_VALIDATE_UNSET"))).is_err());
+    }
+
+    /// An address, when the document is loaded. A name is looked up when the
+    /// check is made: `tests/input_checks.rs` has that.
+    #[test]
+    fn a_check_at_a_private_address_is_refused_where_that_is_asked_for() {
+        let names = |host: &str| {
+            let url = format!("http://{host}/article");
+            let document = serde_json::json!({"tables": {"public.article": {"permissions": {
+                "user": {"insert": {"columns": "*", "validate_input":
+                    {"type": "http", "definition": {"url": url}}}}
+            }}}});
+            NameOverrides::parse(&document.to_string()).unwrap()
+        };
+        let any = HttpValidator::new(false).unwrap();
+        let public = HttpValidator::new(true).unwrap();
+
+        assert_eq!(check_document(&names("2130706433"), &any), Ok(()));
+        let refused = check_document(&names("2130706433"), &public).unwrap_err();
+        assert!(refused.contains("not a public one"), "{refused}");
+        assert_eq!(check_document(&names("localhost"), &public), Ok(()));
     }
 }

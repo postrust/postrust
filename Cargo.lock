@@ -2801,6 +2801,7 @@ dependencies = [
  "axum",
  "chrono",
  "indexmap",
+ "jsonwebtoken 9.3.1",
  "opentelemetry",
  "opentelemetry_sdk",
  "postrust-auth",
@@ -2845,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-auth"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2864,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-core"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2890,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-engine"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "bytes",
  "http",
@@ -2917,6 +2918,7 @@ dependencies = [
  "jsonwebtoken 9.3.1",
  "opentelemetry",
  "opentelemetry_sdk",
+ "postrust-actions",
  "postrust-auth",
  "postrust-core",
  "postrust-server",
@@ -2929,13 +2931,14 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tower 0.5.3",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "postrust-graphql"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "async-graphql",
  "async-graphql-axum",
@@ -2984,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-lambda"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3011,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-proxy"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3086,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-response"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "bytes",
  "http",
@@ -3101,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-server"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "async-graphql",
@@ -3151,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-sql"
-version = "5.0.0-alpha.1"
+version = "5.0.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -3205,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "postrust-worker"
-version = "1.4.1"
+version = "2.0.0"
 dependencies = [
  "bytes",
  "console_error_panic_hook",

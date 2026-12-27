@@ -101,7 +101,14 @@ export default component$(() => {
           </h1>
           <p class="text-lg text-neutral-600">
             Postrust is open source and free forever. Enterprise support
-            available for teams that need it.
+            available for teams that need it. A hosted version,{" "}
+            <a
+              href="https://postrust.com/"
+              class="text-primary-600 hover:underline"
+            >
+              Postrust Cloud
+            </a>
+            , is planned: join its waitlist.
           </p>
         </div>
 

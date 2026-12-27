@@ -13,6 +13,7 @@ Postrust is configured entirely through environment variables, which is what con
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PGRST_DB_URI` | Connection URI. `DATABASE_URL` is accepted too and wins where both are set | `postgresql://localhost/postgres` |
+| `PGRST_DB_DIRECT_URI` | *New in 5.0.* A second URI to the same database, past any pooler, for the connections that have to stay the same one. See [Behind a connection pooler](#behind-a-connection-pooler) | (none) |
 | `PGRST_DB_SCHEMAS` | Comma-separated list of schemas to expose | `public` |
 | `PGRST_DB_ANON_ROLE` | Role for unauthenticated requests | (none) |
 | `PGRST_DB_POOL_SIZE` | Connection pool size. `PGRST_DB_POOL` is accepted as PostgREST spells it | `10` |
@@ -72,6 +73,42 @@ Before 1.0.1 the server was built without TLS support at all: `sslmode=require`
 failed with "SQLx was built without TLS support enabled", and the default
 `prefer` always connected in cleartext. If you are on 1.0.0 and talking to a
 hosted database, you are not encrypted.
+
+### Behind a connection pooler
+
+A pooler in transaction mode, such as PgBouncer with `pool_mode = transaction`,
+gives each transaction whichever PostgreSQL connection is free. Queries work that
+way, with prepared statements off. `LISTEN` does not: it is accepted, and the
+notifications go to a connection nobody is reading. Nothing fails, and nothing
+arrives. So give the server a way past the pooler as well:
+
+```bash
+PGRST_DB_URI="postgres://authenticator:pass@pgbouncer:6432/mydb"
+PGRST_DB_DIRECT_URI="postgres://authenticator:pass@postgres:5432/mydb"
+PGRST_DB_PREPARED_STATEMENTS=false
+```
+
+PgBouncer also needs `ignore_startup_parameters = extra_float_digits`, a
+parameter the server's driver sends when it connects.
+
+What listens uses the direct URI, and everything else the main one:
+
+| What listens | Without it, behind a pooler |
+|---|---|
+| Schema reloads (`PGRST_DB_CHANNEL_ENABLED`) | never happen |
+| [GraphQL subscriptions](./realtime.md) | are answered by the periodic refresh, up to 30 seconds late |
+| Event triggers (`postrust-events`) | are found by the poll, up to 5 seconds late |
+
+- **It costs one connection for each of those**, for as long as something
+  listens, and at most five for an instance. A schema that grows does not take
+  more.
+- **It must be the same database.** That is not checked. Its role needs `CONNECT`
+  and no privilege on any table.
+- **It is tried when the server starts.** One that does not parse, or does not
+  connect, stops the start. Errors and logs show it without its password.
+- **Unset, or empty, nothing changes**: the main URI is used for everything.
+- **On AWS Lambda** nothing listens, so it is checked for its form and never
+  connected to, unless a plugin asks for it. **A Cloudflare Worker** ignores it.
 
 ### Schema Configuration
 
@@ -571,6 +608,65 @@ RUST_LOG="postrust=debug,sqlx=info"
 | `PGRST_MAX_ROWS` | Maximum rows returned by a single request. Caps requests that specify no `limit`, and bounds larger ones. Alias: `PGRST_DB_MAX_ROWS` | unset (unlimited) |
 | `PGRST_MAX_BODY_SIZE` | Maximum request body (bytes) | `10485760` |
 
+## Outbound Requests
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `PGRST_OUTBOUND_DENY_PRIVATE` | *New in 5.0.* Refuse to send an HTTP request to an address that is not public | `false` |
+
+The server sends requests to URLs from its configuration and its metadata. Where
+you wrote those, an internal service is a normal thing to name, and the default
+lets you. **Where somebody else writes them, set this to `true`.** A tenant of a
+hosted server could otherwise have it ask a neighbour, a database's HTTP port, or
+the cloud's metadata service at `169.254.169.254`, whose answer may hold the
+machine's credentials.
+
+With it on, these are refused:
+
+- loopback, private (RFC 1918), link-local, carrier-grade NAT (`100.64.0.0/10`),
+  unspecified, multicast, broadcast, documentation, benchmarking and reserved
+  IPv4 addresses, and `168.63.129.16`, which is Azure's own;
+- every IPv6 address outside `2000::/3`, which includes loopback, unique local
+  and link-local ones, and documentation addresses inside it;
+- an IPv6 address that carries one of those IPv4 addresses: IPv4-mapped, NAT64
+  (`64:ff9b::/96`) or 6to4. Teredo addresses are refused whatever they carry.
+
+A name is checked as it is connected to, so one that resolves to something else
+the second time gains nothing. One that resolves to a public address and a
+private one is connected to at the public one alone. An address in a URL is
+checked however it is spelled: `http://2130706433/` is `127.0.0.1`.
+
+| It covers | An address that is refused, written in the URL | A name that resolves to one |
+|---|---|---|
+| [Webhook authentication](#webhook-authentication) | the server does not start | the request is answered as when the hook fails |
+| `PGRST_JWT_JWKS_URL`, and Hasura's `jwk_url` | the server does not start | the keys are not fetched |
+| `validate_input` | the document is refused | the write is refused |
+| Event and cron triggers | the server does not start | the attempt fails, and is retried |
+| One-off scheduled events | the attempt fails | the attempt fails |
+| Actions | the server does not start | the action fails |
+| Remote schemas | the server does not start, or starts without the remote if it is optional | the same |
+| The storage plugin's `S3_ENDPOINT` | the server does not start | the request fails |
+
+A URL that a request transform makes is checked when it is used. A client is told
+that the request failed. The log, and the record of an event's attempts, say that
+the address is not public, and not which address it was.
+
+**A proxy is not used while it is on.** `HTTP_PROXY`, `HTTPS_PROXY` and
+`ALL_PROXY` are ignored for these requests, with a warning, because a proxy
+connects to whatever it is asked to and looks the name up itself. If the only way
+out of your network is a proxy, leave this off and have the proxy refuse.
+
+It does not cover:
+
+- **The database.** `PGRST_DB_URI` and `PGRST_DB_DIRECT_URI` may name any address.
+  If your users bring their own, check the address yourself.
+- **The OpenTelemetry exporter.** Only the environment says where it sends, and
+  a collector is usually on the private network.
+- **A Cloudflare Worker.** It fetches a JWKS and nothing else, through
+  Cloudflare's own `fetch`, where the address cannot be checked.
+- **Your other machines on public addresses**, or a NAT64 prefix of your own. A
+  firewall says that: this setting goes with one, and does not replace it.
+
 ## OpenAPI
 
 | Variable | Description | Default |
@@ -858,6 +954,6 @@ reverse a default or disable a requested feature. They accept `true`, `1`,
 other value logs a warning and fails startup.
 
 **Anything that has to be right to start at all fails the start**, and says so
-on the way out: a database URI that will not parse, a database that cannot be
-reached, a port already bound, a socket path occupied by something that is not a
+on the way out: a database URI that will not parse, the direct one included, a
+database that cannot be reached, a port already bound, a socket path occupied by something that is not a
 socket.

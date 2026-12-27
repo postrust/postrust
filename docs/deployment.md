@@ -21,8 +21,8 @@ Images are published to Docker Hub, in two variants of each build:
 
 | | |
 |---|---|
-| `postrust/postrust:4.0.1` | Debian base |
-| `postrust/postrust:4.0.1-alpine` | Alpine base -- much smaller |
+| `postrust/postrust:5.0.0` | Debian base |
+| `postrust/postrust:5.0.0-alpine` | Alpine base -- much smaller |
 
 `latest` and `latest-alpine` track the newest stable release and never a
 prerelease. A minor tag such as `4.0` follows
@@ -42,7 +42,7 @@ docker run -d \
   -e DATABASE_URL="postgres://user:pass@host:5432/db" \
   -e PGRST_DB_ANON_ROLE="web_anon" \
   -e PGRST_JWT_SECRET="your-secret-key" \
-  postrust/postrust:4.0.1
+  postrust/postrust:5.0.0
 ```
 
 ### Building Your Own Image (with Custom Routes)
@@ -145,7 +145,7 @@ services:
       retries: 5
 
   postrust:
-    image: postrust/postrust:4.0.1
+    image: postrust/postrust:5.0.0
     depends_on:
       postgres:
         condition: service_healthy
@@ -224,6 +224,9 @@ security policy reads. Two things a Lambda cannot do are left out:
 - **`PGRST_DB_CHANNEL_ENABLED`.** A sandbox is frozen between invocations, so a
   `LISTEN` for schema reloads would be asleep when the `NOTIFY` arrived. A new
   deployment, or a cold start, loads the schema afresh.
+
+For the same reason `PGRST_DB_DIRECT_URI` is not connected to there: it is for
+listening. It is checked for its form, and a plugin can use it.
 
 The schema cache is loaded once per sandbox, in the init phase, so a warm
 invocation does not pay for it and a database that cannot be reached fails the
@@ -398,7 +401,7 @@ spec:
     spec:
       containers:
       - name: postrust
-        image: postrust/postrust:4.0.1
+        image: postrust/postrust:5.0.0
         ports:
         - containerPort: 3000
         env:
@@ -576,7 +579,7 @@ api.example.com {
 
 ```bash
 curl http://localhost:3000/_/health   # is the process up
-# {"status":"ok","version":"4.0.1"}
+# {"status":"ok","version":"5.0.0"}
 
 curl http://localhost:3000/_/ready    # can it also reach the database
 # {"ready":true,"database":true}

@@ -47,7 +47,9 @@ pub type BackgroundTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 #[non_exhaustive]
 pub struct PluginContext {
     /// The state every route shares: the pool, the schema cache, the
-    /// configuration.
+    /// configuration. For a `LISTEN`, or anything else that needs one
+    /// connection for longer than a transaction, take it from
+    /// [`AppState::session_pool`].
     pub state: Arc<AppState>,
     /// What the host can do. A plugin that behaves differently on a host with
     /// no background work reads it here.

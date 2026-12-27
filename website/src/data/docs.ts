@@ -219,7 +219,7 @@ export const docGroups: DocGroup[] = [
         description:
           "Routes, layers, background work, start-up checks and reload hooks, compiled into your binary.",
         file: "plugins.md",
-        preview: true,
+        stableFile: "plugins.md",
       },
     ],
   },

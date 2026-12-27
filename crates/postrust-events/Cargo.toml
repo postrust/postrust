@@ -53,8 +53,11 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # The documentation example reads a configuration.
 postrust-core.workspace = true
 pretty_assertions.workspace = true
+# The two plugins in one server share a schema and a mutation: tests/api.rs.
+postrust-actions = { version = "0.1.0", path = "../postrust-actions" }
 # Tokens for the admin routes to accept and refuse.
 jsonwebtoken.workspace = true
+tower.workspace = true
 
 [[test]]
 name = "metrics"
