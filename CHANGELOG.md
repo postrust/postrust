@@ -3,6 +3,13 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A query with an empty part, `?id=eq.1&`, is read.** It was refused with 400
+  `PGRST100`, and on a function with 404 `PGRST202`.
+
 ## 5.0.0
 
 A plugin API, and what was built on it: Hasura metadata read directly, event

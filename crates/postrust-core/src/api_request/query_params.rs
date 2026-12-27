@@ -46,6 +46,8 @@ pub fn parse_query_params_with(
     // Sort parameters for canonical form
     let mut pairs: Vec<(&str, &str)> = query
         .split('&')
+        // `?id=eq.1&` asks for nothing more.
+        .filter(|pair| !pair.is_empty())
         .filter_map(|pair| {
             let mut parts = pair.splitn(2, '=');
             Some((parts.next()?, parts.next().unwrap_or("")))
@@ -1498,6 +1500,18 @@ fn parse_double_arrow(input: &str) -> IResult<&str, JsonOperation> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_empty_part_of_the_query_asks_for_nothing() {
+        for query in ["id=eq.1&", "&id=eq.1", "id=eq.1&&select=id", "&"] {
+            let filters = query.matches("id=eq").count();
+            for is_rpc in [false, true] {
+                let params = parse_query_params(query, is_rpc).unwrap();
+                assert_eq!(params.filters_root.len(), filters, "{query}");
+                assert!(params.params.iter().all(|(name, _)| !name.is_empty()));
+            }
+        }
+    }
 
     /// A cast is one type name. Words after it are not part of the type, and
     /// a select that carries them is refused rather than written into the
