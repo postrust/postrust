@@ -137,8 +137,10 @@ impl ReadPlan {
 
         // A computed field is a function of the row it is read from, and the
         // rows here are the statement's result rather than the table's.
-        for field in plan.select.iter_mut() {
-            if let Some(computed) = field.field.computed.as_mut() {
+        let selected = plan.select.iter_mut().map(|field| &mut field.field);
+        let ordered = plan.order.iter_mut().map(|term| &mut term.field);
+        for field in selected.chain(ordered) {
+            if let Some(computed) = field.computed.as_mut() {
                 computed.relation = crate::query::MUTATION_RESULT.to_string();
             }
         }
@@ -260,6 +262,7 @@ fn build_select_fields(items: &[SelectItem], table: &Table) -> Result<Vec<Coerci
                     aggregate_cast: aggregate_cast.clone(),
                     cast: cast.clone(),
                     alias: alias.clone(),
+                    carries_order: false,
                 });
             }
             // Relations are handled separately

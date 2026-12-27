@@ -10,6 +10,8 @@ releases are described by their tags and the pull requests behind them.
 - **`order` takes a column, and no longer a name that only the `select` gives.**
   `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
   are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
+- **Rust**: `postrust_core::plan::CoercibleSelectField` has a new field,
+  `carries_order`, which a struct literal has to name.
 
 ### Fixed
 
@@ -23,6 +25,13 @@ releases are described by their tags and the pull requests behind them.
   representation of its own.
 - **An embed over a function is that of the overload which is called.** It was
   looked up by the first of the name, and could be refused.
+- **Rows are ordered and paged after the embeds have had their say.** With
+  `clients!inner(*)` PostgreSQL may answer by a join, and the order of the rows
+  was then lost. With `clients=is.null` the page was taken first, and came out
+  short. Over a function, and in the answer of a write, `!inner` was applied to
+  the page as well, and `order=clients(name)` was read as the row's own column.
+- **The rows a write answers with can be ordered by a computed column.** It
+  failed. Beside an embedded computed relationship it still does.
 - **A `select` of a computed relationship alone answers with it alone**, and not
   with every column of the table beside it.
 - **A media type that the schema renders is given the columns that were asked

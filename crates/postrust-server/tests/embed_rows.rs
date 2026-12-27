@@ -1,5 +1,6 @@
 //! Embeds and the rows they are part of: what an embed is joined on, whatever
-//! the answer has under its name.
+//! the answer has under its name, and the order and the page of the rows where
+//! an embed decides which of them there are.
 //!
 //! `DATABASE_URL` must name a superuser on a database with
 //! `scripts/init-db.sql` loaded (for `web_anon`). Run with:
@@ -79,7 +80,7 @@ async fn send(
         .uri(format!("{prefix}{}", path.replace(' ', "%20")))
         .header("Accept", accept)
         .header("Content-Type", "application/json")
-        .header("Prefer", "return=representation")
+        .header("Prefer", "return=representation, count=exact")
         .body(Body::from(body.to_string()))
         .unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
@@ -96,7 +97,8 @@ async fn answers(servers: &[(bool, Router)], cases: &[(&str, Value)]) {
         for (request, expected) in cases {
             let (status, body) = send(server, request, "application/json", "").await;
             let context = format!("compat={} {request}: {body}", server.0);
-            assert_eq!(status, StatusCode::OK, "{context}");
+            // 206 for a page of a counted answer.
+            assert!(status.is_success(), "{context}");
             let body: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(&body, expected, "{context}");
         }
@@ -227,4 +229,170 @@ async fn a_media_handler_gets_no_column_of_ours() {
             assert_eq!((status, body.as_str()), (StatusCode::OK, keys), "{request}");
         }
     }
+}
+
+/// Enough rows, stored apart from the order of their keys, for PostgreSQL to
+/// answer by a join whether an embed matched.
+const GOODS: [&str; 8] = [
+    "CREATE TYPE grade AS ENUM ('poor', 'fair', 'good')",
+    "CREATE TABLE makers (id int PRIMARY KEY, name text)",
+    "INSERT INTO makers SELECT g, 'm' || 9 - g FROM generate_series(1, 9) g",
+    "CREATE TABLE goods (id int PRIMARY KEY, maker_id int REFERENCES makers, grade grade)",
+    "INSERT INTO goods SELECT g, nullif(g % 10, 0), \
+     (ARRAY['good', 'poor', 'fair'])[1 + g % 3]::grade \
+     FROM (SELECT * FROM generate_series(1, 300) g ORDER BY g * 37 % 300) g",
+    "CREATE FUNCTION all_goods() RETURNS SETOF goods LANGUAGE sql AS $$ SELECT * FROM goods $$",
+    "CREATE FUNCTION backwards(goods) RETURNS int LANGUAGE sql STABLE AS $$ SELECT -$1.id $$",
+    "ANALYZE goods",
+];
+
+/// The body of a write, and none for a read.
+fn written(request: &str) -> &'static str {
+    match request.starts_with("PATCH") {
+        true => r#"{"grade":null}"#,
+        false => "",
+    }
+}
+
+/// The `id`s of the rows of each answer, which has nothing of ours in it.
+async fn ids(servers: &[(bool, Router)], rows: &str, cases: &[(&str, Value)]) {
+    for server in servers {
+        for (query, expected) in cases {
+            let request = format!("{rows}?{query}");
+            let (status, body) =
+                send(server, &request, "application/json", written(&request)).await;
+            let context = format!("compat={} {request}: {body}", server.0);
+            // 206 for a page of a counted answer.
+            assert!(status.is_success(), "{context}");
+            assert!(!body.contains("pgrst_"), "{context}");
+            let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+            let ids: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+            assert_eq!(&json!(ids), expected, "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn rows_are_ordered_and_paged_after_the_embeds() {
+    let servers = serve("order", &GOODS).await;
+    let cases = [
+        (
+            "select=id,makers!inner(name)&order=id&limit=3",
+            json!([1, 2, 3]),
+        ),
+        (
+            "select=id,makers!inner(name)&order=id.desc&limit=3&offset=1",
+            json!([298, 297, 296]),
+        ),
+        (
+            "select=id,makers!inner()&order=id&offset=268",
+            json!([298, 299]),
+        ),
+        (
+            "select=id,makers()&makers=is.null&order=id&limit=2",
+            json!([10, 20]),
+        ),
+        (
+            "select=id,makers()&makers=not.is.null&order=id.desc&limit=2",
+            json!([299, 298]),
+        ),
+        (
+            "select=id,makers()&or=(makers.is.null)&order=id&limit=1&offset=2",
+            json!([30]),
+        ),
+        // By a column that is not selected, one that is as JSON, a function of
+        // the row, and one of the embed.
+        (
+            "select=id,makers!inner(name)&order=grade,id&limit=2",
+            json!([1, 4]),
+        ),
+        (
+            "select=id,grade,makers!inner(name)&order=grade.desc,id&limit=2",
+            json!([3, 6]),
+        ),
+        (
+            "select=id,makers!inner(name)&order=backwards&limit=2",
+            json!([299, 298]),
+        ),
+        (
+            "select=id,makers(name)&order=makers(name).nullslast,id.desc&limit=2",
+            json!([299, 289]),
+        ),
+        (
+            "select=id,id,makers!inner(name)&order=id&limit=2",
+            json!([1, 2]),
+        ),
+    ];
+    ids(&servers, "/goods", &cases).await;
+    ids(&servers, "/rpc/all_goods", &cases).await;
+
+    // The rows a write answers with. All it writes is there, whatever the page.
+    ids(
+        &servers,
+        "PATCH /goods",
+        &[
+            (
+                "id=lt.5&select=id,makers!inner(name)&order=id.desc&limit=2",
+                json!([4, 3]),
+            ),
+            (
+                "id=lt.5&select=id,makers(name)&order=makers(name),id&limit=2",
+                json!([4, 3]),
+            ),
+            (
+                "id=gt.297&select=id,makers!inner(name)&order=id&limit=1",
+                json!([298]),
+            ),
+            ("id=lt.5&select=id&order=backwards", json!([4, 3, 2, 1])),
+        ],
+    )
+    .await;
+    let (_, body) = send(
+        &servers[0],
+        "/goods?select=count()&grade=is.null",
+        "text/csv",
+        "",
+    )
+    .await;
+    assert_eq!(body, "count\n7\n");
+    let csv = "/goods?select=a:id,b:id,makers!inner(name)&order=backwards&limit=1";
+    let (_, body) = send(&servers[0], csv, "text/csv", "").await;
+    assert_eq!(body, "a,b,makers\n299,299,\"{\"\"name\"\":\"\"m0\"\"}\"\n");
+}
+
+/// What cannot be ordered by is refused, and not left out or added to what the
+/// rows are grouped by.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn an_order_that_cannot_be_is_refused() {
+    let servers = serve("refused", &GOODS).await;
+    for server in &servers {
+        for (request, code) in [
+            ("/goods?select=id&order=makers(name)", "PGRST108"),
+            ("/goods?order=makers(name)&limit=2", "PGRST108"),
+            ("/rpc/all_goods?select=id&order=makers(name)", "PGRST108"),
+            (
+                "PATCH /goods?id=eq.1&select=id&order=makers(name)",
+                "PGRST108",
+            ),
+            (
+                "/goods?select=grade,id.count(),makers!inner()&order=id",
+                "42803",
+            ),
+        ] {
+            let (status, body) = send(server, request, "application/json", written(request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {body}");
+            assert!(!server.0 || body.contains(code), "{request}: {body}");
+        }
+    }
+    let grouped = "/goods?select=maker_id,id.count(),makers!inner()&order=maker_id.desc&limit=1";
+    let expected = json!([{"maker_id": 9, "count": 30}]);
+    // By the count, which goes by its name alone.
+    let counted = "/goods?select=maker_id,n:count(),makers!inner()&order=count,maker_id&limit=1";
+    let fewest = json!([{"maker_id": 1, "n": 30}]);
+    answers(&servers, &[(grouped, expected), (counted, fewest)]).await;
+    // A name like that of a column to order by is a name like any other.
+    let named = "/goods?select=pgrst_order_x:id.max()";
+    answers(&servers, &[(named, json!([{"pgrst_order_x": 300}]))]).await;
 }

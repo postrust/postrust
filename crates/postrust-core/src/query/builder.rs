@@ -33,9 +33,12 @@ impl QueryBuilder {
             ));
         }
 
+        // The rows are called what the FROM clause above calls them.
+        let rows = plan.from_alias.as_deref().unwrap_or(&plan.from.name);
+
         // SELECT columns
         for field in &plan.select {
-            let col_frag = Self::build_select_field(field)?;
+            let col_frag = Self::build_select_field(field, rows)?;
             builder = builder.column_raw(col_frag);
         }
 
@@ -49,7 +52,11 @@ impl QueryBuilder {
         // row per distinct combination of those columns, so every one of them
         // has to be grouped -- PostgreSQL rejects the query otherwise.
         if plan.select.iter().any(|f| f.aggregate.is_some()) {
-            for field in plan.select.iter().filter(|f| f.aggregate.is_none()) {
+            // Not by what is only there to be ordered by. PostgreSQL refuses to
+            // order by what the rows are not grouped by, and grouping by it
+            // would answer something else.
+            let plain = plan.select.iter().filter(|f| f.aggregate.is_none());
+            for field in plain.filter(|f| !f.carries_order) {
                 builder = builder.group_by(&field.field.name);
             }
         }
@@ -75,9 +82,17 @@ impl QueryBuilder {
         Ok(builder.build())
     }
 
-    /// Build a SELECT field.
-    fn build_select_field(field: &CoercibleSelectField) -> Result<SqlFragment> {
+    /// Build a SELECT field. `rows` is the name that the query's rows go by.
+    fn build_select_field(field: &CoercibleSelectField, rows: &str) -> Result<SqlFragment> {
         let mut frag = SqlFragment::new();
+
+        // As it would be in ORDER BY.
+        if field.carries_order {
+            frag.push(&Self::order_sql(&field.field, rows));
+            frag.push(" AS ");
+            frag.push(&escape_ident(&Self::output_name(field)));
+            return Ok(frag);
+        }
 
         // `*` reaches here only where the columns are not known ahead of time
         // -- a function's result, where the plan has no table to expand it
@@ -610,22 +625,17 @@ impl QueryBuilder {
         Ok(frag)
     }
 
-    /// Build an ORDER BY term over `rows`, the name the rows go by.
-    ///
-    /// A column is written with that name. On its own it would mean the column
-    /// of the *result*, where there is one of the same name, and what is
-    /// selected there need not sort alike: an enum that is rendered as JSON
-    /// sorts by its letters, and an alias is another column altogether.
-    fn build_order_term(term: &CoercibleOrderTerm, rows: &str) -> OrderExpr {
+    /// What a term of the order sorts by.
+    fn order_sql(field: &crate::plan::CoercibleField, rows: &str) -> String {
         // A computed field is a call, not a column, and ordering by its name
         // asks for a column the table does not have. Everything that reads a
         // field reference has to go through the same place, or the ones that
         // do not silently mean something else.
-        let mut order = if term.field.json_path.is_empty() && term.field.computed.is_none() {
-            OrderExpr::raw(Self::qualified_column_sql(Some(rows), &term.field))
+        if field.json_path.is_empty() && field.computed.is_none() {
+            Self::qualified_column_sql(Some(rows), field)
         } else {
             let mut frag = SqlFragment::new();
-            push_field_ref(&mut frag, &term.field);
+            push_field_ref(&mut frag, field);
             // `OrderExpr` carries SQL and no parameters, so anything bound
             // here would be dropped and every `$n` after it would be reading
             // the wrong value -- silently, and only for the requests that take
@@ -636,8 +646,18 @@ impl QueryBuilder {
                 "an ORDER BY term bound a parameter, which this discards: {}",
                 frag.sql()
             );
-            OrderExpr::raw(frag.sql())
-        };
+            frag.sql().to_string()
+        }
+    }
+
+    /// Build an ORDER BY term over `rows`, the name the rows go by.
+    ///
+    /// A column is written with that name. On its own it would mean the column
+    /// of the *result*, where there is one of the same name, and what is
+    /// selected there need not sort alike: an enum that is rendered as JSON
+    /// sorts by its letters, and an alias is another column altogether.
+    fn build_order_term(term: &CoercibleOrderTerm, rows: &str) -> OrderExpr {
+        let mut order = OrderExpr::raw(Self::order_sql(&term.field, rows));
 
         if let Some(dir) = &term.direction {
             order = match dir {
@@ -937,13 +957,17 @@ impl QueryBuilder {
             frag.push(&from_qi(&qi));
             frag.push("(");
         }
+        let rows = match read.map(|tree| tree.root.from.name.as_str()) {
+            None | Some("") => &plan.function.name,
+            Some(alias) => alias,
+        };
         match read.filter(|tree| !tree.root.select.is_empty()) {
             Some(tree) => {
                 for (i, field) in tree.root.select.iter().enumerate() {
                     if i > 0 {
                         frag.push(", ");
                     }
-                    let column = Self::build_select_field(field)?;
+                    let column = Self::build_select_field(field, rows)?;
                     frag.append(column);
                 }
             }
@@ -1064,10 +1088,6 @@ impl QueryBuilder {
                 frag.append(expr);
             }
 
-            let rows = match tree.root.from.name.as_str() {
-                "" => &plan.function.name,
-                alias => alias,
-            };
             for (i, term) in tree.root.order.iter().enumerate() {
                 frag.push(if i == 0 { " ORDER BY " } else { ", " });
                 let order = Self::build_order_term(term, rows).into_fragment();
@@ -1095,6 +1115,10 @@ impl QueryBuilder {
 /// uncast, preserving the previous behaviour.
 /// What the names of the columns that relationships join on begin with.
 pub const JOIN_PREFIX: &str = "pgrst_join_";
+
+/// What the names of the columns that carry a term of the order begin with, for
+/// the query around to order by.
+pub const ORDER_PREFIX: &str = "pgrst_order_";
 
 /// The column that says whether a row was created or merged into.
 pub const INSERTED_COLUMN: &str = "pgrst_inserted";
@@ -1622,7 +1646,7 @@ mod tests {
         let render = |cast: &str| {
             let mut field = CoercibleSelectField::simple("nums", "integer");
             field.cast = Some(cast.to_string());
-            QueryBuilder::build_select_field(&field)
+            QueryBuilder::build_select_field(&field, "lists")
                 .unwrap()
                 .sql()
                 .to_string()

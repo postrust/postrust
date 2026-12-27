@@ -376,6 +376,11 @@ fn get_returning_columns(request: &ApiRequest, table: &Table, creates: bool) -> 
 
     let everything = || -> Vec<String> { table.column_names().map(str::to_string).collect() };
 
+    let computed = |name: &str| {
+        table
+            .get_computed_column(name)
+            .is_some_and(|column| !column.takes_arguments)
+    };
     let mut wanted: Vec<String> = Vec::new();
 
     // `headers-only` reads no columns but still needs the key.
@@ -386,11 +391,7 @@ fn get_returning_columns(request: &ApiRequest, table: &Table, creates: bool) -> 
         for item in &request.query_params.select {
             match item {
                 SelectItem::Field { field, .. } => {
-                    if field.name == "*"
-                        || table
-                            .get_computed_column(&field.name)
-                            .is_some_and(|c| !c.takes_arguments)
-                    {
+                    if field.name == "*" || computed(&field.name) {
                         return everything();
                     }
                     wanted.push(field.name.clone());
@@ -410,6 +411,10 @@ fn get_returning_columns(request: &ApiRequest, table: &Table, creates: bool) -> 
             }
             for term in terms {
                 if let crate::api_request::OrderTerm::Field { field, .. } = term {
+                    // A computed column takes the whole row.
+                    if computed(&field.name) {
+                        return everything();
+                    }
                     wanted.push(field.name.clone());
                 }
             }
