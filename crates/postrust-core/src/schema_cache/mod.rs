@@ -95,6 +95,36 @@ mod pairs {
     }
 }
 
+/// The parts of a name as PostgreSQL writes it, `api."Order"`, without the
+/// quotes it puts around one that needs them.
+fn unquoted(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.next_if_eq(&'"').is_some() => part.push('"'),
+            '"' => quoted = !quoted,
+            '.' if !quoted => parts.push(std::mem::take(&mut part)),
+            _ => part.push(c),
+        }
+    }
+    parts.push(part);
+    parts
+}
+
+/// The row type a function returns, by the name a table of it would have.
+fn row_type(routine: &Routine) -> Option<QualifiedIdentifier> {
+    match unquoted(routine.return_type.type_name()?).as_slice() {
+        [schema, name] => Some(QualifiedIdentifier::new(schema, name)),
+        // Not a type, and no table of that name either.
+        [name] if name == "record" => None,
+        [name] => Some(QualifiedIdentifier::new(&routine.schema, name)),
+        _ => None,
+    }
+}
+
 impl SchemaCache {
     /// Load schema cache from the database.
     #[cfg(feature = "sqlx")]
@@ -200,6 +230,16 @@ impl SchemaCache {
         // Load routines
         let routines = queries::load_routines(&mut tx, schemas).await?;
         info!("Loaded {} routines", routines.len());
+
+        // The rows of a table are shaped by the table, so its columns need not
+        // be kept once more for every function that returns them.
+        let mut routines = routines;
+        for routine in routines.values_mut().flatten() {
+            let is_table = row_type(routine).is_some_and(|table| tables.contains_key(&table));
+            if routine.returns_composite && is_table {
+                routine.output_columns.clear();
+            }
+        }
 
         // Load timezone names
         let timezones = queries::load_timezones(&mut tx).await?;
@@ -361,9 +401,8 @@ impl SchemaCache {
     /// the call: its result can be selected from, filtered, ordered, paged and
     /// embedded on, all of which need a table to resolve columns against.
     ///
-    /// `format_type` may or may not qualify the name, depending on the search
-    /// path it was rendered against, so both spellings are tried -- and an
-    /// unqualified one is looked for in the function's own schema.
+    /// A row type is named with its schema. One without is looked for in the
+    /// function's own.
     pub fn routine_returned_table(&self, qi: &QualifiedIdentifier) -> Option<&Table> {
         self.returned_table(self.get_routines(qi)?.first()?)
     }
@@ -380,12 +419,7 @@ impl SchemaCache {
         if !routine.returns_composite {
             return None;
         }
-        let type_name = routine.return_type.type_name()?;
-        let candidate = match type_name.split_once('.') {
-            Some((schema, name)) => QualifiedIdentifier::new(schema, name),
-            None => QualifiedIdentifier::new(&routine.schema, type_name),
-        };
-        self.get_table(&candidate)
+        self.get_table(&row_type(routine)?)
     }
 
     /// The function that renders a value of `pg_type` as `target`, if the

@@ -3,6 +3,132 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+- **`order` takes a column, and no longer a name that only the `select` gives.**
+  `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
+  are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
+
+### Fixed
+
+- **A `$` and a number in a `like` pattern, a JSON key or a column's name is
+  left as it is.** The number was counted on with the statement's parameters, so
+  `PATCH /items?v=like.*$1` looked for values that end in `$2`, and one filtered
+  by a column `a$1` read the column `a$2` where there is one: either updated the
+  wrong rows. A read or a `DELETE` with another filter before it did the same.
+  Patterns have been affected since 3.4.0, keys and names in every release up to
+  5.0.0. If rows may have been changed by one, look in your access log
+  for a `PATCH` or `DELETE` with a `$` and a digit in any of the three.
+- **The OpenAPI document of a large schema takes less memory and time.** For
+  5,000 tables one request took 2.5 GB and 6 seconds; it takes 450 MB and one
+  second. The query also looked each column's domain up in a list of all of
+  them.
+- **A request's role needs no right to `information_schema` to get the
+  document.** It was refused, with `42501` in compatibility mode.
+- **The document has the columns the schema cache has.** One added since the
+  cache was loaded, or that no role may use, was listed, and refused when asked
+  for. PostgREST does list the latter. Of two foreign keys
+  on one column it names the one PostgREST does.
+- **A `PGRST_OPENAPI_SERVER_PROXY_URI` that is not an absolute URL is warned
+  about** at start-up. The document at the root cannot use it.
+### Upgrading
+
+- **`order` takes a column, and no longer a name that only the `select` gives.**
+  `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
+  are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
+- **Rust**: `postrust_core::plan::CoercibleSelectField` has a new field,
+  `native`, which a struct literal has to name.
+  `carries_order`, which a struct literal has to name.
+- **Rust**: `postrust_core::ReadPlan` has a new field, `conditions`, which a
+  struct literal has to name. `LogicTree::names_only` is gone; `tests_embed` says
+  whether a tree asks after an embed at all.
+
+### Fixed
+
+- **`order` sorts by the column, not by what the answer has under its name.** An
+  enum that was also selected, `select=*` included, sorted by its letters rather
+  than in the enum's own order, and an array by its length first. With
+  `select=id:name&order=id` the rows came ordered by name.
+- **An insert that asks for nothing back takes no right to read.** The primary
+  key was returned all the same, so a role with `INSERT` alone, or one that a
+  row security policy lets insert and not select, was refused with `42501`.
+  `return=representation`, `return=headers-only` and `merge-duplicates` still
+  read what they need.
+- **A write whose `select` names an embed is carried out where no rows are
+  asked for.** It was 400 `42601`.
+- **A query with an empty part, `?id=eq.1&`, is read.** It was refused with 400
+  `PGRST100`, and on a function with 404 `PGRST202`.
+- **A cast or a JSON path on a column of an embed is applied**, in
+  `clients(id::text,settings->theme)`. It was ignored without an error, and the
+  whole column was answered under its own name. Beside a `*` it still is, and
+  an aggregate in an embed is still ignored.
+- **An embed is joined on the column itself**, not on what the answer has under
+  its name. `select=client_id:name,clients(*)` and `select=client_id::text,clients(*)`
+  failed, and so did an embed by a key that is an enum or has a data
+  representation of its own.
+- **An embed over a function is that of the overload which is called.** It was
+  looked up by the first of the name, and could be refused.
+- **Rows are ordered and paged after the embeds have had their say.** With
+  `clients!inner(*)` PostgreSQL may answer by a join, and the order of the rows
+  was then lost. With `clients=is.null` the page was taken first, and came out
+  short. Over a function, and in the answer of a write, `!inner` was applied to
+  the page as well, and `order=clients(name)` was read as the row's own column.
+- **A filter on the name of an embed is no longer left out** unless it is
+  `is.null`. With `select=*,clients(*)`, `clients=eq.1` was dropped, and every
+  row answered. It is a filter on a column, and refused where the table has none
+  of that name, as in PostgREST. `is.null` on a spread, `...clients()`, was
+  dropped too. So `clients=is.not_null`, which did ask after the embed, is about
+  a column: write `not.is.null`. Where a column and an embed share a name,
+  `is.null` is about the embed alone.
+- **`or` and `and` take an embed and a column together**, as in
+  `or=(clients.is.null,name.eq.x)`. They were refused.
+- **`select=*,clients()&clients.id=eq.1` does not fail after the same request
+  without the filter.** It answered 503, `08P01`, from the connection that had
+  served the other one.
+- **The rows a write answers with can be ordered by a computed column.** It
+  failed. Beside an embedded computed relationship it still does.
+- **A `select` of a computed relationship alone answers with it alone**, and not
+  with every column of the table beside it.
+- **A media type that the schema renders is given the columns that were asked
+  for.** Those selected to join an embed were passed on as well.
+- **A `time with time zone` is answered**, `"03:04:05+02"`. It was null.
+- **A `real` has its own digits**, `0.1` where it was `0.10000000149011612`, and
+  a `NaN` in one is `"NaN"` where it was null.
+- **`max`, `min`, `sum` and `avg` answer over an array, an enum, an `interval`
+  and `money`**, cast or not, and over a `real` with a `NaN` or an infinity in
+  it. They gave null.
+- **A filter on a `PATCH`, `PUT` or `DELETE` compares as the column's type**, as
+  on a `GET`. On a `timestamp`, a `time`, an array, an enum or a
+  `double precision` it compared with text, and was refused. On a `citext`, or
+  another type that casts to text, it was compared as text: `DELETE
+  /t?name=eq.ABC` now also finds `abc`, as the `GET` does.
+- **A column of a type in any schema can be written and filtered** over REST,
+  also where the type's name takes quotes, `"OrderStatus"`. Only the bare name
+  was used, so a type that is not on the request's `search_path` was not found.
+  To write one takes `USAGE` on its schema, to filter by one does not.
+- **A filter on an array of `char(n)` or `bit(n)` works.**
+- **A `like` pattern with a NUL in it is 400** where it was 503.
+- The statement in a trace, with `PGRST_OTEL_DB_STATEMENT`, holds the values of
+  filters on some types, as it has held `like` patterns and JSON keys. The
+  documentation said that it holds none, and says which now.
+- For Rust: `postrust_core::schema_cache::Column` has two new fields,
+  `qualified_type` and `foreign_type`, which a struct literal has to name.
+- **`order` sorts by the column, not by what the answer has under its name.** An
+  enum that was also selected, `select=*` included, sorted by its letters rather
+  than in the enum's own order, and an array by its length first. With
+  `select=id:name&order=id` the rows came ordered by name.
+- **A function's rows are read as a table's whatever row type it returns**: a
+  composite type, a table in a schema that is not exposed or that no role of the
+  API may use, a partition, or a table whose name takes quotes. A field of a type
+  this server does not decode itself, an array say, was null in them, and
+  `select`, filters and `order` were ignored.
+- **A field of a function's rows is written as its type writes it.** One of a
+  domain with a data representation was written by that, for `RETURNS TABLE`,
+  which PostgREST does for the columns of a table alone.
+- **The rows of a function can be aggregated** by its other columns.
+
 ## 5.0.0
 
 A plugin API, and what was built on it: Hasura metadata read directly, event

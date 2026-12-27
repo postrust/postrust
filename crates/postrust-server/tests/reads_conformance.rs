@@ -96,6 +96,21 @@ async fn schema() {
              first_id int REFERENCES {s}.todos(id))"
         ),
         format!("INSERT INTO {s}.lists VALUES (1, 'one', 1), (2, 'two', 3)"),
+        // An enum whose order is not that of its letters.
+        format!("CREATE TYPE {s}.stage AS ENUM ('todo', 'done', 'archived')"),
+        format!("CREATE TABLE {s}.tasks (id int PRIMARY KEY, stage {s}.stage)"),
+        format!("INSERT INTO {s}.tasks VALUES (1, 'done'), (2, 'todo'), (3, 'archived')"),
+        format!(
+            "CREATE FUNCTION {s}.all_tasks() RETURNS SETOF {s}.tasks LANGUAGE sql AS \
+             $$ SELECT * FROM {s}.tasks $$"
+        ),
+        // Types whose text only PostgreSQL writes as it should be.
+        format!("CREATE TABLE {s}.clocks (id int PRIMARY KEY, tz timetz, r real)"),
+        format!("INSERT INTO {s}.clocks VALUES (1, '03:04:05+02', 0.1), (2, NULL, 'NaN')"),
+        format!("CREATE TABLE {s}.rates (r real PRIMARY KEY, name text)"),
+        format!("CREATE TABLE {s}.rated (id int, r real REFERENCES {s}.rates)"),
+        format!("INSERT INTO {s}.rates VALUES (0.1, 'tenth')"),
+        format!("INSERT INTO {s}.rated VALUES (1, 0.1)"),
         // Arrays and JSON.
         format!("CREATE TABLE {s}.arrays (id int PRIMARY KEY, nums int[], data jsonb)"),
         format!(
@@ -129,12 +144,62 @@ async fn schema() {
             "CREATE FUNCTION {s}.three_rows() RETURNS TABLE(n int, label text) LANGUAGE sql AS \
              $$ SELECT g, 'n' || g FROM generate_series(1, 3) g $$"
         ),
+        // And rows of a type that no table in the cache has.
+        format!("CREATE TYPE {s}.tagged AS (n int, tags text[], at timestamptz)"),
+        format!(
+            "CREATE FUNCTION {s}.tagged_rows() RETURNS SETOF {s}.tagged LANGUAGE sql AS \
+             $$ VALUES (1, '{{a,b}}'::text[], '2026-01-02Z'::timestamptz), \
+             (2, '{{c}}', '2025-01-02Z') $$"
+        ),
+        format!("CREATE TABLE {s}.\"Odd\" (n int, tags text[])"),
+        format!("INSERT INTO {s}.\"Odd\" VALUES (1, '{{a}}')"),
+        format!(
+            "CREATE FUNCTION {s}.odd_rows() RETURNS SETOF {s}.\"Odd\" LANGUAGE sql AS \
+             $$ SELECT * FROM {s}.\"Odd\" $$"
+        ),
+        format!("CREATE TABLE {s}.parts (n int, tags text[]) PARTITION BY RANGE (n)"),
+        format!("CREATE TABLE {s}.part PARTITION OF {s}.parts FOR VALUES FROM (0) TO (9)"),
+        format!("INSERT INTO {s}.parts VALUES (1, '{{p}}')"),
+        format!(
+            "CREATE FUNCTION {s}.part_rows() RETURNS SETOF {s}.part LANGUAGE sql AS \
+             $$ SELECT * FROM {s}.part $$"
+        ),
+        // One in a schema that is not exposed, one that no role of the API may
+        // read, and a type with fields of other types.
+        format!("DROP SCHEMA IF EXISTS {s}_hidden CASCADE"),
+        format!("CREATE SCHEMA {s}_hidden"),
+        format!("CREATE TABLE {s}_hidden.secrets (id int, tags text[])"),
+        format!("INSERT INTO {s}_hidden.secrets VALUES (1, '{{h}}'), (2, '{{i}}')"),
+        format!(
+            "CREATE FUNCTION {s}.hidden_rows() RETURNS SETOF {s}_hidden.secrets LANGUAGE sql \
+             SECURITY DEFINER AS $$ SELECT * FROM {s}_hidden.secrets $$"
+        ),
+        // Tables that could be taken for what a function returns: one with the
+        // name of a type in another schema, and one named as no type at all.
+        format!("CREATE TABLE {s}.secrets (other int)"),
+        format!("CREATE TABLE {s}.record (other int)"),
+        format!("CREATE TYPE {s}.shade AS ENUM ('light', 'dark')"),
+        format!(
+            "CREATE TYPE {s}.painted AS (id int, shade {s}.shade, color public.rc_color, \
+             span interval)"
+        ),
+        format!(
+            "CREATE FUNCTION {s}.painted_rows() RETURNS SETOF {s}.painted LANGUAGE sql AS \
+             $$ VALUES (1, 'dark'::{s}.shade, 255::public.rc_color, '1 day'::interval), \
+             (2, 'light', 1, '2 days') $$"
+        ),
         format!("CREATE FUNCTION {s}.answer() RETURNS int LANGUAGE sql AS $$ SELECT 42 $$"),
         format!(
             "CREATE FUNCTION {s}.all_todos() RETURNS SETOF {s}.todos LANGUAGE sql AS \
              $$ SELECT * FROM {s}.todos $$"
         ),
         format!("GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO web_anon"),
+        format!("CREATE TABLE {s}.locked (id int, tags text[])"),
+        format!("INSERT INTO {s}.locked VALUES (1, '{{l}}'), (2, '{{m}}')"),
+        format!(
+            "CREATE FUNCTION {s}.unlocked() RETURNS SETOF {s}.locked LANGUAGE sql \
+             SECURITY DEFINER AS $$ SELECT * FROM {s}.locked $$"
+        ),
         format!("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {s} TO web_anon"),
     ];
     for statement in statements {
@@ -152,6 +217,7 @@ async fn router(compat_mode: bool) -> Router {
     config.db_anon_role = Some("web_anon".to_string());
     config.db_pool_size = 2;
     config.compat_mode = compat_mode;
+    config.db_aggregates_enabled = true;
     Builder::new(config, Host::SERVER)
         .build()
         .await
@@ -408,6 +474,182 @@ async fn reads_match_postgrest() {
         assert_eq!(body, json!([{"n": 3, "label": "n3"}]), "compat={compat}");
         let (_, body) = ask("/rpc/three_rows?select=n::text&n=eq.2").await;
         assert_eq!(body, json!([{"n": "2"}]), "compat={compat}");
+
+        // Ordered by the column, whatever the answer has under its name: the
+        // enum rendered as JSON, or another column altogether.
+        for rows in ["/tasks", "/rpc/all_tasks"] {
+            for (query, expected) in [
+                (
+                    "select=stage&order=stage",
+                    json!([{"stage": "todo"}, {"stage": "done"}, {"stage": "archived"}]),
+                ),
+                (
+                    "order=stage.desc&limit=1",
+                    json!([{"id": 3, "stage": "archived"}]),
+                ),
+                (
+                    "select=id:stage&order=id",
+                    json!([{"id": "done"}, {"id": "todo"}, {"id": "archived"}]),
+                ),
+                (
+                    "select=stage,id.count()&order=stage&limit=1",
+                    json!([{"stage": "todo", "count": 1}]),
+                ),
+            ] {
+                let (status, body) = get(&router, compat, &format!("{rows}?{query}")).await;
+                assert_eq!(status, StatusCode::OK, "compat={compat} {body}");
+                assert_eq!(body, expected, "compat={compat} {rows}?{query}");
+            }
+        }
+
+        // A name that only the select gives is none to order by.
+        for query in [
+            "select=x:stage&order=x",
+            "select=total:id.count()&order=total",
+        ] {
+            let (status, body) = get(&router, compat, &format!("/tasks?{query}")).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "compat={compat} {query} {body}"
+            );
+        }
+        // A `timetz` was null, and a `real` 0.10000000149011612.
+        let (_, body) = ask("/clocks?order=id").await;
+        assert_eq!(
+            body,
+            json!([{"id": 1, "tz": "03:04:05+02", "r": 0.1}, {"id": 2, "tz": null, "r": "NaN"}]),
+            "compat={compat}"
+        );
+        // So were they as the result of an aggregate, and an array still was.
+        let (status, body) =
+            ask("/clocks?select=tz.max(),s:r.min(),n:r.min()::float4&id=eq.1").await;
+        assert_eq!(status, StatusCode::OK, "compat={compat} {body}");
+        assert_eq!(
+            body,
+            json!([{"max": "03:04:05+02", "s": 0.1, "n": 0.1}]),
+            "compat={compat}"
+        );
+        for (query, expected) in [
+            ("select=count()::real", json!([{"count": 2}])),
+            (
+                "select=tz::timetz.max(),r::real.min()",
+                json!([{"max": "03:04:05+02", "min": 0.1}]),
+            ),
+            // In the order of the type, which for a `real` ends with NaN, and
+            // for JSON begins with what is text.
+            ("select=r&order=r", json!([{"r": 0.1}, {"r": "NaN"}])),
+            ("select=r&order=r.desc&limit=1", json!([{"r": "NaN"}])),
+        ] {
+            let (status, body) = get(&router, compat, &format!("/clocks?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {query} {body}");
+            assert_eq!(body, expected, "compat={compat} {query}");
+        }
+        let (_, body) = ask("/arrays?select=nums.max(),c:nums.count()").await;
+        assert_eq!(body, json!([{"max": [4, 5], "c": 3}]), "compat={compat}");
+        // An embed is joined on the value, and not on how it is rendered.
+        let (_, body) = ask("/rated?select=r,rates(*)").await;
+        assert_eq!(
+            body,
+            json!([{"r": 0.1, "rates": {"r": 0.1, "name": "tenth"}}]),
+            "compat={compat}"
+        );
+        let (_, body) = ask("/clocks?select=a:tz::timetz,b:r::float4&id=eq.1").await;
+        assert_eq!(
+            body,
+            json!([{"a": "03:04:05+02", "b": 0.1}]),
+            "compat={compat}"
+        );
+
+        // C8: a column of an embed is cast and reached into as one of the
+        // table itself. Both were ignored, and the whole column came.
+        for (path, expected) in [
+            (
+                "/lists?select=id,todos(id::text,n:label_color::text)&id=eq.2",
+                json!([{"id": 2, "todos": {"id": "3", "n": "\"#123456\""}}]),
+            ),
+            (
+                "/pets?select=id,owners(id,name::varchar)&id=eq.1",
+                json!([{"id": 1, "owners": {"id": 1, "name": "o"}}]),
+            ),
+            (
+                "/owners?select=pets(data->rank,r:data->>rank,s:data->>rank::int)&pets.id=eq.1",
+                json!([{"pets": [{"rank": 3, "r": "3", "s": 3}]}]),
+            ),
+            (
+                "/lists?select=id,...todos(n:id::text,name)&id=eq.2",
+                json!([{"id": 2, "n": "3", "name": "c"}]),
+            ),
+            (
+                "/owners?select=pets(count::text)",
+                json!([{"pets": [{"count": "3"}]}]),
+            ),
+            (
+                "/owners?select=id,...pets(data->>rank)&pets.order=id",
+                json!([{"id": 1, "rank": ["3", "1", "2"]}]),
+            ),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(body, expected, "compat={compat} {path}");
+        }
+        // The rows of any other row type are read as a table's. A field this server does not
+        // decode itself was null, and what was asked of the rows was ignored.
+        for (query, expected) in [
+            (
+                "select=n,tags&order=n",
+                json!([{"n": 1, "tags": ["a", "b"]}, {"n": 2, "tags": ["c"]}]),
+            ),
+            ("select=n&tags=cs.{c}", json!([{"n": 2}])),
+            ("select=n&tags=eq.{a,b}", json!([{"n": 1}])),
+            ("select=n&at=lt.2025-06-01T00:00:00Z", json!([{"n": 2}])),
+            (
+                "select=at,n.sum()&order=at&limit=1",
+                json!([{"at": "2025-01-02T00:00:00+00:00", "sum": 2}]),
+            ),
+        ] {
+            let path = format!("/rpc/tagged_rows?{query}");
+            let (status, body) = get(&router, compat, &path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(body, expected, "compat={compat} {path}");
+        }
+        let (status, _) = ask("/rpc/tagged_rows?select=nope").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "compat={compat}");
+        let (_, body) = ask("/rpc/odd_rows").await;
+        assert_eq!(body, json!([{"n": 1, "tags": ["a"]}]), "compat={compat}");
+        let (_, body) = ask("/rpc/part_rows").await;
+        assert_eq!(body, json!([{"n": 1, "tags": ["p"]}]), "compat={compat}");
+        for (path, expected) in [
+            (
+                "/rpc/hidden_rows?select=tags&id=eq.1",
+                json!([{"tags": ["h"]}]),
+            ),
+            (
+                "/rpc/unlocked?select=tags&id=eq.2",
+                json!([{"tags": ["m"]}]),
+            ),
+            (
+                "/rpc/painted_rows?select=id&shade=eq.dark",
+                json!([{"id": 1}]),
+            ),
+            (
+                "/rpc/painted_rows?select=id&span=gt.1 day",
+                json!([{"id": 2}]),
+            ),
+            (
+                "/rpc/painted_rows?select=id&order=shade",
+                json!([{"id": 2}, {"id": 1}]),
+            ),
+            // A field's domain is not written as a column's is.
+            (
+                "/rpc/painted_rows?select=color&color=eq.255",
+                json!([{"color": 255}]),
+            ),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(body, expected, "compat={compat} {path}");
+        }
 
         // OUT parameters: one row.
         let (_, plain) = ask("/rpc/out_params").await;

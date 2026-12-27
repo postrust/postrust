@@ -51,7 +51,7 @@ warning naming the route and saying the table is still served at `/api/<table>`.
 | `Allow` on a CORS preflight | Sent | Not sent: the preflight is answered without looking the resource up | Nothing |
 | Response type for `Accept: application/vnd.pgrst.array+json` | That type | `application/json`, or `application/vnd.pgrst.array+json;nulls=stripped` when that was asked for | Nothing |
 | `GET /` with an `Accept` other than JSON, OpenAPI or `*/*` | The directory, as JSON | 406 `PGRST107` | Nothing |
-| PostgREST's OpenAPI document, with `PGRST_OPENAPI_ROOT=true` | At `/api`, when `Accept` names `application/openapi+json`; `basePath` is `/api` | At `/`, for any `Accept` it can answer; `basePath` is `/` | `Accept: application/openapi+json` |
+| PostgREST's OpenAPI document, with `PGRST_OPENAPI_ROOT=true` | At `/api`, when `Accept` names `application/openapi+json`; `basePath` is `/api` | At `/`, for any `Accept` it can answer; `basePath` is `/`, or the path of `PGRST_OPENAPI_SERVER_PROXY_URI` | `Accept: application/openapi+json` |
 | The admin UI's OpenAPI document | Paths with the `/api` prefix | Paths without it | Nothing |
 | `OPTIONS` preflight | Answers for paths under `/api` | Also answers for the REST paths at the root | Nothing |
 | Object key order | Alphabetical | Alphabetical, unless built with `compat-key-order` | The build feature; independent of the mode |

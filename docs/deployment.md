@@ -618,8 +618,8 @@ open `auth`, `plan`, `db.query` and `render` spans beneath it, at debug. The
 `db.query` span carries `db.system`, `db.operation.name` (`select`, `insert`,
 `update`, `delete`, `call`) and `db.collection.name`; set
 `PGRST_OTEL_DB_STATEMENT=true` to add the main statement as `db.query.text`.
-The statement is parameterized, so request values are not in it, but table,
-column and function names are.
+The statement is parameterized, so most request values are not in it, but table,
+column and function names are; [observability](observability.md) has the rest.
 
 **Request id.** A client's `x-request-id` is used when it is one value of at
 most 128 visible ASCII characters; otherwise the server makes a UUID. Either

@@ -868,11 +868,11 @@ async fn execute_plan<'s, S: State>(
                                 returning
                             }
                         };
-                        if !returning.iter().any(|c| c == PARENT_ROW_COLUMN) {
-                            returning.push(PARENT_ROW_COLUMN.to_string());
-                        }
                         // A mutation that returns no body has no read tree,
                         // and nothing to embed into either.
+                        if read.is_some() && !returning.iter().any(|c| c == PARENT_ROW_COLUMN) {
+                            returning.push(PARENT_ROW_COLUMN.to_string());
+                        }
                         if let Some(read) = read.as_mut() {
                             if !read.root.select.iter().any(|field| {
                                 field.alias.as_deref() == Some(PARENT_ROW_COLUMN)
@@ -892,8 +892,10 @@ async fn execute_plan<'s, S: State>(
 
                 if let Some(tree) = tree {
                     // An empty select means every column; naming the row would
-                    // otherwise replace them rather than join them.
-                    if tree.root.select.is_empty() {
+                    // otherwise replace them rather than join them. One that
+                    // names embeds alone is not empty, though no column is left
+                    // of it here.
+                    if tree.root.select.is_empty() && api_request.query_params.select.is_empty() {
                         tree.root
                             .select
                             .push(postrust_core::plan::CoercibleSelectField::simple("*", ""));
@@ -910,6 +912,8 @@ async fn execute_plan<'s, S: State>(
                             aggregate_cast: None,
                             cast: None,
                             alias: Some(PARENT_ROW_COLUMN.to_string()),
+                            native: false,
+                            carries_order: false,
                         });
                 }
                 adjusted
@@ -989,6 +993,9 @@ async fn execute_plan<'s, S: State>(
                 && declared_media_type(db_plan, api_request).is_none()
                 && (!is_mutation(db_plan) || wants_representation(api_request));
             let mut db_plan = db_plan.clone();
+            if let (true, Some(tree)) = (selects_embeds(api_request), read_tree_mut(&mut db_plan)) {
+                one_of_each_name(&mut tree.root.select);
+            }
             let csv_columns = match as_csv {
                 true => native_columns(&mut db_plan),
                 false => None,
@@ -1056,15 +1063,18 @@ async fn execute_plan<'s, S: State>(
                 let schema_cache = state.schema_cache().await;
                 read_target(api_request, Some(db_plan), &schema_cache)
             };
+            // A write that answers without its rows has nothing to embed into.
+            let has_rows = !matches!(db_plan, DbActionPlan::MutateRead { read: None, .. });
             let embed_level = match embed_parent.clone() {
                 Some(parent_qi)
-                    if api_request.query_params.select.iter().any(|item| {
-                        matches!(
-                            item,
-                            postrust_core::api_request::SelectItem::Relation { .. }
-                                | postrust_core::api_request::SelectItem::SpreadRelation { .. }
-                        )
-                    }) =>
+                    if has_rows
+                        && api_request.query_params.select.iter().any(|item| {
+                            matches!(
+                                item,
+                                postrust_core::api_request::SelectItem::Relation { .. }
+                                    | postrust_core::api_request::SelectItem::SpreadRelation { .. }
+                            )
+                        }) =>
                 {
                     let schema_cache = state.schema_cache().await;
                     // A computed relationship takes the parent's row, which
@@ -1088,14 +1098,28 @@ async fn execute_plan<'s, S: State>(
             };
             let mut embed_level = embed_level;
 
-            // Ordering by an embedded column is resolved here rather than in
-            // the read plan: the plan has no way to reach another table.
-            if let (Some(parent_qi), DbActionPlan::Read(tree)) = (&embed_parent, db_plan) {
+            // Which rows the embeds leave: `!inner`, and a filter on whether one
+            // matched.
+            let predicates = embed_predicates(
+                &embed_level,
+                &api_request.query_params,
+                is_mutation(db_plan),
+            )?;
+
+            // Whether an embed decides which rows there are, or in what order.
+            // The page can only be taken after that, so the order and the range
+            // move out to where the embeds are, whether the rows are a table's,
+            // a function's or a write's. A term that names no embed of the
+            // request is refused on the way.
+            let order = read_tree(db_plan).map_or(&[][..], |tree| &tree.root.order);
+            let by_embed = order.iter().any(|term| term.relation.is_some());
+            let outside = by_embed || (!predicates.is_empty() && read_tree(db_plan).is_some());
+            if let (true, Some(parent_qi)) = (outside, &embed_parent) {
                 let schema_cache = state.schema_cache().await;
                 embed_level.orders = build_embed_orders(
                     &schema_cache,
                     parent_qi,
-                    &tree.root.order,
+                    order,
                     &api_request.query_params.select,
                     &mut embed_filters,
                 )?;
@@ -1105,6 +1129,7 @@ async fn execute_plan<'s, S: State>(
             // renumbered, so placeholder N in the wrapped SQL lines up with
             // params[N - 1].
             let mut params = params;
+            let own_params = params.len();
             params.extend(embed_filters.params);
 
             // Built whenever there were relations at all, not only when they
@@ -1120,33 +1145,38 @@ async fn execute_plan<'s, S: State>(
                 // back empty. So the inner query is rebuilt unpaged and the
                 // range moves out to the wrapper, after the join.
                 //
-                // Rebuilding is safe for parameter numbering: LIMIT and OFFSET
-                // render as literals, so dropping them leaves the placeholders
-                // and their count untouched.
+                // The order moves with it. A filter out here may be answered
+                // by a join, which keeps no order of what it reads. What the
+                // rows are ordered by comes along as columns, since it need
+                // not be among those that were selected.
                 //
-                // Ordering by an embedded resource's column needs the same
-                // treatment for the same reason: the value being ordered on is
-                // only reachable out here, so the page cannot be taken before
-                // it is known.
-                let orders_by_embed = matches!(db_plan, DbActionPlan::Read(tree)
-                    if tree.root.order.iter().any(|t| t.relation.is_some()));
-
+                // Rebuilding is safe for parameter numbering: LIMIT, OFFSET and
+                // ORDER BY bind nothing, so dropping them leaves the
+                // placeholders and their count untouched.
                 let mut page = None;
-                if !embed_level.inner_joins.is_empty() || orders_by_embed {
-                    if let DbActionPlan::Read(tree) = db_plan {
-                        let mut unpaged = tree.clone();
-                        page = Some(std::mem::take(&mut unpaged.root.range));
-                        sql = postrust_core::query::build_query(&ActionPlan::Db(
-                            DbActionPlan::Read(unpaged),
-                        ))?
+                if outside {
+                    let mut unpaged = db_plan.clone();
+                    if let Some(tree) = read_tree_mut(&mut unpaged) {
+                        page = Some(std::mem::take(&mut tree.root.range));
+                        let order = std::mem::take(&mut tree.root.order);
+                        tree.root.select.extend(order_columns(order));
+                    }
+                    sql = postrust_core::query::build_query(&ActionPlan::Db(unpaged))?
                         .build_main()
                         .0;
-                    }
                 }
 
-                let mut projection = String::from("src.*");
+                // Without the columns that are only there for the embeds. A
+                // media handler that takes the table's row is given one of them.
+                let row_for_handler = matches!(&media_handler, Some((_, _, true, _)));
+                let mut projection = match read_tree(db_plan) {
+                    Some(tree) => projected_names(&tree.root.select, row_for_handler),
+                    None => String::from("src.*"),
+                };
                 for (field_name, expression) in &embed_level.expressions {
-                    projection.push_str(", ");
+                    if !projection.is_empty() {
+                        projection.push_str(", ");
+                    }
                     projection.push_str(expression);
                     projection.push_str(" AS ");
                     projection.push_str(&postrust_sql::escape_ident(field_name));
@@ -1161,53 +1191,6 @@ async fn execute_plan<'s, S: State>(
                     "{}SELECT {} FROM ({}) AS src",
                     with_clause, projection, inner_sql
                 );
-
-                // `?clients=is.null` asks whether the embed matched anything,
-                // not about a column. The embed's expression is the thing to
-                // test, and it is only in scope out here -- referring to the
-                // name it is given would be referring to a column of the very
-                // select that defines it.
-                let mut predicates = embed_level.inner_joins.clone();
-                for filter in &api_request.query_params.filters_root {
-                    let Some((_, exists)) = embed_level
-                        .filterable
-                        .iter()
-                        .find(|(name, _)| name == &filter.field.name)
-                    else {
-                        continue;
-                    };
-                    let negated = match &filter.op_expr.operation {
-                        postrust_core::api_request::Operation::Is(
-                            postrust_core::api_request::IsValue::Null,
-                        ) => filter.op_expr.negated,
-                        postrust_core::api_request::Operation::Is(
-                            postrust_core::api_request::IsValue::NotNull,
-                        ) => !filter.op_expr.negated,
-                        _ => continue,
-                    };
-                    // `is.null` asks for parents the embed did not match, so
-                    // the existence test is the negation of it.
-                    predicates.push(match negated {
-                        true => exists.clone(),
-                        false => format!("NOT {}", exists),
-                    });
-                }
-
-                // `or=(clientinfo.not.is.null,contact.not.is.null)` asks the
-                // same question of several embeds at once, and the answer is
-                // one predicate combining their existence tests. The read
-                // plan left the tree alone precisely so that it could be
-                // built here, where the embeds are in scope.
-                let embeds =
-                    postrust_core::api_request::embedded_names(&api_request.query_params.select);
-                for (path, tree) in &api_request.query_params.logic {
-                    if !path.is_empty() || !tree.names_only(&embeds) {
-                        continue;
-                    }
-                    if let Some(predicate) = embed_logic_predicate(tree, &embed_level.filterable) {
-                        predicates.push(predicate);
-                    }
-                }
 
                 if !predicates.is_empty() {
                     sql.push_str(" WHERE ");
@@ -1309,6 +1292,16 @@ async fn execute_plan<'s, S: State>(
 
             if let Some(columns) = csv_columns {
                 sql = write_as_text(&sql, &columns, &embed_level.expressions);
+            }
+
+            // A driver finds a prepared statement again by its text. What an
+            // embed was asked is bound even where the embed is not part of the
+            // statement, `clients()&clients.id=eq.1`, and the text is then that
+            // of a request with fewer parameters. So it says how many it has.
+            if params.len() > own_params {
+                let bound = format!(" /* {} parameters */", params.len());
+                sql.push_str(&bound);
+                count_sql = count_sql.map(|sql| sql + &bound);
             }
 
             // Onto the `db.query` span this runs in; see `db_span`.
@@ -1422,7 +1415,8 @@ async fn execute_plan<'s, S: State>(
                 read_target(api_request, Some(db_plan), &schema_cache)
             }
             .filter(|_| {
-                !embed_level.saw_relations
+                has_rows
+                    && !embed_level.saw_relations
                     && api_request.query_params.select.iter().any(|item| {
                         matches!(
                             item,
@@ -1522,33 +1516,7 @@ async fn execute_plan<'s, S: State>(
                 _ => None,
             };
 
-            // Drop columns that were only selected to join the embeds.
-            //
-            // Except where the embed answers to that very name: embedding
-            // through a column -- `?select=client_id(*)` -- keys the result by
-            // the column it joined on, and the embed is what the client asked
-            // for. Stripping by name would take it along with the column.
-            let embed_keys: std::collections::HashSet<&str> = embed_level
-                .expressions
-                .iter()
-                .map(|(key, _)| key.as_str())
-                .collect();
-
-            for column in added_join_columns
-                .iter()
-                .filter(|column| !embed_keys.contains(column.as_str()))
-            {
-                for row in json_rows.iter_mut() {
-                    if let Some(object) = row.as_object_mut() {
-                        object.remove(column);
-                    }
-                }
-            }
-
-            // A spread's columns belong to the object above it. This happens
-            // after the join columns are dropped, not before: a spread may
-            // legitimately produce a column of the same name as one added for
-            // joining, and dropping it afterwards would take the wrong one.
+            // A spread's columns belong to the object above it.
             let spread_columns: std::collections::HashMap<String, Vec<String>> =
                 embed_level.spread_columns.iter().cloned().collect();
             for row in json_rows.iter_mut() {
@@ -1769,8 +1737,8 @@ async fn execute_plan<'s, S: State>(
             // Return appropriate metadata based on the info type
             let response_data = match info_plan {
                 InfoPlan::OpenApiSpec => {
-                    if let Some(answer) = describe_schema(state, api_request, auth).await? {
-                        return Ok(answer);
+                    if let Some(document) = describe_schema(state, api_request, auth).await? {
+                        return Ok((document, None));
                     }
                     // Return basic server info for root endpoint
                     serde_json::json!({
@@ -1813,11 +1781,11 @@ async fn execute_plan<'s, S: State>(
 /// the schema holds. Then it is any `GET` of the root in compatibility mode, as
 /// in PostgREST, and by default one that asks for it by its media type. The
 /// root otherwise answers with a few words about this server.
-async fn describe_schema<'s, S: State>(
-    state: &'s S,
+async fn describe_schema<S: State>(
+    state: &S,
     api_request: &ApiRequest,
     auth: &postrust_auth::AuthResult,
-) -> Result<Option<(QueryResult, Option<<S::Db as Db>::Tx<'s>>)>, postrust_core::Error> {
+) -> Result<Option<QueryResult>, postrust_core::Error> {
     use postrust_core::api_request::{Action, DbAction, MediaType};
 
     let config = state.config();
@@ -1872,17 +1840,23 @@ async fn describe_schema<'s, S: State>(
     }
     .instrument(span)
     .await?;
+    // Done with here, so that no connection waits for the document.
+    tx.commit()
+        .instrument(commit_span())
+        .await
+        .map_err(query_failed)?;
 
     let schema_cache = state.schema_cache().await;
     let document = described.document(config, &schema_cache, schema, state.base_path());
     let result = QueryResult {
         status: StatusCode::OK,
-        rows: vec![document],
-        singular: true,
-        media_type: Some(MediaType::OpenApi),
+        raw_body: Some((
+            MediaType::OpenApi.content_type().to_string(),
+            document.into_bytes(),
+        )),
         ..Default::default()
     };
-    Ok(Some((result, Some(tx))))
+    Ok(Some(result))
 }
 
 /// Begin a transaction and make it the caller's.
@@ -2164,8 +2138,6 @@ struct CsvColumn {
     name: String,
     /// The cast the request asked of it.
     cast: Option<String>,
-    /// Whether it is the whole row, taken for the embeds and not written.
-    is_row: bool,
     /// Whether it is [`postrust_core::query::INSERTED_COLUMN`], which is read
     /// by this process and not written.
     is_inserted: bool,
@@ -2175,13 +2147,11 @@ struct CsvColumn {
 /// write out, and say which columns those are, in order.
 ///
 /// A column this process cannot decode is otherwise selected as JSON, whose
-/// text is not the value's. The builder does that by type, so a field without
-/// one is left alone; the casts are taken out here because the result of one
-/// may be such a type too.
+/// text is not the value's. The casts are taken out here, since [`write_as_text`]
+/// applies them.
 ///
-/// `None` where the columns are not known before the query runs: a function
-/// returning a `record`, or a composite type that is no table's. Those rows
-/// are written from their JSON.
+/// `None` where the columns are not known before the query runs, as with a
+/// function returning a `record`. Those rows are written from their JSON.
 fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
     let tree = match plan {
         DbActionPlan::Read(tree) => tree,
@@ -2199,7 +2169,6 @@ fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
             return Some(vec![CsvColumn {
                 name: call.function.name.clone(),
                 cast: None,
-                is_row: false,
                 is_inserted: false,
             }]);
         }
@@ -2209,24 +2178,25 @@ fn native_columns(plan: &mut DbActionPlan) -> Option<Vec<CsvColumn>> {
     if select.is_empty() || select.iter().any(|field| field.field.name == "*") {
         return None;
     }
-    let columns = select.iter_mut().map(|field| {
-        field.field.ir_type.clear();
+    let columns = select.iter_mut().filter_map(|field| {
+        field.native = true;
         // What `Prefer: timezone` renders a `timestamptz` with. Its text is
         // in the session's zone too.
         if field.field.transform.as_deref() == Some("to_jsonb") {
             field.field.transform = None;
         }
-        // Inside an aggregate the cast is part of what is computed.
-        let cast = match field.aggregate {
-            Some(_) => None,
+        // Inside an aggregate the cast is part of what is computed. The one on
+        // its result is not.
+        let cast = match &field.aggregate {
             None => field.cast.take(),
+            Some(_) => field.aggregate_cast.take(),
         };
-        CsvColumn {
+        // The wrapper that joins the embeds has dropped what is only for them.
+        (!is_for_embeds(field)).then(|| CsvColumn {
             name: postrust_core::query::QueryBuilder::output_name(field),
             cast,
-            is_row: field.field.full_row,
             is_inserted: field.field.name == postrust_core::query::INSERTED_COLUMN,
-        }
+        })
     });
     Some(columns.collect())
 }
@@ -2254,9 +2224,6 @@ fn as_text(value: &str) -> String {
 fn write_as_text(sql: &str, columns: &[CsvColumn], embeds: &[(String, String)]) -> String {
     let mut projection = Vec::new();
     for (index, column) in columns.iter().enumerate() {
-        if column.is_row {
-            continue;
-        }
         let value = match &column.cast {
             _ if column.is_inserted => format!("c{index}"),
             Some(cast) => as_text(&format!("c{index}::{cast}")),
@@ -2272,14 +2239,82 @@ fn write_as_text(sql: &str, columns: &[CsvColumn], embeds: &[(String, String)]) 
     let names: Vec<String> = (0..columns.len() + embeds.len())
         .map(|index| format!("c{index}"))
         .collect();
+    // Embeds without a column may be all that was asked for.
+    let names = match names.is_empty() {
+        true => String::new(),
+        false => format!("({})", names.join(", ")),
+    };
 
     let (with_clause, inner) = split_leading_cte(sql);
     format!(
         "{with_clause}SELECT {} FROM (SELECT * FROM ({inner}) AS pgrst_rows OFFSET 0) \
-         AS pgrst_csv({})",
+         AS pgrst_csv{names}",
         projection.join(", "),
-        names.join(", ")
     )
+}
+
+/// Whether a column is selected for the embeds alone: one they are joined on, or
+/// the whole row, which a computed relationship takes.
+fn is_for_embeds(field: &postrust_core::plan::CoercibleSelectField) -> bool {
+    let joins = |alias: &String| *alias == postrust_core::embed::join_name(&field.field.name);
+    field.field.full_row
+        || field.field.name == PARENT_ROW_COLUMN
+        || field.alias.as_ref().is_some_and(joins)
+}
+
+/// The columns of the parent's query that were asked for, by name, for the
+/// wrapper that joins the embeds. `with_row` keeps the whole row as well.
+fn projected_names(select: &[postrust_core::plan::CoercibleSelectField], with_row: bool) -> String {
+    if select.iter().any(|field| field.field.name == "*") {
+        return "src.*".to_string();
+    }
+    let name = postrust_core::query::QueryBuilder::output_name;
+    let columns = select
+        .iter()
+        .filter(|field| !is_for_embeds(field) || (with_row && name(field) == PARENT_ROW_COLUMN))
+        .map(|field| format!("src.{}", postrust_sql::escape_ident(&name(field))));
+    columns.collect::<Vec<_>>().join(", ")
+}
+
+/// Leave one column of each name, in the place of the first and with the value
+/// of the last, which is what a JSON object keeps of them. Around an embed they
+/// are told apart by name, of which PostgreSQL reads 63 bytes.
+fn one_of_each_name(select: &mut Vec<postrust_core::plan::CoercibleSelectField>) {
+    let mut kept: Vec<(String, postrust_core::plan::CoercibleSelectField)> = Vec::new();
+    for field in std::mem::take(select) {
+        let name = postrust_core::query::QueryBuilder::output_name(&field);
+        let same = |other: &str| other.bytes().take(63).eq(name.bytes().take(63));
+        match kept.iter_mut().find(|(other, _)| same(other)) {
+            Some(first) => first.1 = field,
+            None => kept.push((name, field)),
+        }
+    }
+    select.extend(kept.into_iter().map(|(_, field)| field));
+}
+
+/// Whether the request embeds anything into its rows.
+fn selects_embeds(api_request: &ApiRequest) -> bool {
+    use postrust_core::api_request::SelectItem;
+    let select = &api_request.query_params.select;
+    select
+        .iter()
+        .any(|item| !matches!(item, SelectItem::Field { .. }))
+}
+
+/// The part of a plan that says which rows come back, and how.
+fn read_tree(plan: &DbActionPlan) -> Option<&postrust_core::plan::ReadPlanTree> {
+    match plan {
+        DbActionPlan::Read(tree) => Some(tree),
+        DbActionPlan::Call { read, .. } | DbActionPlan::MutateRead { read, .. } => read.as_ref(),
+    }
+}
+
+/// The same, to change it.
+fn read_tree_mut(plan: &mut DbActionPlan) -> Option<&mut postrust_core::plan::ReadPlanTree> {
+    match plan {
+        DbActionPlan::Read(tree) => Some(tree),
+        DbActionPlan::Call { read, .. } | DbActionPlan::MutateRead { read, .. } => read.as_mut(),
+    }
 }
 
 /// The table a read targets, if the request is a read.
@@ -2301,32 +2336,93 @@ fn read_target(
         // that table does.
         //
         // Which table that is was settled when the overload was chosen: a
-        // name may carry several signatures returning different things, and
-        // asking the cache again by name answers for whichever comes first.
-        // It also knows the answer for a return type this side cannot read
+        // name may carry several signatures returning different things. It
+        // also knows the answer for a return type this side cannot read
         // off the name at all, such as a domain over a table.
         Action::Db(DbAction::Routine { qi, .. }) => match db_plan {
             Some(DbActionPlan::Call { read, .. }) => {
                 read.as_ref().map(|tree| tree.root.from.clone())
             }
-            _ => schema_cache
-                .routine_returned_table(qi)
+            _ => postrust_core::plan::called_table(api_request, qi, schema_cache)
                 .map(|table| table.qualified_identifier()),
         },
         _ => None,
     }
 }
 
-/// One `?or=` or `?and=` over embedded resources, as a `WHERE` fragment.
+/// The conditions that embeds put on the parent's rows, for the wrapper around
+/// the parent's query, where they are in scope.
 ///
-/// Every leaf asks whether an embed matched, which is an existence test, and
-/// the tree is what combines them. `None` where any leaf asks something else,
-/// since half a condition is worse than none.
-fn embed_logic_predicate(
-    tree: &postrust_core::api_request::LogicTree,
+/// A write has found its rows by its filters, all of which are about columns,
+/// so of one only `!inner` is left to apply to the answer.
+fn embed_predicates(
+    level: &EmbedLevel,
+    query: &postrust_core::api_request::QueryParams,
+    writes: bool,
+) -> Result<Vec<String>, postrust_core::Error> {
+    let mut predicates = level.inner_joins.clone();
+    if writes {
+        return Ok(predicates);
+    }
+    let embeds = postrust_core::api_request::embedded_names(&query.select);
+    for filter in &query.filters_root {
+        if filter.tests_embed(&embeds) {
+            predicates.extend(embed_test(filter, &level.filterable));
+        }
+    }
+
+    // What a tree asks of columns the query within has answered, each in a
+    // column of its own; see `ReadPlan::conditions`.
+    let mut answered = 0;
+    for (path, tree) in &query.logic {
+        if !path.is_empty() || !tree.tests_embed(&embeds) {
+            continue;
+        }
+        predicates.push(embed_logic_predicate(
+            tree,
+            &embeds,
+            &level.filterable,
+            &mut |_| {
+                let name = format!("{}{answered}", postrust_core::query::CONDITION_PREFIX);
+                answered += 1;
+                Ok(format!("src.{}", postrust_sql::escape_ident(&name)))
+            },
+        )?);
+    }
+
+    Ok(predicates)
+}
+
+/// A filter on whether an embed matched, `?clients=is.null`, as a predicate.
+///
+/// Not about the embed's expression: a to-many one is `[]` and never null. Of
+/// `filterable` it takes the existence test, whose negation `is.null` asks for.
+fn embed_test(
+    filter: &postrust_core::api_request::Filter,
     filterable: &[(String, String)],
 ) -> Option<String> {
-    use postrust_core::api_request::{IsValue, LogicOperator, LogicTree, Operation};
+    let (_, exists) = filterable
+        .iter()
+        .find(|(name, _)| name == &filter.field.name)?;
+    Some(match filter.op_expr.negated {
+        true => exists.clone(),
+        false => format!("NOT {exists}"),
+    })
+}
+
+/// An `?or=` or `?and=` that asks after embedded resources, as a predicate.
+///
+/// Its other leaves are about columns, which `column` renders in the order they
+/// are written.
+fn embed_logic_predicate(
+    tree: &postrust_core::api_request::LogicTree,
+    embeds: &[String],
+    filterable: &[(String, String)],
+    column: &mut dyn FnMut(
+        &postrust_core::api_request::Filter,
+    ) -> Result<String, postrust_core::Error>,
+) -> Result<String, postrust_core::Error> {
+    use postrust_core::api_request::{LogicOperator, LogicTree};
 
     match tree {
         LogicTree::Expr {
@@ -2336,33 +2432,20 @@ fn embed_logic_predicate(
         } => {
             let rendered = children
                 .iter()
-                .map(|child| embed_logic_predicate(child, filterable))
-                .collect::<Option<Vec<String>>>()?;
+                .map(|child| embed_logic_predicate(child, embeds, filterable, column))
+                .collect::<Result<Vec<String>, _>>()?;
             let joined = rendered.join(match op {
                 LogicOperator::And => " AND ",
                 LogicOperator::Or => " OR ",
             });
-            Some(match negated {
+            Ok(match negated {
                 true => format!("NOT ({joined})"),
                 false => format!("({joined})"),
             })
         }
-        LogicTree::Stmt(filter) => {
-            let (_, exists) = filterable
-                .iter()
-                .find(|(name, _)| name == &filter.field.name)?;
-            // `is.null` asks for parents the embed did not match, so the
-            // existence test is the negation of it.
-            let negated = match &filter.op_expr.operation {
-                Operation::Is(IsValue::Null) => filter.op_expr.negated,
-                Operation::Is(IsValue::NotNull) => !filter.op_expr.negated,
-                _ => return None,
-            };
-            Some(match negated {
-                true => exists.clone(),
-                false => format!("NOT {exists}"),
-            })
-        }
+        LogicTree::Stmt(filter) if filter.tests_embed(embeds) => embed_test(filter, filterable)
+            .ok_or_else(|| postrust_core::Error::NotAnEmbeddedResource(filter.field.name.clone())),
+        LogicTree::Stmt(filter) => column(filter),
     }
 }
 
@@ -2585,7 +2668,8 @@ fn is_read_only(api_request: &ApiRequest) -> bool {
     }
 }
 
-/// The plan's SQL with its page removed, for counting what the filters match.
+/// The plan's SQL without its page and its order, for counting what the filters
+/// match. The order may be one of an embed's columns, which it does not have.
 ///
 /// Only reads and calls are counted. A mutation's `Content-Range` reports the
 /// rows it affected, which is the result set itself.
@@ -2598,12 +2682,14 @@ fn unpaged_sql(
         DbActionPlan::Read(tree) => {
             let mut tree = tree.clone();
             tree.root.range = Default::default();
+            tree.root.order.clear();
             DbActionPlan::Read(tree)
         }
         DbActionPlan::Call { call, read } => {
             let read = read.as_ref().map(|tree| {
                 let mut tree = tree.clone();
                 tree.root.range = Default::default();
+                tree.root.order.clear();
                 tree
             });
             DbActionPlan::Call {
@@ -2821,32 +2907,9 @@ fn add_embed_join_columns(
         return Ok(Vec::new());
     }
 
-    // `*` already names every column, so no join column needs adding -- and
-    // adding one anyway selects it twice, which makes `src.*` ambiguous. The
-    // relations are still walked: a computed relationship needs the parent's
-    // row carried out, and `*` does not provide that.
-    let selects_everything = select
-        .iter()
-        .any(|item| matches!(item, SelectItem::Field { field, .. } if field.name == "*"));
-
-    // Only a column selected under its own name serves as a join key. An
-    // aliased one -- `myId:id` -- arrives in the result as `myId`, so the
-    // correlation would look for a column the inner query no longer has; the
-    // same goes for one that was cast or reached into with a JSON path.
-    let selected: std::collections::HashSet<String> = select
-        .iter()
-        .filter_map(|item| match item {
-            SelectItem::Field {
-                field,
-                aggregate: None,
-                cast: None,
-                alias: None,
-                ..
-            } if field.json_path.is_empty() => Some(field.name.clone()),
-            _ => None,
-        })
-        .collect();
-
+    // One is added whatever else is selected, under a name of its own. The
+    // client's column of that name may be another one renamed, or the same one
+    // cast or rendered as JSON; see `EmbedPlan::carried`.
     let mut added = Vec::new();
 
     for item in select.clone() {
@@ -2905,20 +2968,17 @@ fn add_embed_join_columns(
                 .collect(),
         };
 
-        if selects_everything {
-            continue;
-        }
-
         for column in join_columns {
-            if !selected.contains(&column) && !added.contains(&column) {
+            let name = postrust_core::embed::join_name(&column);
+            if !added.contains(&name) {
                 api_request.query_params.select.push(SelectItem::Field {
                     field: Field::simple(&column),
                     aggregate: None,
                     aggregate_cast: None,
                     cast: None,
-                    alias: None,
+                    alias: Some(name.clone()),
                 });
-                added.push(column);
+                added.push(name);
             }
         }
     }
@@ -3055,50 +3115,72 @@ impl EmbedFilters<'_> {
         (limit, offset)
     }
 
-    /// The existence tests for `?child.grandchild=is.null` and
-    /// `?child.or=(a.not.is.null,b.not.is.null)`: filters at this embed's path
-    /// that name embeds of it. `filterable` is what the embed's own level
+    /// The predicates for `?child.grandchild=is.null` and
+    /// `?child.or=(a.not.is.null,name.eq.x)`: filters at this embed's path that
+    /// ask after embeds of it. `filterable` is what the embed's own level
     /// recorded, so these are built once that level exists.
     fn embed_null_predicates(
-        &self,
+        &mut self,
         path: &[String],
         names: &[String],
         embeds: &[String],
         filterable: &[(String, String)],
-    ) -> Vec<String> {
+        child_qi: &postrust_core::api_request::QualifiedIdentifier,
+        schema_cache: &postrust_core::SchemaCache,
+    ) -> Result<Vec<String>, postrust_core::Error> {
         let addresses = |candidate: &[String]| candidate == path || candidate == names;
         let mut predicates = Vec::new();
 
         for (_, filter) in self.filters.iter().filter(|(p, _)| addresses(p)) {
-            if !is_embed_null_filter(filter, embeds) {
-                continue;
-            }
-            let Some((_, exists)) = filterable
-                .iter()
-                .find(|(name, _)| name == &filter.field.name)
-            else {
-                continue;
-            };
-            let negated = match &filter.op_expr.operation {
-                postrust_core::api_request::Operation::Is(
-                    postrust_core::api_request::IsValue::Null,
-                ) => filter.op_expr.negated,
-                _ => !filter.op_expr.negated,
-            };
-            predicates.push(match negated {
-                true => exists.clone(),
-                false => format!("NOT {}", exists),
-            });
-        }
-        for (_, tree) in self.logic.iter().filter(|(p, _)| addresses(p)) {
-            if !tree.names_only(embeds) {
-                continue;
-            }
-            if let Some(predicate) = embed_logic_predicate(tree, filterable) {
-                predicates.push(predicate);
+            if filter.tests_embed(embeds) {
+                predicates.extend(embed_test(filter, filterable));
             }
         }
-        predicates
+        let logic = self.logic;
+        for (_, tree) in logic.iter().filter(|(p, _)| addresses(p)) {
+            if tree.tests_embed(embeds) {
+                predicates.push(embed_logic_predicate(
+                    tree,
+                    embeds,
+                    filterable,
+                    &mut |filter| self.column_predicate(filter, child_qi, schema_cache),
+                )?);
+            }
+        }
+        Ok(predicates)
+    }
+
+    /// One filter on a column of an embedded resource, with what it binds.
+    fn column_predicate(
+        &mut self,
+        filter: &postrust_core::api_request::Filter,
+        child_qi: &postrust_core::api_request::QualifiedIdentifier,
+        schema_cache: &postrust_core::SchemaCache,
+    ) -> Result<String, postrust_core::Error> {
+        // Inside the child's subselect an unqualified name binds to the
+        // child, but only because the child has that column: an unknown
+        // name would resolve outward to the correlated parent and filter
+        // the wrong table silently. Refuse instead.
+        let column = schema_cache
+            .get_table(child_qi)
+            .and_then(|t| t.columns.get(&filter.field.name))
+            .ok_or_else(|| {
+                postrust_core::Error::ColumnNotFound(format!(
+                    "{}.{}",
+                    child_qi.name, filter.field.name
+                ))
+            })?;
+
+        // The column's own spelling of a value, where its schema declared
+        // one: the same parser a filter at the top level reads it with.
+        let frag = postrust_core::query::QueryBuilder::filter_sql_with(
+            filter,
+            column.filter_type(),
+            schema_cache.representation("text", column.representation_type()),
+        )?;
+        let sql = shift_placeholders(frag.sql(), self.base + self.params.len());
+        self.params.extend(frag.params().iter().cloned());
+        Ok(sql)
     }
 
     fn predicate_for(
@@ -3119,14 +3201,14 @@ impl EmbedFilters<'_> {
             .iter()
             .filter(|(filter_path, _)| addresses(filter_path))
             .map(|(_, filter)| filter.clone())
-            .filter(|filter| !is_embed_null_filter(filter, embeds))
+            .filter(|filter| !filter.tests_embed(embeds))
             .collect();
 
         let matching_logic: Vec<_> = self
             .logic
             .iter()
             .filter(|(logic_path, _)| addresses(logic_path))
-            .filter(|(_, tree)| !tree.names_only(embeds))
+            .filter(|(_, tree)| !tree.tests_embed(embeds))
             .map(|(_, tree)| tree.clone())
             .collect();
 
@@ -3138,31 +3220,7 @@ impl EmbedFilters<'_> {
         let mut parts = Vec::with_capacity(matching.len());
 
         for filter in &matching {
-            // Inside the child's subselect an unqualified name binds to the
-            // child, but only because the child has that column: an unknown
-            // name would resolve outward to the correlated parent and filter
-            // the wrong table silently. Refuse instead.
-            let column = table
-                .and_then(|t| t.columns.get(&filter.field.name))
-                .ok_or_else(|| {
-                    postrust_core::Error::ColumnNotFound(format!(
-                        "{}.{}",
-                        child_qi.name, filter.field.name
-                    ))
-                })?;
-
-            // The column's own spelling of a value, where its schema declared
-            // one: the same parser a filter at the top level reads it with.
-            let frag = postrust_core::query::QueryBuilder::filter_sql_with(
-                filter,
-                &column.nominal_type,
-                schema_cache.representation("text", column.representation_type()),
-            )?;
-            parts.push(shift_placeholders(
-                frag.sql(),
-                self.base + self.params.len(),
-            ));
-            self.params.extend(frag.params().iter().cloned());
+            parts.push(self.column_predicate(filter, child_qi, schema_cache)?);
         }
 
         for tree in matching_logic {
@@ -3181,7 +3239,7 @@ impl EmbedFilters<'_> {
             let resolver = |name: &str| -> String {
                 table
                     .and_then(|t| t.get_column(name))
-                    .map(|c| c.nominal_type.clone())
+                    .map(|c| c.filter_type().to_string())
                     .unwrap_or_else(|| "text".to_string())
             };
             let parser = |name: &str| -> Option<String> {
@@ -3200,17 +3258,6 @@ impl EmbedFilters<'_> {
 
         Ok(Some(format!("({})", parts.join(" AND "))))
     }
-}
-
-/// Whether a filter asks if one of `embeds` matched anything: `is.null` or
-/// `not.is.null` on the name an embed goes by.
-fn is_embed_null_filter(filter: &postrust_core::api_request::Filter, embeds: &[String]) -> bool {
-    use postrust_core::api_request::{IsValue, Operation};
-    embeds.contains(&filter.field.name)
-        && matches!(
-            filter.op_expr.operation,
-            Operation::Is(IsValue::Null) | Operation::Is(IsValue::NotNull)
-        )
 }
 
 /// Record the first column a logic tree names that the table does not have.
@@ -3268,6 +3315,41 @@ struct EmbedLevel {
     saw_relations: bool,
 }
 
+/// A column of an embedded resource, as the request asked for it.
+///
+/// An aggregate in an embed is not worked out, and what comes with one is left
+/// out as well: the column is answered as it is.
+fn child_field(
+    table: Option<&postrust_core::schema_cache::Table>,
+    field: &postrust_core::api_request::Field,
+    alias: &Option<String>,
+    cast: &Option<String>,
+    aggregate: &Option<postrust_core::api_request::AggregateFunction>,
+) -> postrust_core::plan::CoercibleSelectField {
+    let pg_type = table
+        .and_then(|table| table.get_column(&field.name))
+        .map_or("", |column| column.data_type.as_str());
+    let (field, cast) = match aggregate {
+        Some(_) => (
+            postrust_core::plan::CoercibleField::simple(&field.name, pg_type),
+            None,
+        ),
+        None => (
+            postrust_core::plan::CoercibleField::from_field(field, pg_type),
+            cast.clone(),
+        ),
+    };
+    postrust_core::plan::CoercibleSelectField {
+        field,
+        aggregate: None,
+        aggregate_cast: None,
+        cast,
+        alias: alias.clone(),
+        native: false,
+        carries_order: false,
+    }
+}
+
 /// The keys a spread's selection contributes to the object above it.
 ///
 /// `*` names every column of the related table, an alias renames the column it
@@ -3288,8 +3370,14 @@ fn spread_output_names(
                     names.extend(table.columns.keys().cloned());
                 }
             }
-            SelectItem::Field { field, alias, .. } => {
-                names.push(alias.clone().unwrap_or_else(|| field.name.clone()));
+            SelectItem::Field {
+                field,
+                alias,
+                aggregate,
+                ..
+            } => {
+                let selected = child_field(None, field, alias, &None, aggregate);
+                names.push(postrust_core::query::QueryBuilder::output_name(&selected));
             }
             SelectItem::Relation {
                 relation, alias, ..
@@ -3422,8 +3510,14 @@ fn build_embed_orders(
 ) -> Result<Vec<String>, postrust_core::Error> {
     let mut orders = Vec::new();
 
-    for term in order.iter() {
+    for (position, term) in order.iter().enumerate() {
         let Some(relation) = &term.relation else {
+            // The parent's own, which `order_columns` carries out here.
+            let column = postrust_sql::escape_ident(&format!(
+                "{}{position}",
+                postrust_core::query::ORDER_PREFIX
+            ));
+            orders.push(with_direction(format!("src.{column}"), term));
             continue;
         };
 
@@ -3455,7 +3549,9 @@ fn build_embed_orders(
             });
         }
 
-        let plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?;
+        // Always over the query that carries them: a nested embed is ordered by
+        // `embed_order_sql`.
+        let plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?.carried();
 
         let child_alias = ctx.next_alias();
 
@@ -3477,28 +3573,54 @@ fn build_embed_orders(
 
         let column =
             postrust_core::query::QueryBuilder::qualified_column_sql(Some(&child_alias), &field);
-        let mut expression =
-            plan.order_expression("src", PARENT_ROW_COLUMN_REF, &child_alias, &column);
-
-        match term.direction {
-            Some(postrust_core::api_request::OrderDirection::Desc) => expression.push_str(" DESC"),
-            Some(postrust_core::api_request::OrderDirection::Asc) => expression.push_str(" ASC"),
-            None => {}
-        }
-        match term.nulls {
-            Some(postrust_core::api_request::OrderNulls::First) => {
-                expression.push_str(" NULLS FIRST")
-            }
-            Some(postrust_core::api_request::OrderNulls::Last) => {
-                expression.push_str(" NULLS LAST")
-            }
-            None => {}
-        }
-
-        orders.push(expression);
+        let expression = plan.order_expression("src", PARENT_ROW_COLUMN_REF, &child_alias, &column);
+        orders.push(with_direction(expression, term));
     }
 
     Ok(orders)
+}
+
+/// An `ORDER BY` expression with the direction and the place of nulls that
+/// `term` asks for.
+fn with_direction(
+    mut expression: String,
+    term: &postrust_core::plan::CoercibleOrderTerm,
+) -> String {
+    use postrust_core::api_request::{OrderDirection, OrderNulls};
+
+    match term.direction {
+        Some(OrderDirection::Desc) => expression.push_str(" DESC"),
+        Some(OrderDirection::Asc) => expression.push_str(" ASC"),
+        None => {}
+    }
+    match term.nulls {
+        Some(OrderNulls::First) => expression.push_str(" NULLS FIRST"),
+        Some(OrderNulls::Last) => expression.push_str(" NULLS LAST"),
+        None => {}
+    }
+    expression
+}
+
+/// The parent's own terms of the order as columns of its query, for the wrapper
+/// around it to order by.
+fn order_columns(
+    order: Vec<postrust_core::plan::CoercibleOrderTerm>,
+) -> impl Iterator<Item = postrust_core::plan::CoercibleSelectField> {
+    order
+        .into_iter()
+        .enumerate()
+        .filter(|(_, term)| term.relation.is_none())
+        .map(
+            |(position, term)| postrust_core::plan::CoercibleSelectField {
+                field: term.field,
+                aggregate: None,
+                aggregate_cast: None,
+                cast: None,
+                alias: Some(format!("{}{position}", postrust_core::query::ORDER_PREFIX)),
+                native: false,
+                carries_order: true,
+            },
+        )
 }
 
 /// The relationship an `order=relation(column)` term names, ready to order by.
@@ -3718,7 +3840,11 @@ fn build_embed_expressions(
                     &parent_qi.schema,
                 )
             })?;
-        let plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?;
+        let mut plan = postrust_core::embed::EmbedPlan::resolve(rel, schema_cache)?;
+        // At the top the parent is a query, and further down a table.
+        if path.is_empty() {
+            plan = plan.carried();
+        }
 
         // No row to pass: the caller said the parent's is not expressible
         // here, and a computed relationship is a function of it.
@@ -3779,7 +3905,9 @@ fn build_embed_expressions(
             &child_names,
             &child_embeds,
             &nested.filterable,
-        ));
+            &child_qi,
+            schema_cache,
+        )?);
         let child_where = match (child_where, narrowing.is_empty()) {
             (existing, true) => existing,
             (Some(existing), false) => {
@@ -3832,6 +3960,7 @@ fn build_embed_expressions(
                 SelectItem::Field {
                     field,
                     alias,
+                    cast,
                     aggregate: None,
                     ..
                 } if field.name == "count"
@@ -3840,29 +3969,50 @@ fn build_embed_expressions(
                         .as_ref()
                         .is_some_and(|table| table.get_column("count").is_none()) =>
                 {
-                    let count = format!("{}.\"count\"", postrust_sql::escape_ident(&child_alias));
+                    let mut count =
+                        format!("{}.\"count\"", postrust_sql::escape_ident(&child_alias));
+                    if let Some(cast) = cast {
+                        count.push_str(&format!("::{cast}"));
+                    }
                     parts.push(format!(
                         "{} AS {}",
                         written(count),
                         postrust_sql::escape_ident(alias.as_deref().unwrap_or("count"))
                     ));
                 }
-                SelectItem::Field { field, alias, .. } => {
-                    let column = postrust_sql::escape_ident(&field.name);
+                SelectItem::Field {
+                    field,
+                    alias,
+                    cast,
+                    aggregate,
+                    ..
+                } => {
+                    let selected = child_field(child_table, field, alias, cast, aggregate);
+                    let column = postrust_core::query::QueryBuilder::column_sql(&selected.field);
                     // A schema that declared how one of its domains is written
                     // on the wire meant it wherever the value appears, and an
-                    // embedded row is the same value in a different place.
-                    let rendered = child_table
-                        .as_ref()
-                        .and_then(|table| table.get_column(&field.name))
-                        .and_then(|c| schema_cache.representation(c.representation_type(), "json"))
-                        .map(|function| format!("{}({})", function, column))
-                        .unwrap_or_else(|| column.clone());
-                    let name = alias.as_deref().unwrap_or(&field.name);
+                    // embedded row is the same value in a different place. A
+                    // cast is applied to that, as at the root.
+                    let rendered = match selected.field.json_path.is_empty() {
+                        false => column,
+                        true => child_table
+                            .as_ref()
+                            .and_then(|table| table.get_column(&field.name))
+                            .and_then(|c| {
+                                schema_cache.representation(c.representation_type(), "json")
+                            })
+                            .map(|function| format!("{function}({column})"))
+                            .unwrap_or(column),
+                    };
+                    let rendered = match &selected.cast {
+                        Some(cast) => format!("({rendered})::{cast}"),
+                        None => rendered,
+                    };
+                    let name = postrust_core::query::QueryBuilder::output_name(&selected);
                     parts.push(format!(
                         "{} AS {}",
                         written(rendered),
-                        postrust_sql::escape_ident(name)
+                        postrust_sql::escape_ident(&name)
                     ));
                 }
                 // Handled as an expression, not a column.
@@ -3940,6 +4090,23 @@ fn build_embed_expressions(
             ctx.rendering,
         )?;
 
+        // Under the name the client used, whatever the response key is: a
+        // filter naming the embed is written against that name.
+        //
+        // What it records is an existence test, not the expression. Asking
+        // whether a to-many embed is null would never be true -- it renders as
+        // `[]`, never as null -- and "did this match anything" is the question
+        // either way.
+        level.filterable.push((
+            alias.clone().unwrap_or_else(|| relation.clone()),
+            plan.inner_join_predicate(
+                parent_alias,
+                parent_row,
+                &child_alias,
+                child_where.as_deref(),
+            ),
+        ));
+
         if is_spread {
             let names = spread_output_names(schema_cache, &child_qi, child_select);
             if names.is_empty() {
@@ -3958,23 +4125,6 @@ fn build_embed_expressions(
             true => format!("{}{}", SPREAD_KEY_PREFIX, child_alias),
             false => alias.clone().unwrap_or_else(|| relation.clone()),
         };
-
-        // Under the name the client used, whatever the response key is: a
-        // filter naming the embed is written against that name.
-        //
-        // What it records is an existence test, not the expression. Asking
-        // whether a to-many embed is null would never be true -- it renders as
-        // `[]`, never as null -- and "did this match anything" is the question
-        // either way.
-        level.filterable.push((
-            alias.clone().unwrap_or_else(|| relation.clone()),
-            plan.inner_join_predicate(
-                parent_alias,
-                parent_row,
-                &child_alias,
-                child_where.as_deref(),
-            ),
-        ));
 
         // `clients()` asks for none of the related resource's columns. It is
         // written to narrow the parent -- with `!inner`, or with a filter on

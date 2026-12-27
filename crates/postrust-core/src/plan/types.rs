@@ -117,6 +117,14 @@ pub struct CoercibleSelectField {
     pub cast: Option<String>,
     /// Output alias
     pub alias: Option<String>,
+    /// Whether it is selected in its own type, also where that is one this
+    /// process cannot decode. A query around this one writes it out.
+    #[serde(default)]
+    pub native: bool,
+    /// Whether it is there for the query around this one to order by, and is
+    /// left as it is: a value does not sort as its JSON does.
+    #[serde(default)]
+    pub carries_order: bool,
 }
 
 impl CoercibleSelectField {
@@ -128,6 +136,8 @@ impl CoercibleSelectField {
             aggregate_cast: None,
             cast: None,
             alias: None,
+            native: false,
+            carries_order: false,
         }
     }
 
@@ -139,6 +149,8 @@ impl CoercibleSelectField {
             aggregate_cast: None,
             cast: None,
             alias: Some(alias.to_string()),
+            native: false,
+            carries_order: false,
         }
     }
 }

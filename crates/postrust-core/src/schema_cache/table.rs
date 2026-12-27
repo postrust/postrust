@@ -51,6 +51,25 @@ pub struct Table {
 }
 
 impl Column {
+    /// The type to cast a value to: `int4`, or `shop."Kind"` for one that is not
+    /// PostgreSQL's own, whatever the request's `search_path`.
+    pub fn cast_type(&self) -> &str {
+        match self.qualified_type.as_str() {
+            "" => &self.nominal_type,
+            name => name,
+        }
+    }
+
+    /// The type to cast the value of a filter to, and none for one of another
+    /// schema. To name that takes the right to use its schema, and to compare
+    /// with it does not: the value is left for PostgreSQL to read.
+    pub fn filter_type(&self) -> &str {
+        match self.foreign_type {
+            true => "",
+            false => self.cast_type(),
+        }
+    }
+
     /// The type a data representation would be declared on.
     ///
     /// The domain where the column has one, and the type itself otherwise.
@@ -170,6 +189,14 @@ pub struct Column {
     pub data_type: String,
     /// Base type (for domains)
     pub nominal_type: String,
+    /// The same type as a statement can name it, see [`Column::cast_type`].
+    /// Empty where nothing but `nominal_type` is known.
+    #[serde(default)]
+    pub qualified_type: String,
+    /// Whether that type is of another schema than the table's, which need not
+    /// be the caller's to use; see [`Column::filter_type`].
+    #[serde(default)]
+    pub foreign_type: bool,
     /// The domain this column is declared over, where it is declared over one.
     ///
     /// `information_schema` reports the type *underneath* a domain in
@@ -300,6 +327,33 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_casts_to_a_type_the_caller_can_name() {
+        let filter_type = |nominal: &str, qualified: &str, foreign_type: bool| {
+            let column = Column {
+                name: "a".into(),
+                description: None,
+                nullable: true,
+                data_type: "USER-DEFINED".into(),
+                nominal_type: nominal.into(),
+                qualified_type: qualified.into(),
+                foreign_type,
+                domain_type: None,
+                max_len: None,
+                default: None,
+                enum_values: vec![],
+                is_pk: false,
+                position: 1,
+                always_generated: false,
+            };
+            column.filter_type().to_string()
+        };
+        assert_eq!(filter_type("int4", "int4", false), "int4");
+        assert_eq!(filter_type("int4", "", false), "int4");
+        assert_eq!(filter_type("mood", "shop.mood", false), "shop.mood");
+        assert_eq!(filter_type("mood", "lib.mood", true), "");
+    }
+
+    #[test]
     fn test_column_is_auto() {
         let col1 = Column {
             name: "id".into(),
@@ -307,6 +361,8 @@ mod tests {
             nullable: false,
             data_type: "integer".into(),
             nominal_type: "integer".into(),
+            qualified_type: String::new(),
+            foreign_type: false,
             max_len: None,
             default: Some("nextval('users_id_seq'::regclass)".into()),
             enum_values: vec![],
@@ -323,6 +379,8 @@ mod tests {
             nullable: false,
             data_type: "uuid".into(),
             nominal_type: "uuid".into(),
+            qualified_type: String::new(),
+            foreign_type: false,
             max_len: None,
             default: Some("gen_random_uuid()".into()),
             enum_values: vec![],
@@ -339,6 +397,8 @@ mod tests {
             nullable: false,
             data_type: "text".into(),
             nominal_type: "text".into(),
+            qualified_type: String::new(),
+            foreign_type: false,
             max_len: None,
             default: None,
             enum_values: vec![],
