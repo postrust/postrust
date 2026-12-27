@@ -5,15 +5,16 @@ releases are described by their tags and the pull requests behind them.
 
 ## 4.0.2
 
-Security fixes, and nothing else. **Anyone serving GraphQL should upgrade, and
-so should anyone whose `PGRST_JWT_SECRET` is a PEM block.** Each finding below
-affects 4.0.1 and earlier. Under a permission document, a delete or an update
-whose `where` was a variable nobody set reached every row the role may write.
+Security fixes, and two faults in how numbers reach PostgreSQL. **Anyone serving
+GraphQL should upgrade, and so should anyone whose `PGRST_JWT_SECRET` is a PEM
+block.** Each finding below affects 4.0.1 and earlier. A GraphQL delete or update
+whose `where` was a variable nobody set reached every row the role may write, one
+meant for a single `numeric` value could reach its neighbours, and a number could
+be stored as another.
 
-These are the security fixes of 5.0.0-alpha.1 that apply to 4.x, and two routes
-to the same findings that it does not list. `postrust-worker` and
-`postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a Worker built again takes
-the JWT fix with `cargo update`.
+These are the fixes of 5.0.0 that apply to 4.x and matter most.
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a
+Worker built again takes the JWT fix with `cargo update`.
 
 ### Upgrading
 
@@ -41,7 +42,9 @@ Change the tag, or run `cargo update`. No Rust API is removed or changed. Then:
   permission is `backend_only`, unless a backend asks.
 
 If rows may have been changed or deleted this way, look for `update_` and
-`delete_` mutations whose `where` was null, or held a null or an unset variable.
+`delete_` mutations whose `where` was null, or held a null or an unset variable,
+or compared a `numeric` with a number of more than 15 digits. A fraction stored
+as a whole number is a very large one, such as 4617878467915022336 for 5.5.
 
 ### Security
 
@@ -93,6 +96,28 @@ If rows may have been changed or deleted this way, look for `update_` and
   served as a query field whose argument is a row the client writes out. The
   rows it returned were still filtered by the role's permission on their own
   table.
+
+### Fixed
+
+- **GraphQL compares a `numeric` with every digit it is given.** A number that is
+  not a 64-bit integer was sent as a double, so `{_eq: 20000000000000000002}`
+  matched every amount near it. **An update or a delete meant for one row could
+  change others**, within what the caller's role may write; a permission's
+  `filter` holding such a number passed rows it should have withheld; and a
+  `_by_pk` or a function argument could find nothing. It affected numbers with
+  more digits than a double has, about 15, in `where`, keys, function arguments
+  and what is written. The same number written as a string was exact, as was
+  REST. A `_by_pk` or a write answers with every digit too, where a double would
+  lose some.
+- **A number sent after a number of another kind is the number stored.** The same
+  statement sent on one connection with a whole number and then a fraction --
+  `total: 5` and then `total: 5.5` in the same GraphQL mutation -- reused the
+  statement prepared for the first, and PostgreSQL read the second value's bytes
+  as the first one's type: 5.5 was stored as 4617878467915022336, and a filter
+  compared with a number nobody sent. Some such requests failed instead
+  ("insufficient data left in message"). It affected the server, not the Worker,
+  in the releases built on sqlx 0.9, from 3.0.0. A statement is now prepared once
+  for each set of types it is sent.
 
 ## 4.0.1
 

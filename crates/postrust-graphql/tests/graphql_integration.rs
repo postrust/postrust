@@ -2264,6 +2264,179 @@ async fn to_one_relationship_is_embedded() {
     drop_schema(&pool, &schema).await;
 }
 
+/// The same operation with a whole number and then a fraction, on one
+/// connection. Each is the same SQL text with a value of another type behind
+/// the same parameter, and the statement the connection kept from the first
+/// was sent the second: `price: 5.5` was stored as 4617878467915022336.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_number_is_the_number_sent_whatever_was_sent_before_it() {
+    // One connection, so that every statement finds what the last one left.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url())
+        .await
+        .expect("failed to connect to test database");
+    let schema = unique_schema_name("numbers");
+    create_widgets_schema(&pool, &schema).await;
+    let state = build_state(&pool, &schema, None, false).await;
+
+    let sent = [
+        ("5", "5.00"),
+        ("5.5", "5.50"),
+        ("\"1234567.25\"", "1234567.25"),
+        ("7", "7.00"),
+    ];
+    for round in 0..2 {
+        for (at, (price, stored)) in sent.iter().enumerate() {
+            let said = format!("{round}-{at}");
+            // Written, changed, added to and compared, each with the value.
+            let data = execute_ok(
+                &state,
+                &pool,
+                &schema,
+                &format!(
+                    "mutation {{ \
+                       insert_widgets_one(object: {{name: \"{said}\", category: \"n\", \
+                         price: {price}, stock: 1}}) {{ price }} \
+                       update_widgets(where: {{name: {{_eq: \"{said}\"}}}}, \
+                         _set: {{price: {price}}}) {{ returning {{ price }} }} \
+                     }}"
+                ),
+            )
+            .await;
+            let wanted: f64 = stored.parse().unwrap();
+            assert_eq!(
+                data["insert_widgets_one"]["price"].as_f64(),
+                Some(wanted),
+                "{said}"
+            );
+            assert_eq!(
+                data["update_widgets"]["returning"][0]["price"].as_f64(),
+                Some(wanted),
+                "{said}"
+            );
+            let data = execute_ok(
+                &state,
+                &pool,
+                &schema,
+                &format!(
+                    "{{ widgets(where: {{name: {{_eq: \"{said}\"}}, price: {{_eq: {price}}}}}) \
+                       {{ price }} }}"
+                ),
+            )
+            .await;
+            assert_eq!(data["widgets"].as_array().map(Vec::len), Some(1), "{said}");
+            let kept: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT price::text FROM {schema}.widgets WHERE name = '{said}'"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(&kept, stored, "{said}");
+        }
+    }
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A condition on a `numeric` is exact. Compared as a double,
+/// `20000000000000000002` was every amount near it, and an update or a delete
+/// meant for one row reached them all.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_condition_on_a_numeric_is_exact() {
+    let pool = connect().await;
+    let schema = unique_schema_name("exact");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.sums (amount numeric PRIMARY KEY, id int NOT NULL, dbl float8,
+                                     single real);
+         INSERT INTO {schema}.sums
+             SELECT ('2000000000000000000' || i)::numeric, i, i / 10.0, i + 0.5
+             FROM generate_series(1, 5) i;
+         CREATE FUNCTION {schema}.worth(n numeric) RETURNS SETOF {schema}.sums LANGUAGE sql STABLE AS
+             $$ SELECT * FROM {schema}.sums WHERE amount = n $$;"
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+    let nines = "9".repeat(1200);
+
+    for (filter, expected) in [
+        ("amount: {_eq: 20000000000000000002}", vec![2]),
+        ("amount: {_neq: 20000000000000000002}", vec![1, 3, 4, 5]),
+        ("amount: {_gt: 20000000000000000003}", vec![4, 5]),
+        (
+            "amount: {_in: [20000000000000000001, 20000000000000000004]}",
+            vec![1, 4],
+        ),
+        ("amount: {_nin: [20000000000000000001]}", vec![2, 3, 4, 5]),
+        ("amount: {_eq: \"20000000000000000002\"}", vec![2]),
+        ("amount: {_gt: 0.0}", vec![1, 2, 3, 4, 5]),
+        ("amount: {_gt: -1e5000}", vec![1, 2, 3, 4, 5]),
+        ("amount: {_lt: $NINES}", vec![1, 2, 3, 4, 5]),
+        ("amount: {_in: [$NINES, 20000000000000000005]}", vec![5]),
+        ("dbl: {_eq: 0.1}", vec![1]),
+        ("dbl: {_lt: 0.25}", vec![1, 2]),
+        ("dbl: {_gt: 0.0}", vec![1, 2, 3, 4, 5]),
+        ("single: {_eq: 1.5}", vec![1]),
+    ] {
+        let query = format!(
+            "{{ sums(where: {{{}}}, order_by: {{id: asc}}) {{ id }} }}",
+            filter.replace("$NINES", &nines)
+        );
+        let data = execute_ok(&state, &pool, &schema, &query).await;
+        assert_eq!(ids_of(&data, "sums"), expected, "{filter}");
+    }
+
+    // A key and a function's argument find the row they name.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ sums_by_pk(amount: 20000000000000000003) { id }
+           worth(args: {n: 20000000000000000004}) { id } }",
+    )
+    .await;
+    assert_eq!(data["sums_by_pk"]["id"], 3);
+    assert_eq!(ids_of(&data, "worth"), vec![4]);
+
+    // A write reaches the one row it names, stores what it is given, and is
+    // answered with the row it wrote.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "mutation {
+             insert_sums_one(object: {amount: 20000000000000000006, id: 6}) { id }
+             update_sums(where: {amount: {_eq: 20000000000000000002}}, _set: {id: 20}) { affected_rows }
+             delete_sums(where: {amount: {_eq: 20000000000000000005}}) { affected_rows } }",
+    )
+    .await;
+    assert_eq!(data["insert_sums_one"]["id"], 6);
+    assert_eq!(data["update_sums"]["affected_rows"], 1);
+    assert_eq!(data["delete_sums"]["affected_rows"], 1);
+    let kept: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT id || ':' || amount FROM {schema}.sums ORDER BY amount"
+    )))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        kept,
+        [
+            "1:20000000000000000001",
+            "20:20000000000000000002",
+            "3:20000000000000000003",
+            "4:20000000000000000004",
+            "6:20000000000000000006"
+        ]
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// `__typename` inside a relationship is answered by the schema, as it is at
 /// the root. Apollo Client asks for it in every selection set, and a
 /// Federation router asks for it on every entity reference it follows, so a

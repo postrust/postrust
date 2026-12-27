@@ -179,8 +179,20 @@ async fn fetch_all(
 /// more. The schema cache's two runtime statements, in
 /// `schema_cache::queries::enum_values`, quote their identifiers the same way
 /// and make the same assertion for themselves.
+///
+/// sqlx keeps each statement it prepares, on the connection, under its text
+/// alone, and a prepared statement has the parameter types it was prepared
+/// with. The same text with a value of another type -- `total: 5` and then
+/// `total: 5.5`, an `int8` and then a `float8` behind the same `$1` -- was
+/// sent to the statement prepared for the first, and PostgreSQL read the
+/// bytes of the one as the other: 5.5 stored as 4617878467915022336. So the
+/// text says which types it was prepared with, where they are not all text,
+/// and a statement is only ever sent the types it has.
 fn query(sql: &str, params: &[SqlParam]) -> Query<'static, Postgres, PgArguments> {
-    let mut query = sqlx::query(AssertSqlSafe(sql));
+    let mut query = match typed(params) {
+        Some(types) => sqlx::query(AssertSqlSafe(format!("{sql}\n/* {types} */"))),
+        None => sqlx::query(AssertSqlSafe(sql)),
+    };
     for param in params {
         query = match param {
             SqlParam::Null => query.bind(None::<String>),
@@ -209,6 +221,27 @@ fn query(sql: &str, params: &[SqlParam]) -> Query<'static, Postgres, PgArguments
     }
 
     query
+}
+
+/// The types `params` are bound with, one letter each, or `None` where every
+/// one is bound as text: a statement that is only ever sent text needs
+/// nothing to tell it from itself. It changes with what [`query`] binds.
+fn typed(params: &[SqlParam]) -> Option<String> {
+    let letter = |param: &SqlParam| match param {
+        // A null is bound as an absent string.
+        SqlParam::Null | SqlParam::Text(_) => 't',
+        SqlParam::Bool(_) => 'b',
+        SqlParam::Int(_) => 'i',
+        SqlParam::Float(_) => 'f',
+        SqlParam::Bytes(_) => 'y',
+        SqlParam::Json(_) => 'j',
+        SqlParam::Uuid(_) => 'u',
+        SqlParam::Timestamp(_) => 's',
+        // Always an array of text, whatever is in it.
+        SqlParam::Array(_) => 'a',
+    };
+    let types: String = params.iter().map(letter).collect();
+    types.chars().any(|ty| ty != 't').then_some(types)
 }
 
 impl From<sqlx::Error> for DbError {

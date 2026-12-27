@@ -4926,10 +4926,7 @@ async fn execute_query_on(
     trace!("Executing SQL: {}", sql);
 
     // Execute query
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-    for param in params {
-        query = bind_json_value(query, param);
-    }
+    let query = statement(sql, params);
     let rows = query.fetch_all(&mut *conn).await.map_err(database_error)?;
 
     // Return raw JSON values - don't convert to async_graphql::Value
@@ -5731,14 +5728,7 @@ fn insert_row<'life>(
                 row_json(&qualified_table, &column_types),
                 check_sql
             );
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for value in &conflict_values {
-                query = bind_json_value(query, value);
-            }
-            for value in &check_values {
-                query = bind_json_value(query, value);
-            }
-            query
+            statement(sql, conflict_values.iter().chain(&check_values))
                 .fetch_optional(&mut *conn)
                 .await
                 // A constraint the write violated is reported against the rows
@@ -5772,24 +5762,22 @@ fn insert_row<'life>(
                 check_sql
             );
             trace!("Executing INSERT SQL: {}", sql);
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for column in &names {
-                if let Some(value) = columns.get(*column) {
-                    query = bind_json_value(query, &write_operand(&column_types, column, value));
-                }
-            }
-            for value in &conflict_values {
-                query = bind_json_value(query, value);
-            }
-            for value in &check_values {
-                query = bind_json_value(query, value);
-            }
-            query
-                .fetch_optional(&mut *conn)
-                .await
-                // A constraint the write violated is reported against the rows
-                // the statement was given, which is where Hasura reports it.
-                .map_err(|error| at_path(database_error(error), &context.objects))?
+            let written: Vec<serde_json::Value> = names
+                .iter()
+                .filter_map(|column| {
+                    let value = columns.get(*column)?;
+                    Some(write_operand(&column_types, column, value))
+                })
+                .collect();
+            statement(
+                sql,
+                written.iter().chain(&conflict_values).chain(&check_values),
+            )
+            .fetch_optional(&mut *conn)
+            .await
+            // A constraint the write violated is reported against the rows
+            // the statement was given, which is where Hasura reports it.
+            .map_err(|error| at_path(database_error(error), &context.objects))?
         };
 
         // `DO NOTHING` writes nothing and returns nothing, which is the answer
@@ -6154,6 +6142,84 @@ fn mutation_result<'a>(rows: Vec<Value>, affected: usize, by_key: bool) -> Optio
 /// or from this module, never from the request: identifiers, each quoted with
 /// `postrust_sql::escape_ident` first, the catalog's type names, and SQL
 /// written here.
+/// `sql` with `values` bound, each as the type its JSON has.
+///
+/// sqlx keeps each statement it prepares, on the connection, under its text
+/// alone, and a prepared statement has the parameter types it was prepared
+/// with. `total: 5` and then `total: 5.5` are the same text with an `int8`
+/// and then a `float8` behind the same `$1`; the second was sent to the
+/// statement prepared for the first, and PostgreSQL read its bytes as the
+/// other type: 5.5 stored as 4617878467915022336. So the text says which
+/// types it was prepared with, where they are not all text, and a statement
+/// is only ever sent the types it has.
+fn statement<'v>(
+    sql: impl AsRef<str>,
+    values: impl IntoIterator<Item = &'v serde_json::Value>,
+) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    let values: Vec<&serde_json::Value> = values.into_iter().collect();
+    let types: String = values.iter().map(|value| bound_as(value)).collect();
+    let sql = sql.as_ref();
+    let mut query = match types.chars().any(|ty| ty != 't') {
+        true => sqlx::query(AssertSqlSafe(format!("{sql}\n/* {types} */"))),
+        false => sqlx::query(AssertSqlSafe(sql.to_string())),
+    };
+    for value in values {
+        query = bind_json_value(query, value);
+    }
+    query
+}
+
+/// The type [`bind_json_value`] binds a value as, as one letter. The two
+/// change together.
+fn bound_as(value: &serde_json::Value) -> char {
+    match value {
+        serde_json::Value::Bool(_) => 'b',
+        serde_json::Value::Number(n) if n.as_i64().is_some() => 'i',
+        serde_json::Value::Number(n) => match exact_number(n) {
+            Some(exact) if exact == 0 => 'f',
+            Some(_) => 'n',
+            None => 't',
+        },
+        // A null is an absent string, and everything else is written out.
+        _ => 't',
+    }
+}
+
+/// A number that is no `int8`, as a `numeric` with every digit it was given.
+///
+/// Never as a double. PostgreSQL compares a `numeric` column with a double by
+/// making a double of the column, so `{_eq: 20000000000000000002}` was true of
+/// every amount near it, and an update or a delete meant for one row reached
+/// them all. A `numeric` parameter is exact, and beside a `float8` column
+/// PostgreSQL makes of it the double that was written.
+///
+/// None for one with more digits or a larger exponent than is worth expanding
+/// here. That is sent as text, which is exact as well: see [`sent_as_text`].
+fn exact_number(number: &serde_json::Number) -> Option<sqlx::types::BigDecimal> {
+    /// Beyond any double, and far within what a `numeric` holds.
+    const LONGEST: usize = 1000;
+
+    let text = number.to_string();
+    let exponent = match text.split_once(['e', 'E']) {
+        Some((_, exponent)) => exponent.parse::<i32>().ok()?,
+        None => 0,
+    };
+    if text.len() > LONGEST || exponent.unsigned_abs() as usize > LONGEST {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Whether a scalar reaches PostgreSQL as text, and so has to be told what it
+/// is compared with.
+fn sent_as_text(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::String(_) => true,
+        serde_json::Value::Number(_) => bound_as(value) == 't',
+        _ => false,
+    }
+}
+
 fn bind_json_value<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     value: &serde_json::Value,
@@ -6164,10 +6230,13 @@ fn bind_json_value<'q>(
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 query.bind(i)
-            } else if let Some(f) = n.as_f64() {
-                query.bind(f)
             } else {
-                query.bind(n.to_string())
+                match exact_number(n) {
+                    // A zero is exact as a double too, and keeps its sign.
+                    Some(exact) if exact == 0 => query.bind(n.as_f64().unwrap_or_default()),
+                    Some(exact) => query.bind(exact),
+                    None => query.bind(n.to_string()),
+                }
             }
         }
         serde_json::Value::String(s) => query.bind(s.clone()),
@@ -6387,23 +6456,12 @@ async fn execute_update(
 
     trace!("Executing UPDATE SQL: {}", sql);
 
-    // Build query with parameters
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-
-    // Bind SET values
-    for val in &set_values {
-        query = bind_json_value(query, val);
-    }
-
-    // Bind WHERE values
-    for val in &where_values {
-        query = bind_json_value(query, val);
-    }
-
-    // And the check's, last, because `RETURNING` is.
-    for val in &check_values {
-        query = bind_json_value(query, val);
-    }
+    // What is set, then what narrows it, and the check's last, because
+    // `RETURNING` is.
+    let query = statement(
+        sql,
+        set_values.iter().chain(&where_values).chain(&check_values),
+    );
 
     let mut guard = write_tx(gql_ctx, pool).await?;
     let conn = guard.as_mut().expect("write_tx opens one");
@@ -6628,10 +6686,7 @@ async fn execute_delete(
 
     trace!("Executing DELETE SQL: {}", sql);
 
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-    for val in &values {
-        query = bind_json_value(query, val);
-    }
+    let query = statement(sql, &values);
 
     let mut guard = write_tx(gql_ctx, pool).await?;
     let conn = guard.as_mut().expect("write_tx opens one");
@@ -8173,10 +8228,10 @@ fn comparison_sql(
             // case-insensitive column; `uuid = text` does not exist. So a
             // written value names the type it is being compared against.
             //
-            // Only a string: a number bound with a cast is sent as binary into
+            // Only what is sent as text: a number bound with a cast is sent as binary into
             // a parameter PostgreSQL has inferred as text, which is the
             // `invalid byte sequence for encoding "UTF8"` this used to answer.
-            _ if operand.is_string() => match column_type {
+            _ if sent_as_text(operand) => match column_type {
                 Some(pg_type) => format!("::{}", pg_type),
                 None => String::new(),
             },
@@ -8214,9 +8269,9 @@ fn comparison_sql(
             }
             let mut placeholders = Vec::with_capacity(items.len());
             for item in items {
-                // Cast only a null, for the reason the binary comparisons
+                // Cast only what is sent as text, for the reason the binary comparisons
                 // give: a cast makes PostgreSQL infer the parameter as text.
-                let cast = match (item.is_null() || item.is_string(), column_type) {
+                let cast = match (sent_as_text(item), column_type) {
                     (true, Some(pg_type)) => format!("::{}", pg_type),
                     _ => String::new(),
                 };
@@ -10141,12 +10196,9 @@ fn accessor_to_json(accessor: &ValueAccessor<'_>) -> serde_json::Value {
         serde_json::Value::Null
     } else if let Ok(b) = accessor.boolean() {
         serde_json::Value::Bool(b)
-    } else if let Ok(i) = accessor.i64() {
-        serde_json::Value::Number(i.into())
-    } else if let Ok(f) = accessor.f64() {
-        serde_json::Number::from_f64(f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null)
+    } else if let Value::Number(number) = accessor.as_value() {
+        // As written: a `numeric` has more digits than a double holds.
+        serde_json::Value::Number(number.clone())
     } else if let Ok(s) = accessor.string() {
         serde_json::Value::String(s.to_string())
     } else if let Ok(name) = accessor.enum_name() {
@@ -10174,15 +10226,8 @@ fn value_to_json(value: &Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
         Value::Boolean(b) => serde_json::Value::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                serde_json::Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Value::Number(serde_json::Number::from_f64(f).unwrap())
-            } else {
-                serde_json::Value::Null
-            }
-        }
+        // One type on both sides, and it keeps the digits it was given.
+        Value::Number(n) => serde_json::Value::Number(n.clone()),
         Value::String(s) => serde_json::Value::String(s.clone()),
         Value::List(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
         Value::Object(obj) => {
@@ -10208,10 +10253,16 @@ fn json_to_value(json: serde_json::Value) -> Value {
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                Value::Number(async_graphql::Number::from_f64(f).unwrap())
             } else {
-                Value::Null
+                // Written as a double where one holds it, and with every
+                // digit where none does: a row is read again by its key.
+                let double = n.as_f64().and_then(async_graphql::Number::from_f64);
+                match double {
+                    Some(double) if exact_number(&double) == exact_number(&n) => {
+                        Value::Number(double)
+                    }
+                    _ => Value::Number(n),
+                }
             }
         }
         serde_json::Value::String(s) => Value::String(s),
@@ -10250,6 +10301,38 @@ mod tests {
             pg_type: pg_type.to_string(),
             explicit_id,
         }
+    }
+
+    /// A double is what no number but a zero is bound as, and the text a
+    /// statement is kept under says which it was.
+    #[test]
+    fn a_number_is_bound_with_every_digit() {
+        let bound = |text: &str| {
+            let value: serde_json::Value = serde_json::from_str(text).unwrap();
+            let serde_json::Value::Number(number) = &value else {
+                panic!("{text}");
+            };
+            let exact = exact_number(number).map(|exact| exact.to_plain_string());
+            (bound_as(&value), exact, sent_as_text(&value))
+        };
+        for (text, exact) in [
+            ("20000000000000000001", "20000000000000000001"),
+            ("1.00000000000000000002", "1.00000000000000000002"),
+            ("-0.1", "-0.1"),
+            ("2.5e3", "2500"),
+            ("1e-3", "0.001"),
+        ] {
+            assert_eq!(bound(text), ('n', Some(exact.into()), false), "{text}");
+        }
+        assert_eq!(bound("7").0, 'i');
+        for zero in ["0.0", "-0.0", "0e9"] {
+            assert_eq!(bound(zero).0, 'f', "{zero}");
+        }
+        // Not expanded, and not rounded either.
+        for far in ["1e999999999", "1e-999999999", "1e99999999999999999999"] {
+            assert_eq!(bound(far), ('t', None, true), "{far}");
+        }
+        assert_eq!(bound(&"7".repeat(1001)), ('t', None, true));
     }
 
     #[test]
