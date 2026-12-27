@@ -961,6 +961,8 @@ mod tests {
             nullable: false,
             data_type: "text".to_string(),
             nominal_type: "text".to_string(),
+            qualified_type: String::new(),
+            foreign_type: false,
             max_len: None,
             default: None,
             enum_values: vec![],

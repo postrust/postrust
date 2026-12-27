@@ -240,10 +240,20 @@ async fn whatever_shapes_the_rows_the_values_are_written_alike() {
             "/api/films?select=n:id.count(),p:price.sum(),tags&order=tags",
             "n,p,tags\n1,2.00,{}\n1,1.50,\"{x,y}\"\n1,,\n",
         ),
+        (
+            "/api/films?select=a:tags.max(),b:tags::_text.max(),c:price.max()::real,\
+             d:tags::_text.max()::_varchar,e:price::numeric.sum()::int4",
+            "a,b,c,d,e\n\"{x,y}\",\"{x,y}\",2,\"{x,y}\",4\n",
+        ),
         // An embed is JSON; the columns of a spread are the row's own.
         (
             "/api/films?select=a:seen,d:directors(alive)&id=eq.1",
             "a,d\nt,\"{\"\"alive\"\":true}\"\n",
+        ),
+        // An aggregate in one is not worked out, and so its cast is not either.
+        (
+            "/api/films?select=d:directors(alive::text.max())&id=eq.1",
+            "d\n\"{\"\"alive\"\":true}\"\n",
         ),
         (
             "/api/films?select=...directors(alive,langs)&order=id",
@@ -261,6 +271,10 @@ async fn whatever_shapes_the_rows_the_values_are_written_alike() {
         (
             "/api/films?select=a:seen&order=id.desc&limit=2&offset=1",
             "a\nf\nt\n",
+        ),
+        (
+            "/api/films?select=...directors(id::text,l:langs)&id=eq.1",
+            "id,l\n1,\"{en,fr}\"\n",
         ),
         // Rows of a function, which are read as a table's.
         (

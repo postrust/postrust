@@ -143,9 +143,7 @@ PostgREST:
 - doubles a backslash, so `\x00ff` reads back as `\\x00ff`;
 - names the columns of a function's rows in another order than it writes them,
   where the request has no `select` or needs a column it did not select;
-- writes a `record` as one column, `(1,t)`, where Postrust has its fields;
-- writes PostgreSQL's text for a function that returns a composite type no table
-  has. Postrust does not know the fields of one, so they are written as in JSON.
+- writes a `record` as one column, `(1,t)`, where Postrust has its fields.
 
 A name selected twice is two columns there and one here, as in JSON.
 
@@ -160,6 +158,10 @@ token not yet valid, and none on the one that describes a token withdrawn. See
 [Authentication](authentication.md#how-the-claims-are-checked).
 
 ## Known gaps
+
+**Computed columns of a row type that is no table's.** A function of a composite
+type, or of a table that is not exposed or has grants on its columns alone,
+reads as a column of such rows in PostgREST. Here it is 400 `42703`.
 
 **`url-use-legacy-target-names = false`** (1 case). The setting is not read,
 and a filter on `visits.` also reaches an embed aliased from `visits`.

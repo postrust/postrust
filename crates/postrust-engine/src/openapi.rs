@@ -24,6 +24,8 @@ use postrust_sql::SqlParam;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fmt::{Display, Write};
 
 /// The PostgREST release whose document this is.
 ///
@@ -50,9 +52,7 @@ const MEDIA_TYPES: [&str; 4] = [
 const RELATIONS: &str = r#"
 WITH RECURSIVE domains AS (
     -- What each domain is over, and what that is over where it is one too:
-    -- the row that is over no domain is the one wanted. Domains only, since
-    -- this is read once per column, and `pg_type` has a row for every table
-    -- there is.
+    -- the row that is over no domain is the one wanted.
     SELECT d.oid, d.typbasetype AS over, b.typtype = 'd' AS more
       FROM pg_type d JOIN pg_type b ON b.oid = d.typbasetype
      WHERE d.typtype = 'd'
@@ -62,6 +62,59 @@ WITH RECURSIVE domains AS (
       JOIN pg_type t ON t.oid = d.over
       JOIN pg_type b ON b.oid = t.typbasetype
      WHERE d.more
+),
+relations AS (
+    SELECT c.oid, c.relname, c.relkind
+      FROM pg_class c
+     WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1)
+       AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+       AND NOT c.relispartition
+       AND ($2
+            OR pg_has_role(c.relowner, 'USAGE')
+            OR has_table_privilege(c.oid,
+                   'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+            OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
+),
+-- All of them at once rather than relation by relation: a lookup in `domains`
+-- reads the whole of it, which a join does once.
+columns AS (
+    SELECT a.attrelid, json_agg(json_build_object(
+        'name', a.attname,
+        'description', col_description(a.attrelid, a.attnum),
+        'required', a.attnotnull OR (t.typtype = 'd' AND t.typnotnull),
+        -- A domain is described as the type it is over, unless that is a
+        -- type somebody made: then by its own name.
+        'type', CASE
+            WHEN t.typtype <> 'd' AND t.typnamespace = 'pg_catalog'::regnamespace
+                THEN format_type(a.atttypid, NULL)
+            WHEN t.typtype = 'd' AND bt.typnamespace = 'pg_catalog'::regnamespace
+                THEN format_type(bt.oid, NULL)
+            ELSE format_type(a.atttypid, a.atttypmod)
+        END,
+        -- As `information_schema.columns` has it. Its own functions are not
+        -- used, since a role may have no right to that schema.
+        'max_length', CASE WHEN length.modifier <> -1 THEN CASE
+            WHEN length.of IN ('bpchar'::regtype, 'varchar'::regtype) THEN length.modifier - 4
+            WHEN length.of IN ('bit'::regtype, 'varbit'::regtype) THEN length.modifier
+        END END,
+        'default', CASE
+            WHEN t.typbasetype <> 0 AND ad.adbin IS NULL THEN pg_get_expr(t.typdefaultbin, 0)
+            WHEN a.attgenerated = '' THEN pg_get_expr(ad.adbin, ad.adrelid)
+        END,
+        'enum', (SELECT COALESCE(json_agg(e.enumlabel ORDER BY e.enumsortorder), '[]')
+                   FROM pg_enum e WHERE e.enumtypid = bt.oid)
+    ) ORDER BY a.attnum) AS list
+      FROM relations c
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      JOIN pg_type t ON t.oid = a.atttypid
+      LEFT JOIN domains d ON d.oid = t.oid AND NOT d.more
+      JOIN pg_type bt ON bt.oid = COALESCE(d.over, t.oid)
+      LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+     CROSS JOIN LATERAL (SELECT
+           CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE a.atttypid END,
+           CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END
+     ) AS length(of, modifier)
+     GROUP BY a.attrelid
 )
 SELECT json_build_object(
     'name', c.relname,
@@ -70,48 +123,10 @@ SELECT json_build_object(
     -- is asked as a view is: whether it can be written is its wrapper's to say.
     'writable', c.relkind IN ('r', 'p')
         OR (c.relkind IN ('v', 'f') AND pg_relation_is_updatable(c.oid, true) & 28 <> 0),
-    'columns', (
-        SELECT COALESCE(json_agg(json_build_object(
-            'name', a.attname,
-            'description', col_description(c.oid, a.attnum),
-            'required', a.attnotnull OR (t.typtype = 'd' AND t.typnotnull),
-            -- A domain is described as the type it is over, unless that is a
-            -- type somebody made: then by its own name.
-            'type', CASE
-                WHEN t.typtype <> 'd' AND t.typnamespace = 'pg_catalog'::regnamespace
-                    THEN format_type(a.atttypid, NULL)
-                WHEN t.typtype = 'd' AND bt.typnamespace = 'pg_catalog'::regnamespace
-                    THEN format_type(bt.oid, NULL)
-                ELSE format_type(a.atttypid, a.atttypmod)
-            END,
-            'max_length', information_schema._pg_char_max_length(
-                information_schema._pg_truetypid(a.*, t.*),
-                information_schema._pg_truetypmod(a.*, t.*)),
-            'default', CASE
-                WHEN t.typbasetype <> 0 AND ad.adbin IS NULL THEN pg_get_expr(t.typdefaultbin, 0)
-                WHEN a.attgenerated = '' THEN pg_get_expr(ad.adbin, ad.adrelid)
-            END,
-            'enum', (SELECT COALESCE(json_agg(e.enumlabel ORDER BY e.enumsortorder), '[]')
-                       FROM pg_enum e WHERE e.enumtypid = bt.oid)
-        ) ORDER BY a.attnum), '[]')
-          FROM pg_attribute a
-          JOIN pg_type t ON t.oid = a.atttypid
-          JOIN pg_type bt ON bt.oid = COALESCE(
-                   (SELECT d.over FROM domains d WHERE d.oid = t.oid AND NOT d.more),
-                   t.oid)
-          LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-         WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-    )
+    'columns', COALESCE(columns.list, '[]')
 )
-  FROM pg_class c
- WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1)
-   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-   AND NOT c.relispartition
-   AND ($2
-        OR pg_has_role(c.relowner, 'USAGE')
-        OR has_table_privilege(c.oid,
-               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
-        OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES'))
+  FROM relations c
+  LEFT JOIN columns ON columns.attrelid = c.oid
 "#;
 
 /// The functions of schema `$1` that can be called over HTTP, one JSON object
@@ -255,37 +270,50 @@ impl Description {
 
     /// The document, for the API that answers under `base_path`.
     ///
-    /// What the cache does not have is left out: a relation created since it
-    /// was loaded is one a request for it would not find either.
+    /// What the cache does not have is left out, since a request for it would
+    /// not find it either: a relation or a column created since it was loaded,
+    /// or a column that no role this server can switch to may use.
+    ///
+    /// Each part is text as soon as it is made, since as one [`Value`] the
+    /// document takes some seventy times the memory of its text: two and a half
+    /// gigabytes for a schema of 5,000 tables.
     pub(crate) fn document(
-        &self,
+        self,
         config: &AppConfig,
         cache: &SchemaCache,
         schema: &str,
         base_path: &str,
-    ) -> Value {
-        let mut paths = Map::new();
-        let mut definitions = Map::new();
-        let mut parameters = shared_parameters();
+    ) -> String {
+        let mut paths = Members::default();
+        let mut definitions = Members::default();
+        let mut parameters = Members::default();
 
-        paths.insert("/".into(), root_path());
-        for relation in &self.relations {
+        for (name, parameter) in shared_parameters() {
+            parameters.push(&name, &parameter);
+        }
+        paths.push("/", &root_path());
+        for mut relation in self.relations {
             let qi = QualifiedIdentifier::new(schema, &relation.name);
             let Some(table) = cache.get_table(&qi) else {
                 continue;
             };
+            relation
+                .columns
+                .retain(|column| table.columns.contains_key(&column.name));
             let foreign_keys = foreign_keys(cache, &qi);
-            paths.insert(format!("/{}", relation.name), relation_path(relation));
-            parameters.extend(relation_parameters(relation));
-            definitions.insert(
-                relation.name.clone(),
-                definition(relation, table, &foreign_keys),
-            );
+            paths.push(&format!("/{}", relation.name), &relation_path(&relation));
+            for (name, parameter) in relation_parameters(&relation) {
+                parameters.push(&name, &parameter);
+            }
+            definitions.push(&relation.name, &definition(&relation, table, &foreign_keys));
         }
-        for function in &self.functions {
+        for function in self.functions {
             let qi = QualifiedIdentifier::new(schema, &function.name);
             if cache.get_routines(&qi).is_some() {
-                paths.insert(format!("/rpc/{}", function.name), function_path(function));
+                paths.push(
+                    &format!("/rpc/{}", function.name),
+                    &function_path(&function),
+                );
             }
         }
 
@@ -298,7 +326,7 @@ impl Description {
         };
         let address = Address::new(config, base_path);
         let major = POSTGREST_VERSION.split('.').next().unwrap_or_default();
-        let mut document = json!({
+        let mut head = json!({
             "swagger": "2.0",
             "info": {
                 "title": title,
@@ -314,22 +342,52 @@ impl Description {
                 "description": "PostgREST Documentation",
                 "url": format!("https://postgrest.org/en/v{major}/references/api.html"),
             },
-            "paths": paths,
-            "parameters": parameters,
         });
-        if !definitions.is_empty() {
-            document["definitions"] = definitions.into();
-        }
         if config.openapi_security_active {
-            document["securityDefinitions"] = json!({ "JWT": {
+            head["securityDefinitions"] = json!({ "JWT": {
                 "type": "apiKey",
                 "in": "header",
                 "name": "Authorization",
                 "description": "Add the token prepending \"Bearer \" (without quotes) to it",
             } });
-            document["security"] = json!([{ "JWT": [] }]);
+            head["security"] = json!([{ "JWT": [] }]);
         }
-        document
+
+        let mut document = Members::default();
+        for (name, value) in head.as_object().into_iter().flatten() {
+            document.push(name, value);
+        }
+        document.push("paths", &paths);
+        document.push("parameters", &parameters);
+        if !definitions.0.is_empty() {
+            document.push("definitions", &definitions);
+        }
+        document.to_string()
+    }
+}
+
+/// The members of a JSON object, each as text.
+///
+/// In the order of their names, so that the document of a schema is the same
+/// each time. Of two with one name the later counts, as in a JSON object: a
+/// table called `rpc/f` gives way to the function `f`, whose path that is.
+#[derive(Default)]
+struct Members(BTreeMap<String, String>);
+
+impl Members {
+    fn push(&mut self, name: &str, value: &impl Display) {
+        self.0.insert(name.to_string(), value.to_string());
+    }
+}
+
+impl Display for Members {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_char('{')?;
+        for (position, (name, value)) in self.0.iter().enumerate() {
+            let comma = if position == 0 { "" } else { "," };
+            write!(f, "{comma}{}:{value}", Value::from(name.as_str()))?;
+        }
+        f.write_char('}')
     }
 }
 
@@ -489,7 +547,7 @@ fn relation_parameters(relation: &Relation) -> impl Iterator<Item = (String, Val
 }
 
 /// A reference to one of the document's `parameters`.
-fn parameter(name: impl std::fmt::Display) -> Value {
+fn parameter(name: impl Display) -> Value {
     json!({ "$ref": format!("#/parameters/{name}") })
 }
 
@@ -556,7 +614,7 @@ fn relation_path(relation: &Relation) -> Value {
 ///
 /// A column may point at several: a view over a table is reached by the same
 /// key as the table. The first one listed is the one described, which is a
-/// table before a view and otherwise the first by name.
+/// table before a view, then the first by name, then by the key's own name.
 ///
 /// A key to another schema is left out, as PostgREST leaves it out. That schema
 /// need not be exposed -- `auth.users` -- and its tables are then nobody's
@@ -604,6 +662,7 @@ fn foreign_keys<'a>(
             described.then_some((
                 foreign_table_is_view,
                 foreign_table.name.as_str(),
+                relationship.constraint_name(),
                 column.as_str(),
                 foreign_column.as_str(),
             ))
@@ -611,7 +670,7 @@ fn foreign_keys<'a>(
         .collect();
     keys.sort();
     keys.into_iter()
-        .map(|(_, table, column, foreign_column)| (column, table, foreign_column))
+        .map(|(_, table, _, column, foreign_column)| (column, table, foreign_column))
         .collect()
 }
 
@@ -861,6 +920,19 @@ mod tests {
         ] {
             assert_eq!(type_of(pg_type), described, "{pg_type}");
         }
+    }
+
+    #[test]
+    fn members_are_one_object_whatever_their_names() {
+        let mut members = Members::default();
+        assert_eq!(members.to_string(), "{}");
+        for (name, value) in [("a \"b\"\n\\", 1), ("/rpc/f", 2), ("/rpc/f", 3)] {
+            members.push(name, &json!({ "at": value }));
+        }
+        assert_eq!(
+            members.to_string(),
+            r#"{"/rpc/f":{"at":3},"a \"b\"\n\\":{"at":1}}"#
+        );
     }
 
     #[test]

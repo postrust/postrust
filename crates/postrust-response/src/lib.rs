@@ -405,8 +405,8 @@ fn csv_value(value: &serde_json::Value) -> String {
 /// That is one holding a separator, a line break or a quote, and also the two
 /// spellings of null in a CSV request body: an empty field and the word NULL.
 fn csv_field(text: &str) -> String {
-    let is_null = text.is_empty() || text == "NULL";
-    if is_null || text.contains([',', '"', '\n', '\r']) {
+    let reads_as_null = text.is_empty() || text == "NULL";
+    if reads_as_null || text.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
         text.to_string()
@@ -537,7 +537,7 @@ mod tests {
         let rows = vec![
             json!({"a,b": "x,y", "c": ["p", "q"], "d": {"k": 1}, "e": 1.5, "f": true}),
             json!({"a,b": "one\rtwo", "c": [], "d": null, "e": "", "f": "NULL"}),
-            json!({"a,b": "say \"hi\"", "c": [7], "d": "plain text", "e": -2, "f": false}),
+            json!({"a,b": "say \"hi\"", "c": [7], "d": "one\ntwo", "e": -2, "f": false}),
         ];
         let resp = format_response(&req, &result(rows, false)).unwrap();
         assert_eq!(
@@ -545,7 +545,7 @@ mod tests {
             "\"a,b\",c,d,e,f\n\
              \"x,y\",\"[\"\"p\"\",\"\"q\"\"]\",\"{\"\"k\"\":1}\",1.5,t\n\
              \"one\rtwo\",[],,\"\",\"NULL\"\n\
-             \"say \"\"hi\"\"\",[7],plain text,-2,f\n"
+             \"say \"\"hi\"\"\",[7],\"one\ntwo\",-2,f\n"
         );
     }
 

@@ -21,8 +21,8 @@ Images are published to Docker Hub, in two variants of each build:
 
 | | |
 |---|---|
-| `postrust/postrust:5.0.0` | Debian base |
-| `postrust/postrust:5.0.0-alpine` | Alpine base -- much smaller |
+| `postrust/postrust:5.1.0` | Debian base |
+| `postrust/postrust:5.1.0-alpine` | Alpine base -- much smaller |
 
 `latest` and `latest-alpine` track the newest stable release and never a
 prerelease. A minor tag such as `4.0` follows
@@ -42,7 +42,7 @@ docker run -d \
   -e DATABASE_URL="postgres://user:pass@host:5432/db" \
   -e PGRST_DB_ANON_ROLE="web_anon" \
   -e PGRST_JWT_SECRET="your-secret-key" \
-  postrust/postrust:5.0.0
+  postrust/postrust:5.1.0
 ```
 
 ### Building Your Own Image (with Custom Routes)
@@ -145,7 +145,7 @@ services:
       retries: 5
 
   postrust:
-    image: postrust/postrust:5.0.0
+    image: postrust/postrust:5.1.0
     depends_on:
       postgres:
         condition: service_healthy
@@ -401,7 +401,7 @@ spec:
     spec:
       containers:
       - name: postrust
-        image: postrust/postrust:5.0.0
+        image: postrust/postrust:5.1.0
         ports:
         - containerPort: 3000
         env:
@@ -579,7 +579,7 @@ api.example.com {
 
 ```bash
 curl http://localhost:3000/_/health   # is the process up
-# {"status":"ok","version":"5.0.0"}
+# {"status":"ok","version":"5.1.0"}
 
 curl http://localhost:3000/_/ready    # can it also reach the database
 # {"ready":true,"database":true}
@@ -618,8 +618,8 @@ open `auth`, `plan`, `db.query` and `render` spans beneath it, at debug. The
 `db.query` span carries `db.system`, `db.operation.name` (`select`, `insert`,
 `update`, `delete`, `call`) and `db.collection.name`; set
 `PGRST_OTEL_DB_STATEMENT=true` to add the main statement as `db.query.text`.
-The statement is parameterized, so request values are not in it, but table,
-column and function names are.
+The statement is parameterized, so most request values are not in it, but table,
+column and function names are; [observability](observability.md) has the rest.
 
 **Request id.** A client's `x-request-id` is used when it is one value of at
 most 128 visible ASCII characters; otherwise the server makes a UUID. Either

@@ -284,9 +284,10 @@ pub struct AppConfig {
     /// Record the SQL of a request's main query on its `db.query` span, as
     /// OpenTelemetry's `db.query.text`.
     ///
-    /// Off by default. The statement is parameterized, so the values a client
-    /// sent are not in it -- but the table, column and function names are,
-    /// and whatever collects traces may be read by more people than the
+    /// Off by default. The statement is parameterized, so most values a client
+    /// sent are not in it -- but the table, column and function names are, and
+    /// so are `like` patterns, JSON keys and the values of filters on some
+    /// types, and whatever collects traces may be read by more people than the
     /// schema is meant for. Formatting it costs nothing while it is off.
     #[serde(default)]
     pub otel_db_statement: bool,
@@ -978,6 +979,16 @@ impl AppConfig {
         }
         if let Ok(v) = get("PGRST_OPENAPI_ROOT") {
             config.openapi_root = env_bool("PGRST_OPENAPI_ROOT", &v)?;
+        }
+        if let (true, Some(uri)) = (config.openapi_root, &config.openapi_server_proxy_uri) {
+            // Kept all the same: the admin UI's document can use a path.
+            let absolute = uri.parse::<http::Uri>();
+            if !absolute.is_ok_and(|uri| uri.scheme().is_some()) {
+                tracing::warn!(
+                    "PGRST_OPENAPI_SERVER_PROXY_URI={uri:?} is not an absolute URL: the OpenAPI \
+                     document at the root names the address listened on instead"
+                );
+            }
         }
         if let Ok(v) = get("PGRST_OPENAPI_SECURITY_ACTIVE") {
             config.openapi_security_active = env_bool("PGRST_OPENAPI_SECURITY_ACTIVE", &v)?;

@@ -314,6 +314,17 @@ fn select_overload<'a>(
     }
 }
 
+/// The table whose rows the called function returns, by the overload that this
+/// request calls. `None` too where none is, which planning the call reports.
+pub fn called_table<'a>(
+    request: &ApiRequest,
+    qi: &QualifiedIdentifier,
+    schema_cache: &'a SchemaCache,
+) -> Option<&'a crate::schema_cache::Table> {
+    let routine = select_overload(schema_cache.get_routines(qi)?, request).ok()??;
+    schema_cache.returned_table(routine)
+}
+
 /// Whether a signature's parameters are exactly what the request supplied.
 ///
 /// Required parameters must all be given and optional ones may be; an argument
@@ -548,7 +559,13 @@ fn routine_output_table(
                     nullable: true,
                     data_type: pg_type.clone(),
                     nominal_type: pg_type.clone(),
-                    domain_type: None,
+                    qualified_type: String::new(),
+                    // Named with its schema, which need not be the caller's to use.
+                    foreign_type: pg_type.contains('.'),
+                    // Named as none, so that no data representation applies: a
+                    // field of a row type is written as it is, where a
+                    // column's is not.
+                    domain_type: Some(String::new()),
                     max_len: None,
                     default: None,
                     enum_values: Vec::new(),

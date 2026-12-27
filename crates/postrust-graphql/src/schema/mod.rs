@@ -1934,11 +1934,9 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
             }) {
                 continue;
             }
-            // `SETOF <table>`, where the table is one this schema exposes. The
-            // catalogue names the returned type without a schema, so the
-            // function's own schema is tried first -- a function and the table
-            // it returns usually live together, and two schemas may both have
-            // a table of that name.
+            // `SETOF <table>`, where the table is one this schema exposes. Two
+            // schemas may both have a table of that name, so a type that comes
+            // with its schema is that one's and no other's.
             let (returned_schema, returned_table) = type_name_of(returned);
             let found = base_names
                 .iter()
@@ -1947,9 +1945,9 @@ pub fn build_schema(schema_cache: &SchemaCache, config: &SchemaConfig) -> Genera
                         && schema == returned_schema.as_ref().unwrap_or(&routine.schema)
                 })
                 .or_else(|| {
-                    base_names
-                        .iter()
-                        .find(|((_, table), _)| table == &returned_table)
+                    base_names.iter().find(|((_, table), _)| {
+                        returned_schema.is_none() && table == &returned_table
+                    })
                 });
             let Some(((target_schema, target_table), _)) = found else {
                 continue;
@@ -2120,6 +2118,8 @@ mod tests {
                 nullable: false,
                 data_type: "integer".into(),
                 nominal_type: "int4".into(),
+                qualified_type: String::new(),
+                foreign_type: false,
                 max_len: None,
                 default: Some("nextval('id_seq')".into()),
                 enum_values: vec![],
@@ -2137,6 +2137,8 @@ mod tests {
                 nullable: false,
                 data_type: "text".into(),
                 nominal_type: "text".into(),
+                qualified_type: String::new(),
+                foreign_type: false,
                 max_len: None,
                 default: None,
                 enum_values: vec![],

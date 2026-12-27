@@ -284,6 +284,15 @@ The RFC permits leeway there; this does not take it.
 which is why this is recorded here rather than left to be inferred from a
 green report.*
 
+### Column names and the text `NULL` in CSV
+
+PostgREST writes both as they are. With `CREATE TABLE odd (id int, "x,y" text)`
+its `text/csv` answer has the header `id,x,y`, and posting that answer back gives
+400 `PGRST204`, "Could not find the 'x' column". A text `NULL` comes back as null.
+This server quotes both, so its own answer reads back as the rows it came from.
+
+*Cost: 0 cases — no fixture has such a column or value.*
+
 ## Part 3 — known gaps, in the order worth doing them
 
 | # | gap | cases | state |

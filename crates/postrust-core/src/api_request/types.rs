@@ -472,26 +472,51 @@ pub fn embedded_names(select: &[SelectItem]) -> Vec<String> {
             SelectItem::Relation {
                 relation, alias, ..
             } => Some(alias.clone().unwrap_or_else(|| relation.clone())),
-            _ => None,
+            // A spread has no name of its own, so it goes by its relation's.
+            SelectItem::SpreadRelation { relation, .. } => Some(relation.clone()),
+            SelectItem::Field { .. } => None,
         })
         .collect()
 }
 
-impl LogicTree {
-    /// Whether every leaf of this tree names one of `embeds`.
+impl Filter {
+    /// Whether this asks if one of `embeds` matched: `is.null` or `not.is.null`
+    /// on the name an embed goes by, before a column of that name.
     ///
-    /// `or=(clientinfo.not.is.null,contact.not.is.null)` asks about embedded
-    /// resources rather than about columns: whether the related row was
-    /// there. Those are not names the table has, so a tree made only of them
-    /// cannot be evaluated where the table's own filters are -- it has to
-    /// wait until the embeds themselves are in scope. Answering this decides
-    /// which of the two places the tree belongs to.
-    pub fn names_only(&self, embeds: &[String]) -> bool {
+    /// It is all that can be asked of an embed. Anything else, `is.not_null` and
+    /// a JSON path among it, is about a column, which PostgreSQL misses where
+    /// the table has none.
+    pub fn tests_embed(&self, embeds: &[String]) -> bool {
+        embeds.contains(&self.field.name)
+            && self.field.json_path.is_empty()
+            && matches!(self.op_expr.operation, Operation::Is(IsValue::Null))
+    }
+}
+
+impl LogicTree {
+    /// Whether a leaf of this tree asks if one of `embeds` matched.
+    ///
+    /// `or=(clientinfo.not.is.null,name.eq.x)` asks about an embedded resource
+    /// as well as about a column. Whether the related row was there cannot be
+    /// said where the table's own filters are -- the tree has to wait until the
+    /// embeds themselves are in scope. Answering this decides which of the two
+    /// places it belongs to.
+    pub fn tests_embed(&self, embeds: &[String]) -> bool {
         match self {
-            Self::Expr { children, .. } => {
-                !children.is_empty() && children.iter().all(|child| child.names_only(embeds))
-            }
-            Self::Stmt(filter) => embeds.contains(&filter.field.name),
+            Self::Expr { children, .. } => children.iter().any(|child| child.tests_embed(embeds)),
+            Self::Stmt(filter) => filter.tests_embed(embeds),
+        }
+    }
+
+    /// The leaves that are about columns, in the order they are written.
+    pub fn column_filters<'a>(&'a self, embeds: &[String]) -> Vec<&'a Filter> {
+        match self {
+            Self::Expr { children, .. } => children
+                .iter()
+                .flat_map(|child| child.column_filters(embeds))
+                .collect(),
+            Self::Stmt(filter) if filter.tests_embed(embeds) => Vec::new(),
+            Self::Stmt(filter) => vec![filter],
         }
     }
 

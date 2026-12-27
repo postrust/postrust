@@ -116,6 +116,14 @@ does not need a major release.
 `postrust_engine::jwt_config(&AppConfig)` or from `Default::default()`, and
 `postrust_server::AppState`, which is built with `AppState::new`.
 
+5.1.0 is an exception to these rules, and the only one. It refuses a few REST
+requests that 5.0.0 answered, and adds fields to three public structs,
+`CoercibleSelectField`, `ReadPlan` and `Column`, though it is a minor release. It
+was made because the answers it corrects were wrong, some of them for the wrong
+rows, and holding them back for 6.0.0 would have left them so. The
+[changelog](../CHANGELOG.md) lists each break under 5.1.0. It does not change
+the rules for the releases after it.
+
 Not covered:
 
 - `postrust-worker`'s Rust items: it is promised as a Worker (above), not as

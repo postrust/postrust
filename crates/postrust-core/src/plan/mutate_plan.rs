@@ -250,7 +250,7 @@ fn get_payload_columns(
             relation: table.name.clone(),
         })?;
 
-        let mut field = CoercibleField::simple(key, &column.nominal_type);
+        let mut field = CoercibleField::simple(key, column.cast_type());
         field.default = column.default.clone();
         // A schema that declared how one of its domains is written in JSON
         // also declared how one arrives: the value is read out of the body as
@@ -376,6 +376,11 @@ fn get_returning_columns(request: &ApiRequest, table: &Table, creates: bool) -> 
 
     let everything = || -> Vec<String> { table.column_names().map(str::to_string).collect() };
 
+    let computed = |name: &str| {
+        table
+            .get_computed_column(name)
+            .is_some_and(|column| !column.takes_arguments)
+    };
     let mut wanted: Vec<String> = Vec::new();
 
     // `headers-only` reads no columns but still needs the key.
@@ -386,11 +391,7 @@ fn get_returning_columns(request: &ApiRequest, table: &Table, creates: bool) -> 
         for item in &request.query_params.select {
             match item {
                 SelectItem::Field { field, .. } => {
-                    if field.name == "*"
-                        || table
-                            .get_computed_column(&field.name)
-                            .is_some_and(|c| !c.takes_arguments)
-                    {
+                    if field.name == "*" || computed(&field.name) {
                         return everything();
                     }
                     wanted.push(field.name.clone());
@@ -410,15 +411,26 @@ fn get_returning_columns(request: &ApiRequest, table: &Table, creates: bool) -> 
             }
             for term in terms {
                 if let crate::api_request::OrderTerm::Field { field, .. } = term {
+                    // A computed column takes the whole row.
+                    if computed(&field.name) {
+                        return everything();
+                    }
                     wanted.push(field.name.clone());
                 }
             }
         }
     }
 
-    // The created row's own address is built from its key, whether or not the
-    // client asked to see it.
-    if creates {
+    // The created row's own address is built from its key. A merge returns it
+    // too, to have a column beside the one that says whether each row was there
+    // before, which decides the status. Any other insert that asked for nothing
+    // back returns nothing: reading the key takes a right that a role which may
+    // only write does not have.
+    let addressed =
+        request.preferences.representation == crate::api_request::PreferRepresentation::HeadersOnly;
+    let merges = request.preferences.resolution
+        == Some(crate::api_request::PreferResolution::MergeDuplicates);
+    if creates && (addressed || merges) {
         wanted.extend(table.pk_cols.iter().cloned());
     }
 
@@ -436,7 +448,9 @@ fn build_mutation_where(request: &ApiRequest, table: &Table) -> Result<Vec<Coerc
     let type_resolver = |name: &str| -> String {
         table
             .get_column(name)
-            .map(|c| c.data_type.clone())
+            // The name a value can be cast to, as reads use. `data_type` is
+            // `timestamp with time zone`, `ARRAY` or `USER-DEFINED`.
+            .map(|c| c.filter_type().to_string())
             .unwrap_or_else(|| "text".to_string())
     };
 

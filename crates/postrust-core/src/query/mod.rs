@@ -4,7 +4,9 @@
 
 mod builder;
 
-pub use builder::{QueryBuilder, INSERTED_COLUMN, PARENT_ROW_COLUMN};
+pub use builder::{
+    QueryBuilder, CONDITION_PREFIX, INSERTED_COLUMN, JOIN_PREFIX, ORDER_PREFIX, PARENT_ROW_COLUMN,
+};
 
 use crate::error::Result;
 use crate::plan::{ActionPlan, DbActionPlan};
@@ -128,6 +130,7 @@ mod tests {
             from: QualifiedIdentifier::unqualified(MUTATION_RESULT),
             from_alias: None,
             where_clauses: vec![],
+            conditions: vec![],
             order: vec![],
             range: Range::default(),
             rel_name: String::new(),
