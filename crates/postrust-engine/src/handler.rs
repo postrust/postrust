@@ -3155,7 +3155,7 @@ impl EmbedFilters<'_> {
             // one: the same parser a filter at the top level reads it with.
             let frag = postrust_core::query::QueryBuilder::filter_sql_with(
                 filter,
-                &column.nominal_type,
+                column.filter_type(),
                 schema_cache.representation("text", column.representation_type()),
             )?;
             parts.push(shift_placeholders(
@@ -3181,7 +3181,7 @@ impl EmbedFilters<'_> {
             let resolver = |name: &str| -> String {
                 table
                     .and_then(|t| t.get_column(name))
-                    .map(|c| c.nominal_type.clone())
+                    .map(|c| c.filter_type().to_string())
                     .unwrap_or_else(|| "text".to_string())
             };
             let parser = |name: &str| -> Option<String> {

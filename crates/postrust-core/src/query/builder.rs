@@ -433,7 +433,12 @@ impl QueryBuilder {
         // it PostgreSQL rejects the query with `operator does not exist:
         // integer = text`. A JSON path already yields text, so it is left as-is.
         let cast = if filter.field.json_path.is_empty() {
-            castable_type(&filter.field.ir_type)
+            // A list of `char(n)` or `bit(n)` compares with none of the type that
+            // is the same without a length.
+            let pg_type = filter.field.ir_type.as_str();
+            castable_type(pg_type)
+                .filter(|cast| !matches!(*cast, "_varchar" | "_varbit") || *cast == pg_type)
+                .or_else(|| qualified_name(pg_type))
         } else {
             // A JSON path leaves either `jsonb` (`->`) or `text` (`->>`) on the
             // left. Text needs no cast, but `jsonb = $1` with the placeholder
@@ -444,7 +449,8 @@ impl QueryBuilder {
         // `match` is `~`, and on an `ltree` the right-hand side of `~` is an
         // `lquery` rather than another `ltree`: `path=match.*.Science` is a
         // pattern, not a path. Casting it to the column's own type -- which is
-        // what every other operator wants -- finds no operator at all.
+        // what every other operator wants -- finds no operator at all. The two
+        // are of one schema, whichever that is, and PostgreSQL knows it.
         let cast = match (&filter.op_expr.operation, filter.field.ir_type.as_str()) {
             (
                 crate::api_request::Operation::Quant {
@@ -454,8 +460,8 @@ impl QueryBuilder {
                     quantifier: None,
                     ..
                 },
-                "ltree",
-            ) => Some("lquery"),
+                name,
+            ) if name.rsplit('.').next() == Some("ltree") => None,
             _ => cast,
         };
         // A schema that declared how one of its domains is written also
@@ -474,6 +480,12 @@ impl QueryBuilder {
             match cast {
                 Some(pg_type) => {
                     frag.push_typed_param(value, pg_type);
+                }
+                // A type that cannot be named here, whose schema need not be
+                // the caller's to use, is left to PostgreSQL. It takes the
+                // column's for a literal, and `text` for a parameter.
+                None if filter.field.json_path.is_empty() => {
+                    frag.push(&literal(&value));
                 }
                 None => {
                     frag.push_param(value);
@@ -528,7 +540,7 @@ impl QueryBuilder {
                         }
                         None => {}
                     };
-                    frag.push(&postrust_sql::quote_literal(value));
+                    frag.push(&literal(value));
                     if quantifier.is_some() {
                         frag.push(")");
                     }
@@ -544,8 +556,9 @@ impl QueryBuilder {
                         Some(pg_type) => {
                             frag.push_typed_param(value.clone(), &format!("{}[]", pg_type));
                         }
+                        // As a literal it is a list of the column's type.
                         None => {
-                            frag.push_param(value.clone());
+                            frag.push(&literal(value));
                         }
                     }
                     frag.push(")");
@@ -1206,7 +1219,12 @@ fn push_json_body(
         }
         frag.push(&escape_ident(&column.name));
         frag.push(" ");
-        frag.push(castable_type(&column.ir_type).unwrap_or("text"));
+        let pg_type = column.ir_type.as_str();
+        frag.push(
+            castable_type(pg_type)
+                .or_else(|| qualified_name(pg_type))
+                .unwrap_or("text"),
+        );
     }
     // One paren closes the column definition list; the `LIMIT 1` then applies
     // to the lateral subquery, whose own paren closes after it.
@@ -1486,6 +1504,38 @@ fn decodable_cast(cast: &str) -> bool {
     )
 }
 
+/// `name` where it is a type with its schema as `quote_ident` writes the two,
+/// `shop."Kind"`, which is how the schema cache has them.
+fn qualified_name(name: &str) -> Option<&str> {
+    let mut rest = name;
+    for part in 0..2 {
+        if part == 1 {
+            rest = rest.strip_prefix('.')?;
+        }
+        let end = match rest.strip_prefix('"') {
+            Some(quoted) => {
+                let unescaped = quoted.replace("\"\"", "__");
+                unescaped.find('"').filter(|length| *length > 0)? + 2
+            }
+            None => rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len()),
+        };
+        rest = rest.get(end..).filter(|_| end > 0)?;
+    }
+    rest.is_empty().then_some(name)
+}
+
+/// A value as a literal. One with a NUL in it would end the statement there, so
+/// it is written as an escape, which PostgreSQL refuses for what it is.
+fn literal(value: &str) -> String {
+    if !value.contains('\0') {
+        return postrust_sql::quote_literal(value);
+    }
+    let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+    format!("E'{}'", escaped.replace('\0', "\\x00"))
+}
+
 fn castable_type(pg_type: &str) -> Option<&str> {
     if pg_type.is_empty() {
         return None;
@@ -1543,6 +1593,32 @@ mod tests {
     }
 
     #[test]
+    fn a_qualified_name_is_two_names_and_nothing_else() {
+        for name in [
+            "shop.kind",
+            "shop.\"Kind\"",
+            "\"my shop\"._mood",
+            "\"a\"\"b.c\".\"d.e\"",
+        ] {
+            assert_eq!(qualified_name(name), Some(name));
+        }
+        for name in [
+            "",
+            "kind",
+            "shop.",
+            ".kind",
+            "a.b.c",
+            "a.b; DROP",
+            "a.\"b",
+            "a.\"\"",
+            "a.b[]",
+            "a.\"b\"c",
+        ] {
+            assert_eq!(qualified_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn castable_type_rejects_unsafe_names() {
         assert_eq!(castable_type(""), None);
         assert_eq!(castable_type("character varying"), None);
@@ -1569,6 +1645,15 @@ mod tests {
         assert!(sql.contains("int4[]"), "got {sql}");
         assert_eq!(params.len(), 1);
         assert!(params[0].contains("{1,2,3}"), "got {:?}", params[0]);
+    }
+
+    #[test]
+    fn a_tree_is_matched_with_a_pattern_whatever_its_schema() {
+        for name in ["ltree", "public.ltree", "\"My\".ltree"] {
+            let (sql, params) = filter_sql_for("path=match.*.Science", name);
+            assert!(sql.ends_with("\"path\" ~ '*.Science'"), "got {sql}");
+            assert!(params.is_empty(), "got {params:?}");
+        }
     }
 
     #[test]

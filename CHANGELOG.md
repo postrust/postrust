@@ -15,6 +15,22 @@ releases are described by their tags and the pull requests behind them.
   Patterns have been affected since 3.4.0, keys and names in every release up to
   5.0.0. If rows may have been changed by one, look in your access log
   for a `PATCH` or `DELETE` with a `$` and a digit in any of the three.
+- **A filter on a `PATCH`, `PUT` or `DELETE` compares as the column's type**, as
+  on a `GET`. On a `timestamp`, a `time`, an array, an enum or a
+  `double precision` it compared with text, and was refused. On a `citext`, or
+  another type that casts to text, it was compared as text: `DELETE
+  /t?name=eq.ABC` now also finds `abc`, as the `GET` does.
+- **A column of a type in any schema can be written and filtered** over REST,
+  also where the type's name takes quotes, `"OrderStatus"`. Only the bare name
+  was used, so a type that is not on the request's `search_path` was not found.
+  To write one takes `USAGE` on its schema, to filter by one does not.
+- **A filter on an array of `char(n)` or `bit(n)` works.**
+- **A `like` pattern with a NUL in it is 400** where it was 503.
+- The statement in a trace, with `PGRST_OTEL_DB_STATEMENT`, holds the values of
+  filters on some types, as it has held `like` patterns and JSON keys. The
+  documentation said that it holds none, and says which now.
+- For Rust: `postrust_core::schema_cache::Column` has two new fields,
+  `qualified_type` and `foreign_type`, which a struct literal has to name.
 
 ## 5.0.0
 

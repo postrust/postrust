@@ -284,9 +284,10 @@ pub struct AppConfig {
     /// Record the SQL of a request's main query on its `db.query` span, as
     /// OpenTelemetry's `db.query.text`.
     ///
-    /// Off by default. The statement is parameterized, so the values a client
-    /// sent are not in it -- but the table, column and function names are,
-    /// and whatever collects traces may be read by more people than the
+    /// Off by default. The statement is parameterized, so most values a client
+    /// sent are not in it -- but the table, column and function names are, and
+    /// so are `like` patterns, JSON keys and the values of filters on some
+    /// types, and whatever collects traces may be read by more people than the
     /// schema is meant for. Formatting it costs nothing while it is off.
     #[serde(default)]
     pub otel_db_statement: bool,

@@ -296,13 +296,13 @@ pub fn resolve_top_level_range(request: &ApiRequest) -> Range {
 
 /// Build where clauses from request filters.
 fn build_where_clauses(request: &ApiRequest, table: &Table) -> Result<Vec<CoercibleLogicTree>> {
-    // `nominal_type` (the underlying `udt_name`) is used rather than `data_type`
+    // `filter_type` (the underlying `udt_name`) is used rather than `data_type`
     // because it is always castable: `information_schema` reports arrays as
     // `ARRAY` and enums as `USER-DEFINED`, neither valid in a `::type` cast.
     let type_resolver = |name: &str| -> String {
         table
             .get_column(name)
-            .map(|c| c.nominal_type.clone())
+            .map(|c| c.filter_type().to_string())
             .unwrap_or_else(|| "text".to_string())
     };
 

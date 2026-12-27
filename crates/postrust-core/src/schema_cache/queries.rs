@@ -453,6 +453,8 @@ async fn load_columns<T: Tx>(
             c.is_nullable,
             c.data_type,
             c.udt_name,
+            {qualified_type} AS qualified_type,
+            {foreign_type} AS foreign_type,
             -- A domain's own name. `information_schema` reports the type
             -- underneath it in `data_type` and `udt_name`, so this is the only
             -- column that says a value is a `color` rather than an integer --
@@ -560,6 +562,8 @@ async fn load_columns<T: Tx>(
                  c.udt_oid, e.enumtypid
         ORDER BY c.ordinal_position
         "#,
+            qualified_type = qualified_type("c.udt_oid"),
+            foreign_type = foreign_type("c.udt_oid"),
             predefined = PREDEFINED_DATA_ROLE,
             table_grant = acl_grants(RELATION_ACL, "SELECT,INSERT,UPDATE,REFERENCES"),
             column_grant = acl_grants("a.attacl", "SELECT,INSERT,UPDATE,REFERENCES"),
@@ -595,6 +599,8 @@ async fn load_columns<T: Tx>(
             nullable: is_nullable == "YES",
             data_type,
             nominal_type: udt_name,
+            qualified_type: row.get("qualified_type")?,
+            foreign_type: row.get("foreign_type")?,
             domain_type: row.get("domain_name")?,
             max_len,
             default: row.get("column_default")?,
@@ -1213,15 +1219,17 @@ async fn load_catalog_columns<T: Tx>(
     schema: &str,
     table: &str,
 ) -> Result<Vec<CatalogRow>> {
-    catalog(
-        tx,
-        r#"
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"
         SELECT
             a.attname AS column_name,
             a.attnum::int AS ordinal_position,
             CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
             pg_catalog.format_type(a.atttypid, NULL) AS data_type,
             t.typname AS udt_name,
+            {qualified_type} AS qualified_type,
+            {foreign_type} AS foreign_type,
             CASE WHEN t.typtype = 'd' THEN t.typname END AS domain_name,
             NULL::int AS character_maximum_length,
             pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default,
@@ -1240,10 +1248,53 @@ async fn load_catalog_columns<T: Tx>(
         WHERE n.nspname = $1 AND c.relname = $2
         ORDER BY a.attnum
         "#,
+            qualified_type = qualified_type("t.oid"),
+            foreign_type = foreign_type("t.oid"),
+        )
+    });
+    catalog(
+        tx,
+        &SQL,
         &["ordinal_position"],
         &[text(schema), text(table)],
     )
     .await
+}
+
+/// The type with this OID as any request's statement can name it: PostgreSQL's
+/// own without their schema, and any other as `shop."Kind"`.
+///
+/// That one can be found without its schema as well says little. This is read
+/// with the connection's `search_path`, and a request has its own.
+fn qualified_type(oid: &str) -> String {
+    of_base_type(
+        oid,
+        "CASE tn.nspname WHEN 'pg_catalog' THEN ty.typname::text
+              ELSE quote_ident(tn.nspname) || '.' || quote_ident(ty.typname) END",
+    )
+}
+
+/// Whether the type with this OID is of another schema than `$1`, the table's.
+fn foreign_type(oid: &str) -> String {
+    of_base_type(oid, "tn.nspname NOT IN ('pg_catalog', $1)")
+}
+
+/// What `expression` says of the type `ty`, of schema `tn`, that is underneath
+/// the one with this OID: that one itself, unless it is a domain, which may be
+/// over another domain.
+fn of_base_type(oid: &str, expression: &str) -> String {
+    format!(
+        "(WITH RECURSIVE under(oid) AS (
+             SELECT {oid}
+              UNION ALL
+             SELECT d.typbasetype FROM under JOIN pg_type d USING (oid) WHERE d.typtype = 'd'
+          )
+          SELECT {expression}
+            FROM under
+            JOIN pg_type ty USING (oid)
+            JOIN pg_namespace tn ON tn.oid = ty.typnamespace
+           WHERE ty.typtype <> 'd')"
+    )
 }
 
 /// Casts a schema declares between one of its domains and `json` or `text`.

@@ -60,6 +60,9 @@ async fn setup(pool: &PgPool, test: &str) {
         "CREATE TABLE {schema}.documents (_id int PRIMARY KEY, _v text)",
         "CREATE FUNCTION {schema}.documents_from(_from int) RETURNS SETOF {schema}.documents LANGUAGE sql AS $$ SELECT * FROM {schema}.documents WHERE _id >= _from $$",
         r#"CREATE TABLE {schema}.prices (id int PRIMARY KEY, v text, n int, "a$1" text, "a$2" text)"#,
+        "CREATE TABLE {schema}.days (day timestamptz PRIMARY KEY, v text)",
+        "CREATE TYPE {schema}.level AS ENUM ('low', 'high')",
+        "CREATE TABLE {schema}.typed (id int PRIMARY KEY, at timestamptz, plain timestamp, t time, nums int[], level {schema}.level, f float8, code char(3))",
         "CREATE FUNCTION {schema}.nothing() RETURNS void LANGUAGE sql AS $$ SELECT $$",
         "CREATE FUNCTION {schema}.numbers() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1, 3) $$",
         "GRANT ALL ON ALL TABLES IN SCHEMA {schema} TO web_anon",
@@ -237,6 +240,149 @@ async fn quoted_names_in_columns_and_on_conflict() {
         assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
         assert!(refused.body.contains(code), "{query}: {}", refused.body);
         assert!(refused.body.contains(said), "{query}: {}", refused.body);
+    }
+}
+
+/// A write reads a filter's value as the column's type, as a read does. It was
+/// left as text for a type of more than one word, a list and an enum, which
+/// PostgreSQL refuses to compare.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_write_filters_by_any_type() {
+    let pool = pool().await;
+    setup(&pool, "typed").await;
+    let app = app(pool.clone(), "typed").await;
+    let returning = [("Prefer", "return=representation")];
+    let two = r#"[{"id":1,"at":"2026-01-02T00:00:00Z","plain":"2026-01-02T00:00:00","t":"03:04:05",
+                   "nums":[1,2],"level":"high","f":1.5,"code":"abc"},
+                  {"id":2,"at":"2025-01-02T00:00:00Z","plain":"2025-01-02T00:00:00","t":"01:00:00",
+                   "nums":[3],"level":"low","f":0.5,"code":"xyz"}]"#;
+    let created = send(&app, "POST", "/api/typed", &[], two).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    for filter in [
+        "at=gt.2025-06-01T00:00:00Z",
+        "plain=eq.2026-01-02T00:00:00",
+        "t=gte.03:00:00",
+        "nums=eq.%7B1,2%7D",
+        "nums=cs.%7B1%7D",
+        "level=eq.high",
+        "level=in.(high)",
+        "f=gt.1",
+        "code=eq.abc",
+        "or=(level.eq.high,at.lt.2000-01-01)",
+    ] {
+        let uri = format!("/api/typed?{filter}&select=id");
+        let read = send(&app, "GET", &uri, &[], "").await;
+        assert_eq!(read.body, r#"[{"id":1}]"#, "{filter}");
+        let updated = send(&app, "PATCH", &uri, &returning, r#"{"f":1.5}"#).await;
+        assert_eq!(updated.body, r#"[{"id":1}]"#, "{filter}");
+    }
+    // By a key of such a type, which `PUT` names in a filter as well.
+    let uri = "/api/days?day=eq.2026-01-02T00:00:00Z";
+    let body = r#"{"day":"2026-01-02T00:00:00Z","v":"a"}"#;
+    for status in [StatusCode::CREATED, StatusCode::OK] {
+        let put = send(&app, "PUT", uri, &returning, body).await;
+        assert_eq!(put.status, status, "{}", put.body);
+    }
+
+    let uri = "/api/typed?level=eq.low&select=id";
+    let deleted = send(&app, "DELETE", uri, &returning, "").await;
+    assert_eq!(deleted.body, r#"[{"id":2}]"#);
+}
+
+/// A type in a schema that is on no `search_path`, and not the caller's to use
+/// either, or whose name takes quotes. Values were cast to its bare name.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_type_is_found_in_any_schema() {
+    let pool = pool().await;
+    setup(&pool, "types").await;
+    let schema = schema("types");
+    for statement in [
+        "DROP SCHEMA IF EXISTS {schema}_lib CASCADE",
+        "CREATE SCHEMA {schema}_lib",
+        "CREATE TYPE {schema}_lib.kind AS ENUM ('low', 'high')",
+        "CREATE TYPE {schema}.direction AS ENUM ('up', 'down')",
+        "CREATE TYPE {schema}.\"Odd Kind\" AS ENUM ('it''s', 'b', '$1', '$2')",
+        "CREATE DOMAIN {schema}.any_words AS tsvector",
+        "CREATE DOMAIN {schema}.words AS {schema}.any_words",
+        "CREATE TABLE {schema}.things (id int PRIMARY KEY, kind {schema}_lib.kind, \
+         odd {schema}.\"Odd Kind\", kinds {schema}_lib.kind[], codes char(3)[], \
+         own {schema}.direction, bits bit(3)[], words {schema}.words)",
+        "CREATE MATERIALIZED VIEW {schema}.pages AS \
+         SELECT 1 AS id, 'cat:1'::{schema}.words AS words",
+        "GRANT ALL ON ALL TABLES IN SCHEMA {schema} TO web_anon",
+    ] {
+        sqlx::query(AssertSqlSafe(statement.replace("{schema}", &schema)))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let app = app(pool.clone(), "types").await;
+    let returning = [("Prefer", "return=representation")];
+
+    // To write one takes the right to its schema, as in PostgREST.
+    let two = r#"[{"id":1,"kind":"high","odd":"it's","kinds":["low","high"],"codes":["abc"],"own":"up","bits":["101"]},
+                  {"id":2,"kind":"low","odd":"b","kinds":[],"codes":["x"],"own":"down","bits":[]}]"#;
+    let refused = send(&app, "POST", "/api/things", &[], two).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    let grant = format!("GRANT USAGE ON SCHEMA {schema}_lib TO web_anon");
+    sqlx::query(AssertSqlSafe(grant))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let created = send(&app, "POST", "/api/things", &[], two).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // To filter by one does not.
+    let revoke = format!("REVOKE USAGE ON SCHEMA {schema}_lib FROM web_anon");
+    sqlx::query(AssertSqlSafe(revoke))
+        .execute(&pool)
+        .await
+        .unwrap();
+    for filter in [
+        "kind=eq.high",
+        "kind=in.(high)",
+        "kind=gt.low",
+        "kind=eq(any).%7Bhigh%7D",
+        "odd=eq.it's",
+        "kinds=cs.%7Bhigh%7D",
+        "kinds=eq.%7Blow,high%7D",
+        "own=eq.up",
+        "own=in.(up)",
+        "bits=eq.%7B101%7D",
+        "codes=eq.%7Babc%7D",
+        "or=(kind.eq.high,odd.eq.it's)",
+    ] {
+        let uri = format!("/api/things?{filter}&select=id");
+        let read = send(&app, "GET", &uri, &[], "").await;
+        assert_eq!(read.body, r#"[{"id":1}]"#, "{filter}");
+        let updated = send(&app, "PATCH", &uri, &returning, r#"{"codes":["abc"]}"#).await;
+        assert_eq!(updated.body, r#"[{"id":1}]"#, "{filter}");
+    }
+    // One that looks like a parameter of the statement is not taken for one.
+    let uri = "/api/things?odd=eq.$1&select=id";
+    let three = r#"[{"id":3,"odd":"$1"},{"id":4,"odd":"$2"}]"#;
+    let created = send(&app, "POST", "/api/things?columns=id,odd", &[], three).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let updated = send(&app, "PATCH", uri, &returning, r#"{"codes":[]}"#).await;
+    assert_eq!(updated.body, r#"[{"id":3}]"#);
+
+    // A search knows a domain by what is underneath it.
+    let one = r#"{"words":"cat:1"}"#;
+    let written = send(&app, "PATCH", "/api/things?id=eq.1", &[], one).await;
+    assert_eq!(written.status, StatusCode::NO_CONTENT, "{}", written.body);
+    for name in ["pages", "things"] {
+        let uri = format!("/api/{name}?words=fts.cat&select=id");
+        let found = send(&app, "GET", &uri, &[], "").await;
+        assert_eq!(found.body, r#"[{"id":1}]"#, "{name}");
+    }
+
+    // A value the type does not have is the client's mistake.
+    for value in ["eq.nope", "eq.a%00b"] {
+        let refused = send(&app, "GET", &format!("/api/things?kind={value}"), &[], "").await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     }
 }
 

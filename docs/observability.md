@@ -89,8 +89,11 @@ GET /api/{*path}              server span, `otel.name` = "{method} {route}"
 
 `db.query.text` -- the statement, on `db.query`, `db.count` and `db.embed` --
 is recorded only with `PGRST_OTEL_DB_STATEMENT=true`. The statements are
-parameterized, so request values are not in them, but table, column and
-function names are.
+parameterized, so most request values are not in them. Table, column and
+function names are, and so are the pattern of a `like`, a JSON key, and the value
+of a filter on a type that the statement does not name: one of another schema
+than the table's, an array of `char(n)` or `bit(n)`, an `ltree` that is matched,
+and most types of a function's own columns, as in `RETURNS TABLE`.
 
 Where the time goes:
 

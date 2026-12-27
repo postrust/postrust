@@ -548,6 +548,8 @@ fn routine_output_table(
                     nullable: true,
                     data_type: pg_type.clone(),
                     nominal_type: pg_type.clone(),
+                    qualified_type: String::new(),
+                    foreign_type: false,
                     domain_type: None,
                     max_len: None,
                     default: None,
