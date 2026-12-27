@@ -342,6 +342,7 @@ pub fn build_read_plan(args: &QueryArgs, table: &Table) -> ReadPlan {
         from: table.qualified_identifier(),
         from_alias: None,
         where_clauses,
+        conditions: vec![],
         order,
         range: args.to_range(),
         rel_name: table.name.clone(),

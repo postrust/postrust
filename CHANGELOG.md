@@ -12,6 +12,9 @@ releases are described by their tags and the pull requests behind them.
   are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
 - **Rust**: `postrust_core::plan::CoercibleSelectField` has a new field,
   `carries_order`, which a struct literal has to name.
+- **Rust**: `postrust_core::ReadPlan` has a new field, `conditions`, which a
+  struct literal has to name. `LogicTree::names_only` is gone; `tests_embed` says
+  whether a tree asks after an embed at all.
 
 ### Fixed
 
@@ -30,6 +33,18 @@ releases are described by their tags and the pull requests behind them.
   was then lost. With `clients=is.null` the page was taken first, and came out
   short. Over a function, and in the answer of a write, `!inner` was applied to
   the page as well, and `order=clients(name)` was read as the row's own column.
+- **A filter on the name of an embed is no longer left out** unless it is
+  `is.null`. With `select=*,clients(*)`, `clients=eq.1` was dropped, and every
+  row answered. It is a filter on a column, and refused where the table has none
+  of that name, as in PostgREST. `is.null` on a spread, `...clients()`, was
+  dropped too. So `clients=is.not_null`, which did ask after the embed, is about
+  a column: write `not.is.null`. Where a column and an embed share a name,
+  `is.null` is about the embed alone.
+- **`or` and `and` take an embed and a column together**, as in
+  `or=(clients.is.null,name.eq.x)`. They were refused.
+- **`select=*,clients()&clients.id=eq.1` does not fail after the same request
+  without the filter.** It answered 503, `08P01`, from the connection that had
+  served the other one.
 - **The rows a write answers with can be ordered by a computed column.** It
   failed. Beside an embedded computed relationship it still does.
 - **A `select` of a computed relationship alone answers with it alone**, and not

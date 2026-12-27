@@ -1,6 +1,6 @@
 //! Embeds and the rows they are part of: what an embed is joined on, whatever
-//! the answer has under its name, and the order and the page of the rows where
-//! an embed decides which of them there are.
+//! the answer has under its name, the order and the page of the rows where an
+//! embed decides which of them there are, and what can be asked of one.
 //!
 //! `DATABASE_URL` must name a superuser on a database with
 //! `scripts/init-db.sql` loaded (for `web_anon`). Run with:
@@ -77,7 +77,7 @@ async fn send(
     let prefix = if *compat { "" } else { "/api" };
     let request = Request::builder()
         .method(method)
-        .uri(format!("{prefix}{}", path.replace(' ', "%20")))
+        .uri(format!("{prefix}{}", path.replace('>', "%3E")))
         .header("Accept", accept)
         .header("Content-Type", "application/json")
         .header("Prefer", "return=representation, count=exact")
@@ -395,4 +395,86 @@ async fn an_order_that_cannot_be_is_refused() {
     // A name like that of a column to order by is a name like any other.
     let named = "/goods?select=pgrst_order_x:id.max()";
     answers(&servers, &[(named, json!([{"pgrst_order_x": 300}]))]).await;
+}
+
+/// Whether an embed matched is all that can be asked of it. What else names one
+/// is about a column. It was left out, and every row came.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn a_filter_on_an_embed_is_applied_or_refused() {
+    let mut statements = GOODS.to_vec();
+    statements.extend([
+        // A column by the name of an embed.
+        "CREATE TABLE parts (id int PRIMARY KEY, makers text, maker_id int REFERENCES makers)",
+        "INSERT INTO parts VALUES (1, 'x', NULL), (2, NULL, 1), (3, 'y', 2)",
+    ]);
+    let servers = serve("filters", &statements).await;
+    for server in &servers {
+        for filter in [
+            "makers=eq.1",
+            "makers=not.eq.1",
+            "makers=in.(1)",
+            "makers=is.true",
+            "makers=is.not_null",
+            "makers->a=is.null",
+            "or=(makers.eq.1,id.eq.1)",
+        ] {
+            let request = format!("/goods?select=id,makers()&{filter}");
+            let (status, body) = send(server, &request, "application/json", "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {body}");
+        }
+    }
+    let of_embeds = [
+        ("select=id,makers()&or=(makers.is.null,id.lt.3)&order=id&limit=3", json!([1, 2, 10])),
+        ("select=id,makers()&and=(makers.not.is.null,id.gt.297)&order=id", json!([298, 299])),
+        (
+            "select=id,makers()&not.or=(makers.is.null,and(id.gt.2,grade.neq.poor))&order=id&limit=3",
+            json!([1, 2, 4]),
+        ),
+        ("select=id,...makers()&makers=is.null&order=id&limit=2", json!([10, 20])),
+        ("select=id,m:makers()&m=is.null&id=gt.15&order=id&limit=1", json!([20])),
+        ("select=id,makers()&makers=is.null&id=in.(9,10,11)", json!([10])),
+    ];
+    ids(&servers, "/goods", &of_embeds).await;
+    ids(&servers, "/rpc/all_goods", &of_embeds).await;
+    ids(
+        &servers,
+        "/parts",
+        &[
+            ("select=id,makers(name)&makers=is.null", json!([1])),
+            (
+                "select=id,makers(name)&makers=is.not_null&order=id",
+                json!([1, 3]),
+            ),
+            ("select=id,makers(name)&makers=eq.y", json!([3])),
+        ],
+    )
+    .await;
+
+    let nested = "/makers?select=id,goods(id,makers())&goods.or=(makers.is.null,id.eq.2)\
+                  &id=lt.4&order=id";
+    let mut cases = vec![(
+        nested,
+        json!([{"id": 1, "goods": []}, {"id": 2, "goods": [{"id": 2}]}, {"id": 3, "goods": []}]),
+    )];
+    // A filter on an embed that is not answered, after the same request without
+    // it: one statement cannot be sent with two sets of values.
+    for request in [
+        "/goods?select=id,makers()&id=eq.1",
+        "/goods?select=id,makers()&id=eq.1&makers.name=eq.x",
+        "/goods?select=id,makers()&id=eq.1&makers.name=eq.x&makers.id=eq.1",
+        "/goods?select=id,makers()&id=eq.1",
+    ] {
+        cases.push((request, json!([{"id": 1}])));
+    }
+    answers(&servers, &cases).await;
+
+    let (_, csv) = send(
+        &servers[0],
+        "/goods?select=id,makers()&or=(makers.is.null,id.eq.1)&order=id&limit=2",
+        "text/csv",
+        "",
+    )
+    .await;
+    assert_eq!(csv, "id\n1\n10\n");
 }

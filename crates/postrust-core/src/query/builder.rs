@@ -41,6 +41,9 @@ impl QueryBuilder {
             let col_frag = Self::build_select_field(field, rows)?;
             builder = builder.column_raw(col_frag);
         }
+        for condition in Self::build_conditions(plan)? {
+            builder = builder.column_raw(condition);
+        }
 
         // WHERE clauses
         for clause in &plan.where_clauses {
@@ -80,6 +83,17 @@ impl QueryBuilder {
         }
 
         Ok(builder.build())
+    }
+
+    /// The plan's [`ReadPlan::conditions`] as columns.
+    fn build_conditions(plan: &ReadPlan) -> Result<Vec<SqlFragment>> {
+        let build = |(position, condition): (usize, &CoercibleLogicTree)| {
+            let mut frag = Self::build_logic_tree(condition)?.parens();
+            frag.push(" AS ");
+            frag.push(&escape_ident(&format!("{CONDITION_PREFIX}{position}")));
+            Ok(frag)
+        };
+        plan.conditions.iter().enumerate().map(build).collect()
     }
 
     /// Build a SELECT field. `rows` is the name that the query's rows go by.
@@ -970,6 +984,10 @@ impl QueryBuilder {
                     let column = Self::build_select_field(field, rows)?;
                     frag.append(column);
                 }
+                for condition in Self::build_conditions(&tree.root)? {
+                    frag.push(", ");
+                    frag.append(condition);
+                }
             }
             None if !render_as_json => push_declared_columns(&mut frag, plan),
             None => {}
@@ -1115,6 +1133,9 @@ impl QueryBuilder {
 /// uncast, preserving the previous behaviour.
 /// What the names of the columns that relationships join on begin with.
 pub const JOIN_PREFIX: &str = "pgrst_join_";
+
+/// What the names of the columns that answer [`ReadPlan::conditions`] begin with.
+pub const CONDITION_PREFIX: &str = "pgrst_where_";
 
 /// What the names of the columns that carry a term of the order begin with, for
 /// the query around to order by.
