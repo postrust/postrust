@@ -55,7 +55,7 @@ async fn setup(pool: &PgPool, test: &str) {
         "CREATE TABLE {schema}.parts (id int, y int, v text, PRIMARY KEY (id, y)) PARTITION BY RANGE (y)",
         "CREATE TABLE {schema}.parts_1 PARTITION OF {schema}.parts FOR VALUES FROM (0) TO (10)",
         "CREATE TABLE {schema}.parts_2 PARTITION OF {schema}.parts FOR VALUES FROM (10) TO (20)",
-        r#"CREATE TABLE {schema}.odd (id int PRIMARY KEY, "odd Name" text, "a,b" text, c text DEFAULT 'c')"#,
+        r#"CREATE TABLE {schema}.odd (id int PRIMARY KEY, "odd Name" text, "a,b" text UNIQUE, c text DEFAULT 'c')"#,
         "CREATE TABLE {schema}.defaults (id serial PRIMARY KEY, note text DEFAULT 'x')",
         "CREATE TABLE {schema}.documents (_id int PRIMARY KEY, _v text)",
         "CREATE FUNCTION {schema}.documents_from(_from int) RETURNS SETOF {schema}.documents LANGUAGE sql AS $$ SELECT * FROM {schema}.documents WHERE _id >= _from $$",
@@ -221,9 +221,12 @@ async fn quoted_names_in_columns_and_on_conflict() {
     );
 
     let merge = [("Prefer", "resolution=merge-duplicates")];
-    let uri = "/api/odd?on_conflict=%22id%22";
-    let merged = send(&app, "POST", uri, &merge, r#"{"id":1,"c":"new"}"#).await;
+    // Not the primary key, which is what an unread `on_conflict` falls back to.
+    let uri = "/api/odd?on_conflict=%22a%2Cb%22";
+    let merged = send(&app, "POST", uri, &merge, r#"{"id":3,"a,b":"y"}"#).await;
     assert_eq!(merged.status, StatusCode::OK, "{}", merged.body);
+    let rows = send(&app, "GET", "/api/odd?select=id&order=id", &[], "").await;
+    assert_eq!(rows.body, r#"[{"id":2},{"id":3}]"#);
 
     // Names nobody has, and lists that do not read.
     for (query, code, said) in [
@@ -384,8 +387,12 @@ async fn a_filter_on_a_column_with_a_leading_underscore_narrows_the_request() {
     let deleted = send(&app, "DELETE", one, &returning, "").await;
     assert_eq!(deleted.body, r#"[{"_id":1,"_v":"z"}]"#);
 
+    let two = "/api/documents?_id=eq.2";
+    let put = send(&app, "PUT", two, &returning, r#"{"_id":2,"_v":"y"}"#).await;
+    assert_eq!(put.body, r#"[{"_id":2,"_v":"y"}]"#);
+
     let left = send(&app, "GET", "/api/documents?order=_id", &[], "").await;
-    assert_eq!(left.body, r#"[{"_id":2,"_v":"b"},{"_id":3,"_v":"c"}]"#);
+    assert_eq!(left.body, r#"[{"_id":2,"_v":"y"},{"_id":3,"_v":"c"}]"#);
 
     // Not a filter, so refused, as it is for any other name.
     let refused = send(&app, "DELETE", "/api/documents?_id=2", &[], "").await;

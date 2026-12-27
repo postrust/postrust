@@ -172,10 +172,11 @@ pub fn parse_query_params_with(
 ///
 /// A list of names and nothing else, so little can go wrong but a name that is
 /// not there -- `?columns=` names none, and `?columns=a,,b` leaves a gap in
-/// the middle. Both were read as a field whose name is the empty string, which
-/// got as far as the schema cache and came back as "Could not find the ''
-/// column", describing a lookup the client never asked for rather than the
-/// parameter it actually wrote. `kind` is that parameter, for the error.
+/// the middle. Both were read as a field whose name is the empty string. In
+/// `columns` that got as far as the schema cache and came back as "Could not
+/// find the '' column", describing a lookup the client never asked for rather
+/// than the parameter it actually wrote. `kind` is that parameter, for the
+/// error.
 fn parse_name_list(kind: &'static str, input: &str) -> Result<Vec<String>> {
     const NAME: &str = "expecting field name (* or [a..z0..9_$])";
 
