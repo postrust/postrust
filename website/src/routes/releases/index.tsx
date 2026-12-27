@@ -176,17 +176,38 @@ export default component$(() => {
         <div class="container-wide py-12">
           <div class="mb-4 flex items-center gap-3">
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
-              MAJOR
+              MINOR
             </span>
             <span class="text-sm text-neutral-500">
-              Plugins, and GraphQL much closer to Hasura
+              REST much closer to PostgREST
             </span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            A{" "}
+            Thirteen REST fixes. A <code class="text-base">$</code> and a number
+            in a <code class="text-base">like</code> filter could make an update
+            or a delete reach the wrong rows, so anyone serving REST should
+            upgrade. Embeds are joined, ordered, paged and filtered as in
+            PostgREST, a role that may only insert can do so, and a filter on a
+            write works for every type.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            <strong>Upgrading:</strong> a few requests are refused now, such as
+            an <code class="text-base">order</code> by an alias, and three
+            structs of the Rust API have new fields. That is an exception to our
+            versioning rules, which the{" "}
+            <a
+              href="https://github.com/postrust/postrust/releases/tag/v5.1.0"
+              class="text-primary-600 hover:underline"
+            >
+              5.1.0 notes
+            </a>{" "}
+            explain.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            5.0.0: a{" "}
             <Link
               href="/docs/plugins/"
               class="text-primary-600 hover:underline"
@@ -209,7 +230,7 @@ export default component$(() => {
             requests to private addresses.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            <strong>Upgrading:</strong> convert Hasura metadata again, check
+            <strong>Upgrading to 5.0.0:</strong> convert Hasura metadata again, check
             what reads your CSV, and read the{" "}
             <a
               href="https://github.com/postrust/postrust/releases/tag/v5.0.0"
@@ -222,6 +243,10 @@ export default component$(() => {
             <code class="text-base">postrust-proxy</code> 3.0.0, which applies
             database changes while it runs and speaks TLS to its backends, and{" "}
             <code class="text-base">postrust-worker</code> 2.0.0.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.3: the fix for a <code class="text-base">$</code> and a number
+            in a filter, for 4.x. Anyone on 4.x serving REST should upgrade.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
             4.0.2: security fixes, all of them in 5.0.0 as well. A null where a

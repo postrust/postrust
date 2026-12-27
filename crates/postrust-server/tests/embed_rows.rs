@@ -380,6 +380,10 @@ async fn an_order_that_cannot_be_is_refused() {
                 "/goods?select=grade,id.count(),makers!inner()&order=id",
                 "42803",
             ),
+            (
+                "/rpc/all_goods?select=grade,id.count(),makers!inner()&order=id",
+                "42803",
+            ),
         ] {
             let (status, body) = send(server, request, "application/json", written(request)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {body}");
@@ -477,4 +481,41 @@ async fn a_filter_on_an_embed_is_applied_or_refused() {
     )
     .await;
     assert_eq!(csv, "id\n1\n10\n");
+}
+
+/// A filter on an embed reads its value as the column's type, also where that is
+/// of a schema the caller may not use.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL"]
+async fn an_embed_is_filtered_by_a_type_of_another_schema() {
+    let statements = [
+        "DROP SCHEMA IF EXISTS embed_rows_lib CASCADE",
+        "CREATE SCHEMA embed_rows_lib",
+        "CREATE TYPE embed_rows_lib.kind AS ENUM ('low', 'high')",
+        "CREATE TABLE shops (id int PRIMARY KEY)",
+        "INSERT INTO shops VALUES (1), (2)",
+        "CREATE TABLE wares (id int PRIMARY KEY, shop_id int REFERENCES shops, \
+         kind embed_rows_lib.kind)",
+        "CREATE TABLE marks (id int PRIMARY KEY, ware_id int REFERENCES wares)",
+        "INSERT INTO wares VALUES (1, 1, 'low'), (2, 1, 'high'), (3, 2, 'low')",
+        "INSERT INTO marks VALUES (1, 1)",
+    ];
+    let servers = serve("types", &statements).await;
+    let expected = json!([{"id": 1, "wares": [{"id": 2}]}, {"id": 2, "wares": []}]);
+    let mixed = json!([{"id": 1, "wares": [{"id": 1}, {"id": 2}]}, {"id": 2, "wares": []}]);
+    answers(
+        &servers,
+        &[
+            (
+                "/shops?select=id,wares(id)&wares.kind=eq.high&order=id",
+                expected,
+            ),
+            (
+                "/shops?select=id,wares(id,marks())&wares.order=id&order=id\
+                 &wares.or=(marks.not.is.null,kind.eq.high)",
+                mixed,
+            ),
+        ],
+    )
+    .await;
 }

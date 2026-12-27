@@ -3,13 +3,57 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
-## Unreleased
+## 5.1.0
+
+Thirteen pull requests by @thisismydesign, all about REST. **Take this release if
+you serve REST and let clients filter by text**: a `$` and a number in a `like`
+pattern could make an update or a delete reach the wrong rows. The rest brings
+embeds, ordering, types and functions' rows much closer to PostgREST.
+
+**This is a minor release with breaking changes in it**, which
+[stability.md](docs/stability.md) says take a major one. It is an exception, made
+once and on purpose: the fixes are for answers that were wrong, and few programs
+are touched by what breaks. A few requests that were answered are refused, and
+three Rust structs have new fields. Both are listed below.
+
+`postrust-proxy` and `postrust-worker` are unchanged, at 3.0.0 and 2.0.0. A
+Worker built again takes the REST fixes with `cargo update`.
 
 ### Upgrading
 
+Change the tag, or run `cargo update`. Then:
+
+**REST: requests that are refused now, as in PostgREST**
+
 - **`order` takes a column, and no longer a name that only the `select` gives.**
-  `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
-  are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
+  `select=total:amount.sum()&order=total` and `select=x:name&order=x` are 400. To
+  sort by an aggregate, ask a view for it.
+- **A filter on the name of an embed asks only whether it matched**, with
+  `is.null` and `not.is.null`. `clients=eq.1` was dropped and is 400;
+  `clients=is.not_null` worked and is 400: write `not.is.null`. To filter the
+  embed's rows, name its column, `clients.id=eq.1`.
+- **A column that is not there is refused** in the `select`, the filters and the
+  `order` of a function that returns a composite type. It was ignored.
+
+**REST: answers that are written differently**
+
+- A `real` is `0.1` where it was `0.10000000149011612`. A `timetz`, an aggregate
+  over an array, an enum, an `interval` or `money`, and such fields in the rows
+  of a function, have a value where they were null.
+- A field of `RETURNS TABLE` whose type is a domain with a data representation
+  is written as the domain is, and not by the representation.
+
+**Rust**
+
+- **Update all the crates together**, with `cargo update`. `postrust-engine` and
+  `postrust-graphql` 5.0.0 do not compile with `postrust-core` 5.1.0. To stay on
+  5.0.0, pin every one of them with `=`.
+- `postrust_core::plan::CoercibleSelectField` has two new fields, `native` and
+  `carries_order`; `postrust_core::plan::ReadPlan` has `conditions`; and
+  `postrust_core::schema_cache::Column` has `qualified_type` and `foreign_type`.
+  A struct literal has to name them.
+- `LogicTree::names_only` is gone. `tests_embed` says whether a tree asks after
+  an embed at all.
 
 ### Fixed
 
@@ -19,8 +63,9 @@ releases are described by their tags and the pull requests behind them.
   by a column `a$1` read the column `a$2` where there is one: either updated the
   wrong rows. A read or a `DELETE` with another filter before it did the same.
   Patterns have been affected since 3.4.0, keys and names in every release up to
-  5.0.0. If rows may have been changed by one, look in your access log
-  for a `PATCH` or `DELETE` with a `$` and a digit in any of the three.
+  5.0.0, and are fixed in 4.0.3 too. If rows may have been changed by one, look
+  in your access log for a `PATCH` or `DELETE` with a `$` and a digit in any of
+  the three.
 - **The OpenAPI document of a large schema takes less memory and time.** For
   5,000 tables one request took 2.5 GB and 6 seconds; it takes 450 MB and one
   second. The query also looked each column's domain up in a list of all of
@@ -33,20 +78,6 @@ releases are described by their tags and the pull requests behind them.
   on one column it names the one PostgREST does.
 - **A `PGRST_OPENAPI_SERVER_PROXY_URI` that is not an absolute URL is warned
   about** at start-up. The document at the root cannot use it.
-### Upgrading
-
-- **`order` takes a column, and no longer a name that only the `select` gives.**
-  `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
-  are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
-- **Rust**: `postrust_core::plan::CoercibleSelectField` has a new field,
-  `native`, which a struct literal has to name.
-  `carries_order`, which a struct literal has to name.
-- **Rust**: `postrust_core::ReadPlan` has a new field, `conditions`, which a
-  struct literal has to name. `LogicTree::names_only` is gone; `tests_embed` says
-  whether a tree asks after an embed at all.
-
-### Fixed
-
 - **`order` sorts by the column, not by what the answer has under its name.** An
   enum that was also selected, `select=*` included, sorted by its letters rather
   than in the enum's own order, and an array by its length first. With
@@ -113,12 +144,6 @@ releases are described by their tags and the pull requests behind them.
 - The statement in a trace, with `PGRST_OTEL_DB_STATEMENT`, holds the values of
   filters on some types, as it has held `like` patterns and JSON keys. The
   documentation said that it holds none, and says which now.
-- For Rust: `postrust_core::schema_cache::Column` has two new fields,
-  `qualified_type` and `foreign_type`, which a struct literal has to name.
-- **`order` sorts by the column, not by what the answer has under its name.** An
-  enum that was also selected, `select=*` included, sorted by its letters rather
-  than in the enum's own order, and an array by its length first. With
-  `select=id:name&order=id` the rows came ordered by name.
 - **A function's rows are read as a table's whatever row type it returns**: a
   composite type, a table in a schema that is not exposed or that no role of the
   API may use, a partition, or a table whose name takes quotes. A field of a type
@@ -865,6 +890,28 @@ Nothing outside it changes.
   was its own domain could otherwise use up every connection with one request.
 - **A changed rate limit applies to clients already being counted.** Each kept the
   limit it was first seen under for as long as it kept sending.
+
+## 4.0.3
+
+One fix, by @thisismydesign. **Anyone on 4.x who serves REST should upgrade.**
+
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a
+Worker built again takes the fix with `cargo update`.
+
+### Upgrading
+
+Change the tag, or run `cargo update`. Nothing else has to change.
+
+### Fixed
+
+- **A `$` and a number in a `like` pattern, a JSON key or a column's name is
+  left as it is.** The number was counted on with the statement's parameters, so
+  `PATCH /items?v=like.*$1` looked for values that end in `$2`, and one filtered
+  by a column `a$1` read the column `a$2` where there is one: either updated the
+  wrong rows. A read or a `DELETE` with another filter before it did the same.
+  Patterns have been affected since 3.4.0, keys and names in every release up to
+  4.0.2. If rows may have been changed by one, look in your access log
+  for a `PATCH` or `DELETE` with a `$` and a digit in any of the three.
 
 ## 4.0.2
 
