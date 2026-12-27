@@ -3,6 +3,18 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **An insert that asks for nothing back takes no right to read.** The primary
+  key was returned all the same, so a role with `INSERT` alone, or one that a
+  row security policy lets insert and not select, was refused with `42501`.
+  `return=representation`, `return=headers-only` and `merge-duplicates` still
+  read what they need.
+- **A write whose `select` names an embed is carried out where no rows are
+  asked for.** It was 400 `42601`.
+
 ## 5.0.0
 
 A plugin API, and what was built on it: Hasura metadata read directly, event

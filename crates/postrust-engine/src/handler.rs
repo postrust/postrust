@@ -868,11 +868,11 @@ async fn execute_plan<'s, S: State>(
                                 returning
                             }
                         };
-                        if !returning.iter().any(|c| c == PARENT_ROW_COLUMN) {
-                            returning.push(PARENT_ROW_COLUMN.to_string());
-                        }
                         // A mutation that returns no body has no read tree,
                         // and nothing to embed into either.
+                        if read.is_some() && !returning.iter().any(|c| c == PARENT_ROW_COLUMN) {
+                            returning.push(PARENT_ROW_COLUMN.to_string());
+                        }
                         if let Some(read) = read.as_mut() {
                             if !read.root.select.iter().any(|field| {
                                 field.alias.as_deref() == Some(PARENT_ROW_COLUMN)
@@ -1056,15 +1056,18 @@ async fn execute_plan<'s, S: State>(
                 let schema_cache = state.schema_cache().await;
                 read_target(api_request, Some(db_plan), &schema_cache)
             };
+            // A write that answers without its rows has nothing to embed into.
+            let has_rows = !matches!(db_plan, DbActionPlan::MutateRead { read: None, .. });
             let embed_level = match embed_parent.clone() {
                 Some(parent_qi)
-                    if api_request.query_params.select.iter().any(|item| {
-                        matches!(
-                            item,
-                            postrust_core::api_request::SelectItem::Relation { .. }
-                                | postrust_core::api_request::SelectItem::SpreadRelation { .. }
-                        )
-                    }) =>
+                    if has_rows
+                        && api_request.query_params.select.iter().any(|item| {
+                            matches!(
+                                item,
+                                postrust_core::api_request::SelectItem::Relation { .. }
+                                    | postrust_core::api_request::SelectItem::SpreadRelation { .. }
+                            )
+                        }) =>
                 {
                     let schema_cache = state.schema_cache().await;
                     // A computed relationship takes the parent's row, which
@@ -1422,7 +1425,8 @@ async fn execute_plan<'s, S: State>(
                 read_target(api_request, Some(db_plan), &schema_cache)
             }
             .filter(|_| {
-                !embed_level.saw_relations
+                has_rows
+                    && !embed_level.saw_relations
                     && api_request.query_params.select.iter().any(|item| {
                         matches!(
                             item,

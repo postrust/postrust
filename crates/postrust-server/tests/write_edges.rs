@@ -60,6 +60,7 @@ async fn setup(pool: &PgPool, test: &str) {
         "CREATE TABLE {schema}.documents (_id int PRIMARY KEY, _v text)",
         "CREATE FUNCTION {schema}.documents_from(_from int) RETURNS SETOF {schema}.documents LANGUAGE sql AS $$ SELECT * FROM {schema}.documents WHERE _id >= _from $$",
         "CREATE FUNCTION {schema}.nothing() RETURNS void LANGUAGE sql AS $$ SELECT $$",
+        "CREATE TABLE {schema}.inbox (id serial PRIMARY KEY, body text, item int REFERENCES {schema}.items)",
         "CREATE FUNCTION {schema}.numbers() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1, 3) $$",
         "GRANT ALL ON ALL TABLES IN SCHEMA {schema} TO web_anon",
         "GRANT ALL ON ALL SEQUENCES IN SCHEMA {schema} TO web_anon",
@@ -237,6 +238,129 @@ async fn quoted_names_in_columns_and_on_conflict() {
         assert!(refused.body.contains(code), "{query}: {}", refused.body);
         assert!(refused.body.contains(said), "{query}: {}", refused.body);
     }
+}
+
+/// A role that may write a table and not read it, as for a contact form.
+/// Returning the key it did not ask for was refused with 42501.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_insert_that_wants_nothing_back_reads_nothing() {
+    let pool = pool().await;
+    setup(&pool, "inbox").await;
+    let schema = schema("inbox");
+    for statement in [
+        "REVOKE SELECT ON {schema}.inbox FROM web_anon",
+        "CREATE TABLE {schema}.signups (id serial PRIMARY KEY, email text UNIQUE)",
+        "GRANT INSERT, SELECT (email) ON {schema}.signups TO web_anon",
+        "GRANT USAGE ON SEQUENCE {schema}.signups_id_seq TO web_anon",
+    ] {
+        sqlx::query(AssertSqlSafe(statement.replace("{schema}", &schema)))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let app = app(pool.clone(), "inbox").await;
+
+    let one = r#"{"body":"hello"}"#;
+    let sent = send(&app, "POST", "/api/inbox", &[], one).await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+    let several = r#"[{"body":"a"},{"body":"b"}]"#;
+    let minimal = [("Prefer", "return=minimal")];
+    let sent = send(&app, "POST", "/api/inbox", &minimal, several).await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+
+    // Leaving out rows that are there already takes the right to read what
+    // they are told by, and no more.
+    let ignore = [("Prefer", "resolution=ignore-duplicates")];
+    let uri = "/api/signups?on_conflict=email";
+    for _ in 0..2 {
+        let sent = send(&app, "POST", uri, &ignore, r#"{"email":"a@b.c"}"#).await;
+        assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+    }
+
+    // What is asked for still has to be readable.
+    for prefer in ["return=representation", "return=headers-only"] {
+        let refused = send(&app, "POST", "/api/inbox", &[("Prefer", prefer)], one).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{prefer}");
+    }
+    let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.inbox"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 3);
+}
+
+/// The same under row security, where a policy lets a role insert and none
+/// lets it select.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_insert_under_a_policy_for_inserts_alone_is_carried_out() {
+    let pool = pool().await;
+    setup(&pool, "policy").await;
+    let schema = schema("policy");
+    for statement in [
+        "ALTER TABLE {schema}.inbox ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY write_only ON {schema}.inbox FOR INSERT TO web_anon WITH CHECK (true)",
+    ] {
+        sqlx::query(AssertSqlSafe(statement.replace("{schema}", &schema)))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let app = app(pool.clone(), "policy").await;
+    let one = r#"{"body":"hello"}"#;
+    let sent = send(&app, "POST", "/api/inbox", &[], one).await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+    let full = [("Prefer", "return=representation")];
+    let refused = send(&app, "POST", "/api/inbox", &full, one).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+}
+
+/// `select` says what comes back, so where nothing does it changes nothing.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_write_with_an_embed_that_is_not_answered_is_carried_out() {
+    let pool = pool().await;
+    setup(&pool, "unanswered").await;
+    // A computed relationship, which takes the whole row, and nothing that the
+    // embeds would read.
+    for statement in [
+        "INSERT INTO {schema}.items VALUES (1, 'a')",
+        "CREATE FUNCTION {schema}.its_item({schema}.inbox) RETURNS SETOF {schema}.items ROWS 1 \
+         LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.items WHERE id = $1.item $$",
+        "REVOKE SELECT ON {schema}.items FROM web_anon",
+        "REVOKE SELECT ON {schema}.inbox FROM web_anon",
+        "GRANT SELECT (id, body) ON {schema}.inbox TO web_anon",
+    ] {
+        sqlx::query(AssertSqlSafe(
+            statement.replace("{schema}", &schema("unanswered")),
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let app = app(pool.clone(), "unanswered").await;
+    for (id, select, prefer) in [
+        (11, "items(v)", "return=minimal"),
+        (12, "items(v)", "return=headers-only"),
+        (13, "items(v)", "resolution=ignore-duplicates"),
+        (14, "body,its_item(v)", "return=minimal"),
+    ] {
+        let uri = format!("/api/inbox?select={select}");
+        let body = format!(r#"{{"id":{id},"item":1}}"#);
+        let sent = send(&app, "POST", &uri, &[("Prefer", prefer)], &body).await;
+        assert_eq!(sent.status, StatusCode::CREATED, "{uri}: {}", sent.body);
+    }
+    let uri = "/api/inbox?select=body,items(v)";
+    let sent = send(&app, "POST", uri, &[], r#"{"id":1,"body":"a"}"#).await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+    let uri = "/api/inbox?id=eq.1&select=body,items(v)";
+    let updated = send(&app, "PATCH", uri, &[], r#"{"body":"b"}"#).await;
+    assert_eq!(updated.status, StatusCode::NO_CONTENT, "{}", updated.body);
+    let read = send(&app, "GET", "/api/inbox?id=eq.1&select=body", &[], "").await;
+    assert_eq!(read.body, r#"[{"body":"b"}]"#);
 }
 
 /// A view with no key still answers 200 for a merge that wrote nothing.

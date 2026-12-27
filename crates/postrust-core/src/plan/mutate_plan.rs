@@ -416,9 +416,16 @@ fn get_returning_columns(request: &ApiRequest, table: &Table, creates: bool) -> 
         }
     }
 
-    // The created row's own address is built from its key, whether or not the
-    // client asked to see it.
-    if creates {
+    // The created row's own address is built from its key. A merge returns it
+    // too, to have a column beside the one that says whether each row was there
+    // before, which decides the status. Any other insert that asked for nothing
+    // back returns nothing: reading the key takes a right that a role which may
+    // only write does not have.
+    let addressed =
+        request.preferences.representation == crate::api_request::PreferRepresentation::HeadersOnly;
+    let merges = request.preferences.resolution
+        == Some(crate::api_request::PreferResolution::MergeDuplicates);
+    if creates && (addressed || merges) {
         wanted.extend(table.pk_cols.iter().cloned());
     }
 
