@@ -120,7 +120,7 @@ jobs:
             dockerfile: ./Dockerfile.alpine
             # onlatest so the floating tag is `latest-alpine`, not `latest`.
             # Without it both variants would race for `latest` and the winner
-            # would be whichever job finished second.
+            # would be whichever job finished second. Neither is given here.
             flavor: suffix=-alpine,onlatest=true
     steps:
       - uses: actions/checkout@v4
@@ -151,15 +151,15 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: docker.io/${{ env.DOCKERHUB_IMAGE }}
-          flavor: ${{ matrix.flavor }}
+          # `latest` belongs to the newest major version, which this branch is
+          # not. `auto`, the default, would add it for any stable semver tag.
+          flavor: |
+            latest=false
+            ${{ matrix.flavor }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=ref,event=tag
-            # A prerelease must not become `latest`: a semver prerelease always
-            # carries a hyphen (1.0.0-alpha.1), and `docker pull postrust:latest`
-            # has to keep meaning the newest release people should run.
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -252,11 +252,6 @@ jobs:
         with:
           body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: true
-          # A semver prerelease always carries a hyphen (1.0.0-alpha.1). Without
-          # these two, the release publishes as a normal one and GitHub shows it
-          # as `Latest` -- so an alpha becomes what `releases/latest` returns and
-          # what the repository front page offers. Both had to be corrected by
-          # hand after 1.0.0-alpha.1 shipped. The `latest` container tag in the
-          # `image` job is gated on the same test, for the same reason.
+          # Never `Latest`: that is a release of the newest major version.
           prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
+          make_latest: false
