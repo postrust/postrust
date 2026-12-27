@@ -3,6 +3,21 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+- **`order` takes a column, and no longer a name that only the `select` gives.**
+  `select=total:amount.sum()&order=total` and `select=x:name&order=x` worked, and
+  are now 400, as in PostgREST. To sort by an aggregate, ask a view for it.
+
+### Fixed
+
+- **`order` sorts by the column, not by what the answer has under its name.** An
+  enum that was also selected, `select=*` included, sorted by its letters rather
+  than in the enum's own order, and an array by its length first. With
+  `select=id:name&order=id` the rows came ordered by name.
+
 ## 5.0.0
 
 A plugin API, and what was built on it: Hasura metadata read directly, event
