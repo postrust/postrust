@@ -409,6 +409,39 @@ async fn reads_match_postgrest() {
         let (_, body) = ask("/rpc/three_rows?select=n::text&n=eq.2").await;
         assert_eq!(body, json!([{"n": "2"}]), "compat={compat}");
 
+        // C8: a column of an embed is cast and reached into as one of the
+        // table itself. Both were ignored, and the whole column came.
+        for (path, expected) in [
+            (
+                "/lists?select=id,todos(id::text,n:label_color::text)&id=eq.2",
+                json!([{"id": 2, "todos": {"id": "3", "n": "\"#123456\""}}]),
+            ),
+            (
+                "/pets?select=id,owners(id,name::varchar)&id=eq.1",
+                json!([{"id": 1, "owners": {"id": 1, "name": "o"}}]),
+            ),
+            (
+                "/owners?select=pets(data->rank,r:data->>rank,s:data->>rank::int)&pets.id=eq.1",
+                json!([{"pets": [{"rank": 3, "r": "3", "s": 3}]}]),
+            ),
+            (
+                "/lists?select=id,...todos(n:id::text,name)&id=eq.2",
+                json!([{"id": 2, "n": "3", "name": "c"}]),
+            ),
+            (
+                "/owners?select=pets(count::text)",
+                json!([{"pets": [{"count": "3"}]}]),
+            ),
+            (
+                "/owners?select=id,...pets(data->>rank)&pets.order=id",
+                json!([{"id": 1, "rank": ["3", "1", "2"]}]),
+            ),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(body, expected, "compat={compat} {path}");
+        }
+
         // OUT parameters: one row.
         let (_, plain) = ask("/rpc/out_params").await;
         let (_, shaped) = ask("/rpc/out_params?select=b").await;

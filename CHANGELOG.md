@@ -3,6 +3,15 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A cast or a JSON path on a column of an embed is applied**, in
+  `clients(id::text,settings->theme)`. It was ignored without an error, and the
+  whole column was answered under its own name. Beside a `*` it still is, and
+  an aggregate in an embed is still ignored.
+
 ## 5.0.0
 
 A plugin API, and what was built on it: Hasura metadata read directly, event

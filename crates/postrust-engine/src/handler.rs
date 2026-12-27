@@ -3268,6 +3268,39 @@ struct EmbedLevel {
     saw_relations: bool,
 }
 
+/// A column of an embedded resource, as the request asked for it.
+///
+/// An aggregate in an embed is not worked out, and what comes with one is left
+/// out as well: the column is answered as it is.
+fn child_field(
+    table: Option<&postrust_core::schema_cache::Table>,
+    field: &postrust_core::api_request::Field,
+    alias: &Option<String>,
+    cast: &Option<String>,
+    aggregate: &Option<postrust_core::api_request::AggregateFunction>,
+) -> postrust_core::plan::CoercibleSelectField {
+    let pg_type = table
+        .and_then(|table| table.get_column(&field.name))
+        .map_or("", |column| column.data_type.as_str());
+    let (field, cast) = match aggregate {
+        Some(_) => (
+            postrust_core::plan::CoercibleField::simple(&field.name, pg_type),
+            None,
+        ),
+        None => (
+            postrust_core::plan::CoercibleField::from_field(field, pg_type),
+            cast.clone(),
+        ),
+    };
+    postrust_core::plan::CoercibleSelectField {
+        field,
+        aggregate: None,
+        aggregate_cast: None,
+        cast,
+        alias: alias.clone(),
+    }
+}
+
 /// The keys a spread's selection contributes to the object above it.
 ///
 /// `*` names every column of the related table, an alias renames the column it
@@ -3288,8 +3321,14 @@ fn spread_output_names(
                     names.extend(table.columns.keys().cloned());
                 }
             }
-            SelectItem::Field { field, alias, .. } => {
-                names.push(alias.clone().unwrap_or_else(|| field.name.clone()));
+            SelectItem::Field {
+                field,
+                alias,
+                aggregate,
+                ..
+            } => {
+                let selected = child_field(None, field, alias, &None, aggregate);
+                names.push(postrust_core::query::QueryBuilder::output_name(&selected));
             }
             SelectItem::Relation {
                 relation, alias, ..
@@ -3832,6 +3871,7 @@ fn build_embed_expressions(
                 SelectItem::Field {
                     field,
                     alias,
+                    cast,
                     aggregate: None,
                     ..
                 } if field.name == "count"
@@ -3840,29 +3880,50 @@ fn build_embed_expressions(
                         .as_ref()
                         .is_some_and(|table| table.get_column("count").is_none()) =>
                 {
-                    let count = format!("{}.\"count\"", postrust_sql::escape_ident(&child_alias));
+                    let mut count =
+                        format!("{}.\"count\"", postrust_sql::escape_ident(&child_alias));
+                    if let Some(cast) = cast {
+                        count.push_str(&format!("::{cast}"));
+                    }
                     parts.push(format!(
                         "{} AS {}",
                         written(count),
                         postrust_sql::escape_ident(alias.as_deref().unwrap_or("count"))
                     ));
                 }
-                SelectItem::Field { field, alias, .. } => {
-                    let column = postrust_sql::escape_ident(&field.name);
+                SelectItem::Field {
+                    field,
+                    alias,
+                    cast,
+                    aggregate,
+                    ..
+                } => {
+                    let selected = child_field(child_table, field, alias, cast, aggregate);
+                    let column = postrust_core::query::QueryBuilder::column_sql(&selected.field);
                     // A schema that declared how one of its domains is written
                     // on the wire meant it wherever the value appears, and an
-                    // embedded row is the same value in a different place.
-                    let rendered = child_table
-                        .as_ref()
-                        .and_then(|table| table.get_column(&field.name))
-                        .and_then(|c| schema_cache.representation(c.representation_type(), "json"))
-                        .map(|function| format!("{}({})", function, column))
-                        .unwrap_or_else(|| column.clone());
-                    let name = alias.as_deref().unwrap_or(&field.name);
+                    // embedded row is the same value in a different place. A
+                    // cast is applied to that, as at the root.
+                    let rendered = match selected.field.json_path.is_empty() {
+                        false => column,
+                        true => child_table
+                            .as_ref()
+                            .and_then(|table| table.get_column(&field.name))
+                            .and_then(|c| {
+                                schema_cache.representation(c.representation_type(), "json")
+                            })
+                            .map(|function| format!("{function}({column})"))
+                            .unwrap_or(column),
+                    };
+                    let rendered = match &selected.cast {
+                        Some(cast) => format!("({rendered})::{cast}"),
+                        None => rendered,
+                    };
+                    let name = postrust_core::query::QueryBuilder::output_name(&selected);
                     parts.push(format!(
                         "{} AS {}",
                         written(rendered),
-                        postrust_sql::escape_ident(name)
+                        postrust_sql::escape_ident(&name)
                     ));
                 }
                 // Handled as an expression, not a column.

@@ -245,6 +245,11 @@ async fn whatever_shapes_the_rows_the_values_are_written_alike() {
             "/api/films?select=a:seen,d:directors(alive)&id=eq.1",
             "a,d\nt,\"{\"\"alive\"\":true}\"\n",
         ),
+        // An aggregate in one is not worked out, and so its cast is not either.
+        (
+            "/api/films?select=d:directors(alive::text.max())&id=eq.1",
+            "d\n\"{\"\"alive\"\":true}\"\n",
+        ),
         (
             "/api/films?select=...directors(alive,langs)&order=id",
             "alive,langs\nt,\"{en,fr}\"\nt,\"{en,fr}\"\n,\n",
@@ -261,6 +266,10 @@ async fn whatever_shapes_the_rows_the_values_are_written_alike() {
         (
             "/api/films?select=a:seen&order=id.desc&limit=2&offset=1",
             "a\nf\nt\n",
+        ),
+        (
+            "/api/films?select=...directors(id::text,l:langs)&id=eq.1",
+            "id,l\n1,\"{en,fr}\"\n",
         ),
         // Rows of a function, which are read as a table's.
         (
