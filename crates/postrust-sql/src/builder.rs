@@ -91,7 +91,9 @@ impl SqlFragment {
     /// Append another SQL fragment.
     ///
     /// This renumbers the parameters in the appended fragment to continue
-    /// from the current count.
+    /// from the current count, except inside quotes. So quotes have to pair up
+    /// in it, and a backslash in a literal to be doubled, as `quote_literal`
+    /// and `escape_ident` write them.
     pub fn append(&mut self, other: SqlFragment) -> &mut Self {
         let offset = self.params.len();
 
@@ -142,12 +144,27 @@ impl SqlFragment {
 }
 
 /// Renumber parameter placeholders in a SQL string.
+///
+/// Inside a quoted literal or identifier a `$1` is text. A `like` pattern and
+/// a JSON key are written into the statement rather than bound, so renumbering
+/// there would change what the client asked for. A doubled quote closes and
+/// reopens, and a backslash is only written doubled, so neither needs a case
+/// of its own.
 fn renumber_params(sql: &str, offset: usize) -> String {
     let mut result = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
+    let mut quote = None;
 
     while let Some(c) = chars.next() {
-        if c == '$' {
+        if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
+            }
+            result.push(c);
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+            result.push(c);
+        } else if c == '$' {
             // Parse the parameter number
             let mut num_str = String::new();
             while let Some(&next) = chars.peek() {
@@ -261,6 +278,14 @@ mod tests {
         assert_eq!(renumber_params("$1", 2), "$3");
         assert_eq!(renumber_params("$1 AND $2", 5), "$6 AND $7");
         assert_eq!(renumber_params("no params", 5), "no params");
+        assert_eq!(
+            renumber_params(r#"a LIKE '%$1' AND "b$1" = $1 AND c->>'it''s $2' = $2"#, 3),
+            r#"a LIKE '%$1' AND "b$1" = $4 AND c->>'it''s $2' = $5"#
+        );
+        assert_eq!(
+            renumber_params(r"a = E'\\''$1' OR b = $1", 1),
+            r"a = E'\\''$1' OR b = $2"
+        );
     }
 
     #[test]
