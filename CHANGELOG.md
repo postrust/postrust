@@ -3,6 +3,14 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+- **REST: of two `select`s, `columns` or `on_conflict`s the first counts**, as in
+  PostgREST. The last did, so a request that has two different ones is answered
+  differently.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

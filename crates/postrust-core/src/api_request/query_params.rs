@@ -15,6 +15,7 @@ use nom::{
     IResult,
 };
 use percent_encoding::percent_decode_str;
+use std::collections::HashSet;
 
 /// Parse a query string into QueryParams.
 ///
@@ -60,6 +61,7 @@ pub fn parse_query_params_with(
         .collect::<Vec<_>>()
         .join("&");
 
+    let mut named = HashSet::new();
     for (key, value) in pairs {
         // PostgREST reads the query string with `parseQueryReplacePlus True`:
         // a raw `+` is a space, while `%2B` is a literal plus. URLSearchParams
@@ -120,6 +122,9 @@ pub fn parse_query_params_with(
         }
 
         match key {
+            // Of several the first counts, as in PostgREST, and the others are
+            // not even read.
+            "select" | "columns" | "on_conflict" if !named.insert(key.to_string()) => {}
             "select" => {
                 params.select = match lenient_select {
                     true => parse_select_lenient(&decoded_value)?,
@@ -1883,6 +1888,27 @@ mod tests {
         assert_eq!(params.order.len(), 1);
         let (_, terms) = &params.order[0];
         assert_eq!(terms.len(), 2);
+    }
+
+    /// `select`, `columns` and `on_conflict` count once, and what comes after is
+    /// not even read.
+    #[test]
+    fn of_several_selects_the_first_counts() {
+        let params = parse_query_params(
+            "select=id&select=name&select=)&columns=a&columns=&on_conflict=b&on_conflict=c",
+            false,
+        )
+        .unwrap();
+        let only = parse_query_params("select=id&columns=a&on_conflict=b", false).unwrap();
+        assert_eq!(params.select, only.select);
+        assert_eq!(params.columns, only.columns);
+        assert_eq!(params.on_conflict, only.on_conflict);
+
+        // An empty one too: it selects every column.
+        let params = parse_query_params("select=&select=id", false).unwrap();
+        assert!(params.select.is_empty());
+
+        assert!(parse_query_params("select=)&select=id", false).is_err());
     }
 
     #[test]
