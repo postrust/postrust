@@ -127,6 +127,24 @@ pub trait Tx: MaybeSend {
         count_column: &str,
     ) -> impl Future<Output = Result<RawRows, DbError>> + MaybeSend;
 
+    /// [`Tx::fetch_raw`] as the transaction's last statement, and
+    /// [`Tx::commit`]; see [`Tx::fetch_json_and_commit`].
+    fn fetch_raw_and_commit(
+        mut self,
+        sql: &str,
+        params: &[SqlParam],
+        count_column: &str,
+    ) -> impl Future<Output = Result<RawRows, DbError>> + MaybeSend
+    where
+        Self: Sized,
+    {
+        async move {
+            let raw = self.fetch_raw(sql, params, count_column).await?;
+            self.commit().await?;
+            Ok(raw)
+        }
+    }
+
     /// Commit the transaction.
     fn commit(self) -> impl Future<Output = Result<(), DbError>> + MaybeSend;
 

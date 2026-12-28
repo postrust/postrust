@@ -470,7 +470,8 @@ curl -X POST http://localhost:3000/rpc/get_statistics
 
 One difference `PGRST_COMPAT_MODE` cannot switch on is the order of keys within
 each object. Postrust returns them alphabetically; PostgREST returns them in the
-order of the `select` list.
+order of the `select` list, and so does compatibility mode in the reads that
+PostgreSQL writes ([What it changes](compat-mode.md#what-it-changes)).
 
 That is decided when the binary is compiled rather than at run time, because it
 depends on the map type used to hold a JSON object, so it is a Cargo feature:

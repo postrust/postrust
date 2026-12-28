@@ -1000,6 +1000,31 @@ async fn execute_plan<'s, S: State>(
                 true => native_columns(&mut db_plan),
                 false => None,
             };
+            let wants_geojson = media_handler.is_none()
+                && !as_csv
+                && api_request
+                    .accept_media_types
+                    .iter()
+                    .any(|m| matches!(m, postrust_core::api_request::MediaType::GeoJson));
+
+            // In compatibility mode PostgreSQL writes a plain read's rows as
+            // JSON, as PostgREST has it do, each column in its own type.
+            // Nothing here looks into them, and to decode every value and
+            // write it again takes longer than most queries do.
+            let by_database = state.config().compat_mode
+                && state.config().db_pre_request.is_none()
+                && media_handler.is_none()
+                && !wants_geojson;
+            let written = match &mut db_plan {
+                DbActionPlan::Read(tree) if by_database => {
+                    let written = written_by_database(api_request, negotiated_media.as_ref());
+                    if written.is_some() {
+                        tree.root.select.iter_mut().for_each(|f| f.native = true);
+                    }
+                    written
+                }
+                _ => None,
+            };
             let db_plan = &db_plan;
 
             // Build SQL
@@ -1237,12 +1262,6 @@ async fn execute_plan<'s, S: State>(
             // Asking for GeoJSON from rows that carry no geometry is an error
             // rather than a plain JSON body: the client asked for features,
             // and a list of objects with no geometry is not features.
-            let wants_geojson = media_handler.is_none()
-                && !as_csv
-                && api_request
-                    .accept_media_types
-                    .iter()
-                    .any(|m| matches!(m, postrust_core::api_request::MediaType::GeoJson));
             let geojson_column = if wants_geojson {
                 let schema_cache = state.schema_cache().await;
                 let target = read_target(api_request, Some(db_plan), &schema_cache);
@@ -1292,6 +1311,14 @@ async fn execute_plan<'s, S: State>(
 
             if let Some(columns) = csv_columns {
                 sql = write_as_text(&sql, &columns, &embed_level.expressions);
+            }
+
+            if written.is_some() {
+                // `.*`, since a column may be called what the rows are.
+                sql = format!(
+                    "SELECT coalesce(json_agg(pgrst_rows.*), '[]')::text AS pgrst_body, \
+                     count(*) AS {MEDIA_ROW_COUNT_COLUMN} FROM ({sql}) pgrst_rows"
+                );
             }
 
             // A driver finds a prepared statement again by its text. What an
@@ -1403,6 +1430,52 @@ async fn execute_plan<'s, S: State>(
                     },
                     Some(tx),
                 ));
+            }
+
+            if let Some(written) = written {
+                // As below, a read with nothing after it commits with its query.
+                let (raw, total, tx) = match (&api_request.preferences.count, &count_sql) {
+                    (Some(preference), Some(count_sql)) => {
+                        let raw = tx
+                            .fetch_raw(&sql, &params, MEDIA_ROW_COUNT_COLUMN)
+                            .await
+                            .map_err(query_failed)?;
+                        let total = resolve_count(
+                            &mut tx,
+                            preference,
+                            count_sql,
+                            &params,
+                            api_request.max_rows,
+                            state.config().otel_db_statement,
+                        )
+                        .await?;
+                        (raw, total, Some(tx))
+                    }
+                    _ => {
+                        let raw = tx
+                            .fetch_raw_and_commit(&sql, &params, MEDIA_ROW_COUNT_COLUMN)
+                            .await
+                            .map_err(query_failed)?;
+                        (raw, None, None)
+                    }
+                };
+                let rows = raw.count.unwrap_or_default();
+                let offset = top_level_offset(api_request);
+                let content_range =
+                    postrust_response::ContentRange::from_pagination(offset, rows, total);
+                if content_range.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                    return Ok((past_the_end(Some(content_range), offset, total), tx));
+                }
+                let result = QueryResult {
+                    status: content_range.status(),
+                    raw_body: Some(written.body(raw.first.unwrap_or_default(), rows)?),
+                    content_range: Some(content_range),
+                    media_type: negotiated_media,
+                    resolution_applies,
+                    compat_mode: state.config().compat_mode,
+                    ..QueryResult::default()
+                };
+                return Ok((result, tx));
             }
 
             // Embeds already came back with the parent query when the SELECT
@@ -1678,20 +1751,7 @@ async fn execute_plan<'s, S: State>(
                 // (`*/total`) and the `Preference-Applied` of the count that
                 // found the offset out of bounds. The caller swaps in the
                 // error body.
-                return Ok((
-                    QueryResult {
-                        status: StatusCode::RANGE_NOT_SATISFIABLE,
-                        omit_body: true,
-                        content_range,
-                        unsatisfiable: Some(format!(
-                            "An offset of {} was requested, but there are only {} rows.",
-                            offset,
-                            total.unwrap_or(0)
-                        )),
-                        ..Default::default()
-                    },
-                    tx,
-                ));
+                return Ok((past_the_end(content_range, offset, total), tx));
             }
 
             let result = QueryResult {
@@ -2314,6 +2374,88 @@ fn read_tree_mut(plan: &mut DbActionPlan) -> Option<&mut postrust_core::plan::Re
     match plan {
         DbActionPlan::Read(tree) => Some(tree),
         DbActionPlan::Call { read, .. } | DbActionPlan::MutateRead { read, .. } => read.as_mut(),
+    }
+}
+
+/// How PostgreSQL writes the rows of a read.
+enum Written {
+    Array,
+    /// The one row there has to be, or `null` for none where that is allowed.
+    Object {
+        nullable: bool,
+    },
+}
+
+impl Written {
+    /// The response's type and body, of the array PostgreSQL wrote.
+    fn body(&self, array: Vec<u8>, rows: i64) -> Result<(String, Vec<u8>), postrust_core::Error> {
+        let nullable = match self {
+            Written::Array => return Ok(("application/json".to_string(), array)),
+            Written::Object { nullable } => *nullable,
+        };
+        let object = match rows {
+            1 => array[1..array.len() - 1].to_vec(),
+            0 if nullable => b"null".to_vec(),
+            _ => {
+                return Err(postrust_core::Error::NotSingular {
+                    rows: rows as usize,
+                })
+            }
+        };
+        Ok(("application/vnd.pgrst.object+json".to_string(), object))
+    }
+}
+
+/// What a read past the last row is answered with. The caller adds the body of
+/// the error.
+fn past_the_end(
+    content_range: Option<postrust_response::ContentRange>,
+    offset: i64,
+    total: Option<i64>,
+) -> QueryResult {
+    QueryResult {
+        status: StatusCode::RANGE_NOT_SATISFIABLE,
+        omit_body: true,
+        content_range,
+        unsatisfiable: Some(format!(
+            "An offset of {} was requested, but there are only {} rows.",
+            offset,
+            total.unwrap_or(0)
+        )),
+        ..Default::default()
+    }
+}
+
+/// How PostgreSQL can write the rows of a read, if they are to be sent as they
+/// come. The columns of a spread are put in place here, and nulls are
+/// left out here, so neither can be.
+fn written_by_database(
+    api_request: &ApiRequest,
+    media: Option<&postrust_core::api_request::MediaType>,
+) -> Option<Written> {
+    use postrust_core::api_request::{MediaType, SelectItem};
+
+    fn spreads(select: &[SelectItem]) -> bool {
+        select.iter().any(|item| match item {
+            SelectItem::Field { .. } => false,
+            SelectItem::Relation { select, .. } => spreads(select),
+            SelectItem::SpreadRelation { .. } => true,
+        })
+    }
+    if spreads(&api_request.query_params.select) {
+        return None;
+    }
+    match media? {
+        MediaType::ApplicationJson
+        | MediaType::Any
+        | MediaType::ArrayJson { strip_nulls: false } => Some(Written::Array),
+        MediaType::SingularJson {
+            nullable,
+            strip_nulls: false,
+        } => Some(Written::Object {
+            nullable: *nullable,
+        }),
+        _ => None,
     }
 }
 
