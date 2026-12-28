@@ -3405,6 +3405,9 @@ fn spread_output_names(
 /// walks the response and, wherever it finds one, moves its columns up into
 /// the surrounding object and drops the name.
 ///
+/// Known by the names in `columns`, and not by how they begin: a column of the
+/// client's may begin the same.
+///
 /// It recurses first, so a spread nested inside another is already flattened
 /// by the time its parent is -- which is what carries a grandchild's columns
 /// all the way up.
@@ -3428,7 +3431,7 @@ fn flatten_spreads(
 
             let spread_keys: Vec<String> = object
                 .keys()
-                .filter(|key| key.starts_with(SPREAD_KEY_PREFIX))
+                .filter(|key| columns.contains_key(*key))
                 .cloned()
                 .collect();
 

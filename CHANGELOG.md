@@ -3,6 +3,14 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A column whose name begins with `pgrst_spread_` is in the answer.** It was
+  taken for an embed's and left out, of a read with no embed too, and so was a
+  key of a JSON value.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if
