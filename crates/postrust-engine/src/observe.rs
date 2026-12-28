@@ -31,10 +31,10 @@ use web_time::Instant;
 /// ignores the measurement, so an observer names only what it records, and a
 /// measurement added here later breaks no host's build.
 pub trait Observer: Send + Sync + 'static {
-    /// How long a request waited for a transaction to begin: a connection
-    /// from the pool, and the `BEGIN` sent on it. Mostly the pool -- `BEGIN`
-    /// is one round trip -- so a wait that grows is a pool that is too small
-    /// for the load, or a database that is slow to hand connections back.
+    /// How long a request waited for a connection to begin its transaction
+    /// on. The `BEGIN` itself goes out with the first statement. A wait that
+    /// grows is a pool that is too small for the load, or a database that is
+    /// slow to hand connections back.
     fn transaction_begun(&self, waited: Duration) {
         let _ = waited;
     }

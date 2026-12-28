@@ -664,6 +664,129 @@ async fn queued_statements_run_first_in_order() {
     assert!(matches!(&sqlx[3], Answer::Failed { code: Some(c), .. } if c == "42703"));
 }
 
+/// What sets a transaction up holds in it, and leaves nothing behind on the
+/// connection: not when it is refused, and not when the caller goes away while
+/// the `BEGIN` is on its way.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL database"]
+async fn a_transaction_is_set_up_as_it_begins() {
+    async fn check<D: Db>(db: &D) {
+        let set_up = "SELECT current_setting('transaction_isolation'), \
+                      current_setting('transaction_read_only')";
+        for _ in 0..2 {
+            let mut tx = db.begin().await.unwrap();
+            tx.queue("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", &[]);
+            tx.queue("SET TRANSACTION READ ONLY", &[]);
+            tx.queue("SELECT set_config('agree.a', '1', true)", &[]);
+            let settings = tx.fetch_values(set_up, &[]).await.unwrap();
+            assert_eq!(settings, [[json!("serializable"), json!("on")]]);
+            tx.commit().await.unwrap();
+
+            let mut tx = db.begin().await.unwrap();
+            tx.queue("SET TRANSACTION READ ONLY", &[]);
+            tx.queue("SET TRANSACTION SNAPSHOT 'none'", &[]);
+            let refused = tx.fetch_values(set_up, &[]).await.unwrap_err();
+            assert!(refused.was_queued(), "{refused}");
+            assert!(refused.as_database().is_some(), "{refused}");
+            drop(tx);
+
+            let mut tx = db.begin().await.unwrap();
+            tx.queue("SET TRANSACTION READ ONLY", &[]);
+            // Dropped at its first wait.
+            let _ = futures::FutureExt::now_or_never(tx.fetch_values(set_up, &[]));
+            drop(tx);
+
+            let mut tx = db.begin().await.unwrap();
+            let settings = tx.fetch_values(set_up, &[]).await.unwrap();
+            assert_eq!(settings, [[json!("read committed"), json!("off")]]);
+        }
+        // One that nothing was asked of.
+        db.begin().await.unwrap().commit().await.unwrap();
+    }
+
+    let (_, socket) = drivers().await;
+    // One connection, so that each transaction has the last one's.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url())
+        .await
+        .unwrap();
+    check(&pool).await;
+    check(&socket).await;
+}
+
+/// A connection that the server ends before the transaction has begun on it is
+/// a connection's failure, though PostgreSQL sends an error to say so: it is
+/// the operator's to hear of, not a request that was refused.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL database"]
+async fn a_begin_with_no_server_to_run_it_is_a_connection_error() {
+    let (other, _) = drivers().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url())
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut tx = Db::begin(&pool).await.unwrap();
+    sqlx::query("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .execute(&other)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tx.queue("SET TRANSACTION READ ONLY", &[]);
+    let e = tx.fetch_values("SELECT 1", &[]).await.unwrap_err();
+    assert!(e.is_connection() && !e.was_queued(), "{e}");
+    // The pool replaces it.
+    let mut tx = Db::begin(&pool).await.unwrap();
+    tx.fetch_values("SELECT 1", &[]).await.unwrap();
+}
+
+/// A server that lets a client in, and answers what it sends next with `error`:
+/// what a pooler does that has no server for it.
+async fn refusing(error: &'static [u8]) -> sqlx::PgPool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut sent = [0; 1024];
+        assert_ne!(client.read(&mut sent).await.unwrap(), 0);
+        // AuthenticationOk, ReadyForQuery.
+        let welcome = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+        client.write_all(welcome).await.unwrap();
+        assert_ne!(client.read(&mut sent).await.unwrap(), 0);
+        client.write_u8(b'E').await.unwrap();
+        client.write_i32(error.len() as i32 + 4).await.unwrap();
+        client.write_all(error).await.unwrap();
+    });
+    let url = format!("postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable");
+    sqlx::PgPool::connect_lazy(&url).unwrap()
+}
+
+/// An error that ends the session is no refusal of the statement, whatever its
+/// code: a pooler that cannot log in would have a caller told that it is they
+/// who may not.
+#[tokio::test]
+async fn a_begin_that_a_pooler_refuses_is_a_connection_error() {
+    for (error, connection) in [
+        (&b"SFATAL\0VFATAL\0C28P01\0Mno\0\0"[..], true),
+        (b"SFATAL\0VFATAL\0CXX000\0Mno\0\0", true),
+        (b"SERROR\0VERROR\0C53300\0Mno\0\0", true),
+        (b"SERROR\0VERROR\0C0A000\0Mno\0\0", false),
+    ] {
+        let mut tx = Db::begin(&refusing(error).await).await.unwrap();
+        tx.queue("SET TRANSACTION READ ONLY", &[]);
+        let e = tx.fetch_values("SELECT 1", &[]).await.unwrap_err();
+        assert_eq!(e.is_connection(), connection, "{e}");
+        assert_eq!(e.was_queued(), !connection, "{e}");
+    }
+}
+
 /// A query sent with its `COMMIT` is committed when it succeeds, and rolled
 /// back, with its own error, when it fails.
 #[tokio::test]

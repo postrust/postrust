@@ -1873,7 +1873,7 @@ async fn begin_as_caller<'s, S: State>(
     // applied at all. PostgreSQL says so in its log: "SET LOCAL can only be
     // used in transaction blocks".
     //
-    // A transaction that cannot be begun is logged here, at error, because
+    // A connection that cannot be had is logged here, at error, because
     // nothing later will: the query's own logging never runs. It is the pool
     // running dry -- every connection busy for longer than `db_pool_timeout`
     // -- or the database out of reach, and either is the operator's to fix,

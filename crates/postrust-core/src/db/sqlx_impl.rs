@@ -4,19 +4,28 @@ use super::{Db, DbError, FetchedThen, RawRows, Tx};
 use crate::error::DatabaseError;
 use crate::row_json::{row_to_json, row_to_values};
 use postrust_sql::SqlParam;
-use sqlx::postgres::{PgArguments, PgPool, PgRow};
+use sqlx::postgres::{PgArguments, PgDatabaseError, PgPool, PgRow, PgSeverity};
 use sqlx::query::Query;
-use sqlx::{AssertSqlSafe, Postgres, Row, ValueRef};
+use sqlx::{AssertSqlSafe, Postgres, Row, SqlSafeStr, ValueRef};
 
 /// A transaction on a pooled connection, which goes back to the pool when this
 /// is committed or dropped.
 ///
 /// sqlx cannot pipeline, so [`Tx::queue`]d statements run one after another
 /// ahead of the next statement -- the round trips they always took. On a pool
-/// next to the database each is a fraction of a millisecond.
+/// next to the database each is a fraction of a millisecond. The `SET
+/// TRANSACTION`s are the exception: they go with the `BEGIN`, in one trip.
 pub struct SqlxTx {
-    tx: sqlx::Transaction<'static, Postgres>,
+    state: State,
     queued: Vec<(String, Vec<SqlParam>)>,
+}
+
+enum State {
+    /// A connection that no `BEGIN` was sent on yet.
+    Idle(sqlx::pool::PoolConnection<Postgres>),
+    Begun(sqlx::Transaction<'static, Postgres>),
+    /// The `BEGIN` failed, or was dropped before it was answered.
+    Lost,
 }
 
 impl Db for PgPool {
@@ -24,32 +33,71 @@ impl Db for PgPool {
 
     async fn begin(&self) -> Result<SqlxTx, DbError> {
         Ok(SqlxTx {
-            tx: PgPool::begin(self).await?,
+            state: State::Idle(self.acquire().await?),
             queued: Vec::new(),
         })
     }
 }
 
 impl SqlxTx {
-    /// Run what was queued, in order.
-    async fn flush(&mut self) -> Result<(), DbError> {
-        for (sql, params) in std::mem::take(&mut self.queued) {
+    /// Begin, unless that is done, and run what was queued, in order.
+    async fn flush(&mut self) -> Result<&mut sqlx::Transaction<'static, Postgres>, DbError> {
+        let mut queued = std::mem::take(&mut self.queued).into_iter().peekable();
+        if matches!(self.state, State::Idle(_)) {
+            let mut begin = String::from("BEGIN");
+            while let Some((sql, _)) = queued.next_if(|(sql, params)| goes_with_begin(sql, params))
+            {
+                begin.push_str("\n; ");
+                begin.push_str(&sql);
+            }
+            if let State::Idle(connection) = std::mem::replace(&mut self.state, State::Lost) {
+                let begin = AssertSqlSafe(begin).into_sql_str();
+                let begun = sqlx::Transaction::begin(connection, Some(begin)).await;
+                self.state = State::Begun(begun.map_err(not_begun)?);
+            }
+        }
+        let State::Begun(tx) = &mut self.state else {
+            return Err(DbError::connection("the transaction could not be begun"));
+        };
+        for (sql, params) in queued {
             query(&sql, &params)
-                .execute(&mut *self.tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| DbError::from(e).queued())?;
         }
-        Ok(())
+        Ok(tx)
     }
+}
+
+/// Why a transaction did not begin.
+///
+/// PostgreSQL refusing how it was to be set up is a queued statement's
+/// failure. That there is no server to begin it on -- it is shutting down, or a
+/// pooler in front of it has no connection left -- is the connection's, though
+/// it may be told in an error of PostgreSQL's too. Such an error ends the
+/// session, whatever its code, or is of a class that is not the statement's.
+fn not_begun(e: sqlx::Error) -> DbError {
+    let fatal = e
+        .as_database_error()
+        .and_then(|error| error.try_downcast_ref::<PgDatabaseError>())
+        .is_some_and(|error| matches!(error.severity(), PgSeverity::Fatal | PgSeverity::Panic));
+    let e = DbError::from(e);
+    match e.as_database().and_then(|error| error.code.get(..2)) {
+        Some(class) if !fatal && !matches!(class, "08" | "53" | "57" | "58" | "XX") => e.queued(),
+        _ => DbError::connection(format!("could not begin a transaction: {e}")),
+    }
+}
+
+/// Whether a queued statement can be sent in one string with `BEGIN`, which
+/// has no parameters.
+fn goes_with_begin(sql: &str, params: &[SqlParam]) -> bool {
+    params.is_empty() && sql.starts_with("SET TRANSACTION ")
 }
 
 impl Tx for SqlxTx {
     async fn execute(&mut self, sql: &str, params: &[SqlParam]) -> Result<u64, DbError> {
-        self.flush().await?;
-        Ok(query(sql, params)
-            .execute(&mut *self.tx)
-            .await?
-            .rows_affected())
+        let tx = self.flush().await?;
+        Ok(query(sql, params).execute(&mut **tx).await?.rows_affected())
     }
 
     async fn fetch_json(
@@ -60,8 +108,8 @@ impl Tx for SqlxTx {
         // `into_iter` matters for large result sets: each row's buffers are
         // freed as soon as it has been converted, rather than the whole
         // `Vec<PgRow>` staying alive alongside the whole `Vec<Value>`.
-        self.flush().await?;
-        Ok(fetch_all(&mut self.tx, sql, params)
+        let tx = self.flush().await?;
+        Ok(fetch_all(tx, sql, params)
             .await?
             .into_iter()
             .map(|row| row_to_json(&row))
@@ -73,8 +121,8 @@ impl Tx for SqlxTx {
         sql: &str,
         params: &[SqlParam],
     ) -> Result<Vec<Vec<serde_json::Value>>, DbError> {
-        self.flush().await?;
-        Ok(fetch_all(&mut self.tx, sql, params)
+        let tx = self.flush().await?;
+        Ok(fetch_all(tx, sql, params)
             .await?
             .into_iter()
             .map(|row| row_to_values(&row))
@@ -87,8 +135,8 @@ impl Tx for SqlxTx {
         params: &[SqlParam],
         count_column: &str,
     ) -> Result<RawRows, DbError> {
-        self.flush().await?;
-        let rows = fetch_all(&mut self.tx, sql, params).await?;
+        let tx = self.flush().await?;
+        let rows = fetch_all(tx, sql, params).await?;
         let first = rows.first().and_then(|row| {
             let value = row.try_get_raw(0).ok()?;
             if value.is_null() {
@@ -104,7 +152,10 @@ impl Tx for SqlxTx {
 
     async fn commit(mut self) -> Result<(), DbError> {
         self.flush().await?;
-        Ok(self.tx.commit().await?)
+        match self.state {
+            State::Begun(tx) => Ok(tx.commit().await?),
+            State::Idle(_) | State::Lost => Ok(()),
+        }
     }
 
     fn queue(&mut self, sql: &str, params: &[SqlParam]) {
@@ -164,7 +215,9 @@ async fn fetch_all(
 /// gives its Rust value, and the SQL's own casts deciding the rest.
 ///
 /// Every statement this driver runs comes through here, which is why the
-/// driver wraps its SQL in `AssertSqlSafe` here and nowhere else. sqlx 0.9
+/// driver wraps its SQL in `AssertSqlSafe` here and nowhere else -- but for
+/// the `BEGIN` in `SqlxTx::flush`, which has the `SET TRANSACTION`s that
+/// `crate::session` writes from closed enums, and nothing of a request. sqlx 0.9
 /// accepts only a `&'static str` as SQL unless told otherwise, as a speed bump
 /// against `format!`-ing user input into a query. The query builder in
 /// `crate::query` assembles statements at runtime, but every value a request

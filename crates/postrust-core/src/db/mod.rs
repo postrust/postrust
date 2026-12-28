@@ -83,7 +83,7 @@ pub trait Db: MaybeSend + MaybeSync {
 
     /// Open a transaction. The connection is had here, before this returns,
     /// so one that cannot be had fails now rather than at the first statement.
-    /// `BEGIN` is sent here or, by a driver that pipelines, with the first
+    /// `BEGIN` is sent here or, as both drivers here do, with the first
     /// statement; nothing else is, so `SET TRANSACTION` may still follow, as
     /// the caller's first statement. A connection that breaks after this is
     /// reported by the statement that finds out, as
@@ -137,9 +137,9 @@ pub trait Tx: MaybeSend {
     /// request's settings, a pre-request function -- whose only answer worth
     /// having is whether they failed. A driver that can pipeline sends them
     /// together with the query in one flight rather than waiting on each in
-    /// turn; one that cannot runs them first, one by one, which is what the
-    /// caller would have done anyway. Either way they run in order, before the
-    /// next statement.
+    /// turn; one that cannot runs them first, one by one but for what it can
+    /// send with `BEGIN`, which is what the caller would have done anyway.
+    /// Either way they run in order, before the next statement.
     ///
     /// If one fails, nothing after it takes effect. One PostgreSQL refuses
     /// aborts the transaction, so a statement already sent behind it is

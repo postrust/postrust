@@ -3,6 +3,15 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Changed
+
+- **A transaction's isolation level and `READ ONLY` are sent with its `BEGIN`**,
+  which saves a REST request over sqlx a round trip or two. A `BEGIN` that is
+  refused is still logged as an error, now as `Query error: could not begin a
+  transaction: …`.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if
