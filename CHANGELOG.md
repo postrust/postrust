@@ -3,6 +3,13 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Changed
+
+- **A read of many rows takes less time.** Its rows were copied twice on the way
+  to the answer.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

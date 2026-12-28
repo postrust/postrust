@@ -150,27 +150,28 @@ pub fn format_response(
     }
 
     // `;nulls=stripped` asks for keys with a null value to be left out
-    // entirely, rather than sent as nulls.
+    // entirely, rather than sent as nulls. Any other response is written from
+    // the rows where they are: copying them can cost more than writing them.
+    let stripped: Vec<serde_json::Value>;
     let rows = match &media_type {
         MediaType::SingularJson {
             strip_nulls: true, ..
         }
         | MediaType::ArrayJson {
             strip_nulls: true, ..
-        } => result.rows.iter().cloned().map(strip_nulls).collect(),
-        _ => result.rows.clone(),
-    };
-    let result = &QueryResult {
-        rows,
-        ..result.clone()
+        } => {
+            stripped = result.rows.iter().cloned().map(strip_nulls).collect();
+            &stripped
+        }
+        _ => &result.rows,
     };
 
     match &media_type {
         MediaType::ApplicationJson => {
             let body = if result.singular {
-                format_singular_or_null(&result.rows)?
+                format_singular_or_null(rows)?
             } else {
-                format_json_response(&result.rows)?
+                format_json_response(rows)?
             };
             let mut response = Response::new(result.status, body);
             response.set_content_type("application/json; charset=utf-8");
@@ -178,14 +179,14 @@ pub fn format_response(
             Ok(response)
         }
         MediaType::TextCsv => {
-            let body = format_csv_response(&result.rows)?;
+            let body = format_csv_response(rows)?;
             let mut response = Response::new(result.status, body);
             response.set_content_type("text/csv; charset=utf-8");
             add_common_headers(&mut response, request, result);
             Ok(response)
         }
         MediaType::SingularJson { nullable, .. } => {
-            let body = format_singular_json(&result.rows, *nullable)?;
+            let body = format_singular_json(rows, *nullable)?;
             let mut response = Response::new(result.status, body);
             response.set_content_type("application/vnd.pgrst.object+json; charset=utf-8");
             add_common_headers(&mut response, request, result);
@@ -194,9 +195,9 @@ pub fn format_response(
         other => {
             // Default to JSON (covers `*/*`, e.g. a default curl request).
             let body = if result.singular {
-                format_singular_or_null(&result.rows)?
+                format_singular_or_null(rows)?
             } else {
-                format_json_response(&result.rows)?
+                format_json_response(rows)?
             };
             let mut response = Response::new(result.status, body);
             // The body is JSON either way, but a client that asked for one of
@@ -568,5 +569,27 @@ mod tests {
         let req = ApiRequest::default();
         let resp = format_response(&req, &result(vec![json!(1), json!(2)], false)).unwrap();
         assert_eq!(&resp.body[..], b"[1,2]");
+    }
+
+    #[test]
+    fn nulls_are_stripped_only_where_that_was_asked_for() {
+        let mut result = result(vec![json!({"a": null, "id": 1, "n": {"b": null}})], false);
+        let mut body = |media_type| {
+            result.media_type = Some(media_type);
+            let resp = format_response(&ApiRequest::default(), &result).unwrap();
+            String::from_utf8(resp.body.to_vec()).unwrap()
+        };
+        let singular = |strip_nulls| MediaType::SingularJson {
+            nullable: false,
+            strip_nulls,
+        };
+        for (strip_nulls, row) in [
+            (true, r#"{"id":1,"n":{}}"#),
+            (false, r#"{"a":null,"id":1,"n":{"b":null}}"#),
+        ] {
+            assert_eq!(body(singular(strip_nulls)), row);
+            let array = body(MediaType::ArrayJson { strip_nulls });
+            assert_eq!(array, format!("[{row}]"));
+        }
     }
 }
