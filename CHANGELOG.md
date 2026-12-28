@@ -3,6 +3,14 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Added
+
+- **`PGRST_ROLE_SETTINGS` takes any setting**, under `settings`:
+  `{"anon":{"settings":{"work_mem":"8MB"}}}`. It took the isolation level and the
+  statement timeout. In Rust it is `RoleSettings::settings`.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

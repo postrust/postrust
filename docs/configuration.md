@@ -742,6 +742,23 @@ applied as a `SET LOCAL` on the request's transaction. Both apply to GraphQL
 operations as they do to REST requests: a GraphQL transaction is set up the
 same way, from the token's database role.
 
+`settings` holds any other setting, by the name and in the spelling `SET` takes
+it, as strings:
+
+```bash
+PGRST_ROLE_SETTINGS='{"anon":{"settings":{"idle_in_transaction_session_timeout":"5s","work_mem":"8MB"}}}'
+```
+
+They are set before the role is, so it is the login role that needs the right to
+set them. One PostgreSQL refuses fails the role's every request with its error,
+which the log has at `debug` for REST. A `statement_timeout` here wins over the
+one above.
+What `ALTER ROLE ... SET` gives a role is applied when it logs in, and a request
+does not: it only takes the role on. List here what should hold for requests.
+`default_transaction_*` have no effect, as they come too late for a transaction
+that has begun, and `search_path` has one over GraphQL alone: every REST request
+sets its own.
+
 JSON rather than one variable per role, because a PostgreSQL role name may hold
 characters an environment variable name cannot. A value that does not parse is
 rejected whole, with a warning, rather than half-applied.

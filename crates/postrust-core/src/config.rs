@@ -295,7 +295,7 @@ pub struct AppConfig {
     // ========================================================================
     // Role Settings
     // ========================================================================
-    /// Per-role settings (isolation level, timeout)
+    /// Per-role settings: isolation level, timeout, and any other by name
     #[serde(default)]
     pub role_settings: HashMap<String, RoleSettings>,
 
@@ -1229,6 +1229,9 @@ pub struct RoleSettings {
     pub isolation_level: Option<IsolationLevel>,
     /// Statement timeout in milliseconds
     pub statement_timeout: Option<u64>,
+    /// Any other setting, by the name `SET` takes it under.
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
 }
 
 /// Transaction isolation levels.
@@ -2239,6 +2242,16 @@ mod tests {
         let web_user = config.role_settings.get("web_user").expect("role present");
         assert_eq!(web_user.isolation_level, Some(IsolationLevel::Serializable));
         assert_eq!(web_user.statement_timeout, Some(5000));
+        assert!(web_user.settings.is_empty());
+
+        let config = with_env(&[(
+            "PGRST_ROLE_SETTINGS",
+            r#"{"web_user":{"settings":{"work_mem":"8MB","app.tier":"free"}}}"#,
+        )]);
+        let web_user = &config.role_settings["web_user"];
+        assert_eq!(web_user.statement_timeout, None);
+        assert_eq!(web_user.settings["work_mem"], "8MB");
+        assert_eq!(web_user.settings["app.tier"], "free");
     }
 
     #[test]
@@ -2322,6 +2335,7 @@ mod tests {
             RoleSettings {
                 isolation_level: Some(IsolationLevel::RepeatableRead),
                 statement_timeout: Some(5000),
+                ..RoleSettings::default()
             },
         );
 
