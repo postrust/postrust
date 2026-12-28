@@ -62,6 +62,16 @@ curl "http://localhost:3000/api/rpc/cheaper_than?max_price=25&select=name"
 # [{"name":"Gizmo"}]
 ```
 
+A function can limit its own call. `statement_timeout`,
+`plan_filter.statement_cost_limit` and `default_transaction_isolation`, given to
+it with `SET`, are set before it is called over REST and win over the role's:
+
+```sql
+CREATE FUNCTION report() RETURNS SETOF totals
+  LANGUAGE sql STABLE SET statement_timeout = '5s'
+  AS $$ SELECT * FROM totals $$;
+```
+
 > [!WARNING]
 > PostgreSQL lets every role execute a new function. One created in an exposed
 > schema can be called by anonymous callers until you `REVOKE` it. See

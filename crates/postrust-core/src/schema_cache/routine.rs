@@ -28,7 +28,10 @@ pub struct Routine {
     pub has_variadic: bool,
     /// Isolation level (if set by function)
     pub isolation_level: Option<String>,
-    /// Function-level GUC settings
+    /// What the function sets for itself, `ALTER FUNCTION ... SET`, that makes no
+    /// difference once it runs: how long the statement that calls it may take,
+    /// what it may cost, and the isolation level of its transaction. They have
+    /// to be set before the call. PostgreSQL sees to any other setting.
     pub settings: Vec<(String, String)>,
     /// Whether this is a procedure (vs function)
     pub is_procedure: bool,

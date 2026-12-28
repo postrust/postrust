@@ -1881,6 +1881,17 @@ async fn begin_as_caller<'s, S: State>(
     // unavailable; the line carries the cause, and the request's `request_id`
     // and `trace_id` with it.
     //
+    // The function's own settings go on after the role's, so they win. Read
+    // before the transaction begins, so that no connection waits for the cache.
+    let own_settings = match &api_request.action {
+        postrust_core::api_request::Action::Db(postrust_core::api_request::DbAction::Routine {
+            ..
+        }) => {
+            postrust_core::plan::called_settings(api_request, &*state.schema_cache().await).to_vec()
+        }
+        _ => Vec::new(),
+    };
+
     // Timed for the pool's wait metric when a host is measuring it; see
     // `crate::observe`. A failure is timed too: a wait that ended in
     // `db_pool_timeout` is the one most worth seeing.
@@ -1900,7 +1911,20 @@ async fn begin_as_caller<'s, S: State>(
     // They are queued rather than run: they go out with the query, in one
     // flight where the driver can pipeline, and a failure among them is the
     // query's.
-    postrust_core::Session::new(state.config(), auth.role.clone(), auth.claim_settings())
+    let mut session =
+        postrust_core::Session::new(state.config(), auth.role.clone(), auth.claim_settings());
+    for (name, value) in own_settings {
+        session = match name.as_str() {
+            // `read uncommitted`, the one level without a name here, is
+            // `read committed` in PostgreSQL.
+            "default_transaction_isolation" => session.isolation(Some(
+                postrust_core::config::IsolationLevel::parse_config(&value)
+                    .unwrap_or(postrust_core::config::IsolationLevel::ReadCommitted),
+            )),
+            _ => session.setting(name, value),
+        };
+    }
+    session
         .schema(api_request.schema.clone())
         .request(api_request.method.clone(), api_request.path.clone())
         .headers(&api_request.headers)

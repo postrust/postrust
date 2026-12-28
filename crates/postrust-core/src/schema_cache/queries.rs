@@ -1037,7 +1037,21 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
               WHERE dt.oid = p.prorettype
                 AND NOT p.proretset
                 AND (dt.typname ~ '^[A-Za-z0-9.-]+/[A-Za-z0-9.+-]+$'
-                     OR dt.typname = '*/*')) as media_base_type
+                     OR dt.typname = '*/*')) as media_base_type,
+            -- See `Routine::settings`. PostgREST's `db-hoisted-tx-settings`
+            -- defaults to the same three.
+            COALESCE((
+                SELECT json_agg(json_build_array(
+                    split_part(setting, '=', 1),
+                    substr(setting, strpos(setting, '=') + 1)
+                ))
+                FROM unnest(p.proconfig) AS setting
+                WHERE split_part(setting, '=', 1) IN (
+                    'statement_timeout',
+                    'plan_filter.statement_cost_limit',
+                    'default_transaction_isolation'
+                )
+            ), '[]'::json) as settings
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         JOIN resolved rt ON rt.oid = p.prorettype
@@ -1113,7 +1127,7 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
             volatility: FuncVolatility::from_char(volatility.chars().next().unwrap_or('v')),
             has_variadic: row.get("has_variadic")?,
             isolation_level: None,
-            settings: vec![],
+            settings: serde_json::from_value(row.get("settings")?).unwrap_or_default(),
             is_procedure: row.get("is_procedure")?,
             media_type: row.get("media_type")?,
             media_base_type: row.get("media_base_type")?,

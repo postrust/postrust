@@ -3,6 +3,16 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **A function's own `statement_timeout`, `plan_filter.statement_cost_limit` and
+  `default_transaction_isolation` hold for its call over REST**, as in PostgREST:
+  `CREATE FUNCTION ... SET statement_timeout = '5s'`. They only count if they are
+  set before the statement that calls it, and PostgreSQL sets them after. They win
+  over what `PGRST_ROLE_SETTINGS` gives the role.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

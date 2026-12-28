@@ -325,6 +325,21 @@ pub fn called_table<'a>(
     schema_cache.returned_table(routine)
 }
 
+/// What the called function sets for itself that has to be set before it is
+/// called; see [`Routine::settings`]. Empty where no function is called.
+pub fn called_settings<'a>(
+    request: &ApiRequest,
+    schema_cache: &'a SchemaCache,
+) -> &'a [(String, String)] {
+    let Action::Db(DbAction::Routine { qi, .. }) = &request.action else {
+        return &[];
+    };
+    schema_cache
+        .get_routines(qi)
+        .and_then(|routines| select_overload(routines, request).ok()?)
+        .map_or(&[], |routine| &routine.settings)
+}
+
 /// Whether a signature's parameters are exactly what the request supplied.
 ///
 /// Required parameters must all be given and optional ones may be; an argument
