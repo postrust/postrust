@@ -1245,8 +1245,16 @@ async fn execute_plan<'s, S: State>(
                     .any(|m| matches!(m, postrust_core::api_request::MediaType::GeoJson));
             let geojson_column = if wants_geojson {
                 let schema_cache = state.schema_cache().await;
-                let target = read_target(api_request, Some(db_plan), &schema_cache);
-                match target.as_ref().and_then(|qi| schema_cache.get_table(qi)) {
+                // Of a function, the table whose rows it returns, and not one
+                // that only has its name.
+                let table = match &api_request.action {
+                    postrust_core::api_request::Action::Db(
+                        postrust_core::api_request::DbAction::Routine { qi, .. },
+                    ) => postrust_core::plan::called_table(api_request, qi, &schema_cache),
+                    _ => read_target(api_request, Some(db_plan), &schema_cache)
+                        .and_then(|qi| schema_cache.get_table(&qi)),
+                };
+                match table {
                     Some(table) => match geometry_key(table, &api_request.query_params.select) {
                         Some(column) => Some(column),
                         None => return Err(postrust_core::Error::MissingGeometryColumn),

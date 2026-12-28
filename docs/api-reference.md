@@ -62,6 +62,9 @@ curl "http://localhost:3000/api/rpc/cheaper_than?max_price=25&select=name"
 # [{"name":"Gizmo"}]
 ```
 
+One that returns plain values, `SETOF int` say, has rows of one column with the
+name of the function: `/api/rpc/numbers?numbers=gt.3&order=numbers.desc&limit=2`.
+
 > [!WARNING]
 > PostgreSQL lets every role execute a new function. One created in an exposed
 > schema can be called by anonymous callers until you `REVOKE` it. See

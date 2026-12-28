@@ -3,6 +3,26 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+- **REST: a function that returns plain values**, `RETURNS int` or `SETOF text`
+  say, **is read like a table of one column**, with the name of the function:
+  - `PGRST_DB_MAX_ROWS` holds for it, and cuts what came back whole. On Workers it
+    is 1000 where nothing else is set.
+  - `select`, a filter or `order` with another name is 400. It was ignored, also
+    PostgREST's `pgrst_scalar`.
+  - `limit=0` no longer runs it.
+
+### Fixed
+
+- **`limit`, `offset` and `Range` hold for a function that returns plain values**,
+  and so do filters and `order`: `/rpc/numbers?numbers=gt.3&order=numbers.desc`.
+  All of them came back whatever was asked, and `Content-Range` said they began at
+  the offset. `Prefer: timezone` and a media type's handler for `anyelement` count
+  for them too.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

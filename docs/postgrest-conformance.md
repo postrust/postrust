@@ -163,6 +163,11 @@ token not yet valid, and none on the one that describes a token withdrawn. See
 type, or of a table that is not exposed or has grants on its columns alone,
 reads as a column of such rows in PostgREST. Here it is 400 `42703`.
 
+**`pgrst_scalar`.** The column of a function that returns plain values goes by
+this name in PostgREST, and by the function's here: `/rpc/numbers?numbers=gt.3`.
+One that returns `anyelement` or a media type's domain has no such column here,
+and `select`, filters, `limit` and `PGRST_DB_MAX_ROWS` are ignored for it.
+
 **`url-use-legacy-target-names = false`** (1 case). The setting is not read,
 and a filter on `visits.` also reaches an embed aliased from `visits`.
 
