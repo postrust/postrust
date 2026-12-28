@@ -512,7 +512,10 @@ its JSON.
 
 The response can be sent back as a `text/csv` body, embeds left out. A `json` or
 `jsonb` column is the exception: a CSV body holds text, so `{"k": 1}` is stored
-as a JSON string, as in PostgREST.
+as a JSON string, as in PostgREST. In
+[compatibility mode](compat-mode.md) the last line has no end, as in PostgREST: a
+last row of one null is lost on the way back. An empty result is refused in
+either mode.
 
 ## Response Headers
 

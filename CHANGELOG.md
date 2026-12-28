@@ -3,6 +3,13 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **In compatibility mode the last line of a `text/csv` response ends without a
+  line break**, and one with no rows is a line break alone, as in PostgREST.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

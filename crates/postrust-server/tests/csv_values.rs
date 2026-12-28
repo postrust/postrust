@@ -375,13 +375,13 @@ async fn a_scalar_result_is_a_column() {
     // to be empty.
     let router = serve("scalars_compat", true, &functions).await;
     for (uri, expected) in [
-        ("/rpc/yes", "pgrst_scalar\nt\n"),
-        ("/rpc/nothing", "pgrst_scalar\n\n"),
-        ("/rpc/lists", "pgrst_scalar\n\"{1,2}\"\n{3}\n"),
-        ("/rpc/doc", "pgrst_scalar\n\"{\"\"a\"\": 1}\"\n"),
-        ("/rpc/pieces", "a,b\nt,{1}\n"),
+        ("/rpc/yes", "pgrst_scalar\nt"),
+        ("/rpc/nothing", "pgrst_scalar\n"),
+        ("/rpc/lists", "pgrst_scalar\n\"{1,2}\"\n{3}"),
+        ("/rpc/doc", "pgrst_scalar\n\"{\"\"a\"\": 1}\""),
+        ("/rpc/pieces", "a,b\nt,{1}"),
         // PostgREST has one column holding `(1,t)`.
-        ("/rpc/loose", "a,b\n1,t\n"),
+        ("/rpc/loose", "a,b\n1,t"),
     ] {
         assert_eq!(csv(&router, uri).await, expected, "{uri}");
     }

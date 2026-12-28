@@ -355,10 +355,10 @@ async fn rows_are_ordered_and_paged_after_the_embeds() {
         "",
     )
     .await;
-    assert_eq!(body, "count\n7\n");
+    assert_eq!(body, "count\n7");
     let csv = "/goods?select=a:id,b:id,makers!inner(name)&order=backwards&limit=1";
     let (_, body) = send(&servers[0], csv, "text/csv", "").await;
-    assert_eq!(body, "a,b,makers\n299,299,\"{\"\"name\"\":\"\"m0\"\"}\"\n");
+    assert_eq!(body, "a,b,makers\n299,299,\"{\"\"name\"\":\"\"m0\"\"}\"");
 }
 
 /// What cannot be ordered by is refused, and not left out or added to what the
@@ -480,7 +480,7 @@ async fn a_filter_on_an_embed_is_applied_or_refused() {
         "",
     )
     .await;
-    assert_eq!(csv, "id\n1\n10\n");
+    assert_eq!(csv, "id\n1\n10");
 }
 
 /// A filter on an embed reads its value as the column's type, also where that is
