@@ -3,6 +3,20 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Fixed
+
+- **`order` takes quoted names**, as `select` and filters do: `order="Name".desc`,
+  `order="my rel"("a.b")`. The quotes were taken for part of the name, and a
+  comma or a point inside them for the end of it.
+- **A key of a JSON path can be quoted**, in `select`, filters and `order`:
+  `data->"a, b"`. The quotes were taken for part of the key, so a filter matched
+  nothing and a selected value was null.
+- **A point inside a quoted name in `or=(...)` and `and=(...)` is part of the
+  name**: `or=("a.b".eq.1,id.eq.2)`. The name was cut there and the request
+  refused.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

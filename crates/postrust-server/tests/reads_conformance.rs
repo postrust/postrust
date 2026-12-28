@@ -404,6 +404,29 @@ async fn reads_match_postgrest() {
             "compat={compat}"
         );
 
+        // A quoted name in `order`, and a quoted JSON key anywhere.
+        for (path, ids) in [
+            ("/arrays?select=id&order=\"id\".desc", [3, 2, 1]),
+            ("/arrays?select=id&order=\"data\"->\"k\"", [2, 3, 1]),
+            ("/arrays?select=id&\"data\"->\"k\"=gt.0&order=id", [1, 2, 3]),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(
+                body,
+                json!(ids.map(|id| json!({"id": id}))),
+                "compat={compat} {path}"
+            );
+        }
+        let (_, body) = ask("/arrays?select=data->\"k\"&id=eq.1").await;
+        assert_eq!(body, json!([{"k": 3}]), "compat={compat}");
+        let (_, body) = ask("/owners?select=id,pets(id)&pets.order=\"data\"->\"rank\".desc").await;
+        assert_eq!(
+            body[0]["pets"],
+            json!([{"id": 1}, {"id": 3}, {"id": 2}]),
+            "compat={compat}"
+        );
+
         // C1: a malformed JSON operand says where and what.
         let (status, body) = ask("/arrays?select=data->>--34").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "compat={compat}");

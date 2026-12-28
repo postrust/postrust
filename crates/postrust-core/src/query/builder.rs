@@ -1471,10 +1471,10 @@ fn json_path_result_cast(path: &crate::api_request::JsonPath) -> Option<&'static
 /// Append a JSON path to a column reference: `"data" -> 'a' ->> 'b'`.
 ///
 /// Keys are emitted as string literals and indices as bare integers, which is
-/// what distinguishes `data->'1'` from `data->1` in PostgreSQL. A key is
-/// whatever the client wrote up to the next `,`, `(`, `)`, `:` or arrow --
-/// quotes and backslashes included -- so it is written by `quote_literal`,
-/// which keeps it one literal whatever `standard_conforming_strings` is.
+/// what distinguishes `data->'1'` from `data->1` in PostgreSQL. A key can
+/// hold any character, quotes and backslashes included, so it is written by
+/// `quote_literal`, which keeps it one literal whatever
+/// `standard_conforming_strings` is.
 fn push_json_path(frag: &mut SqlFragment, path: &crate::api_request::JsonPath) {
     use crate::api_request::{JsonOperand, JsonOperation};
 
