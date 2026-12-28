@@ -46,6 +46,7 @@ warning naming the route and saying the table is still served at `/api/<table>`.
 | Error statuses | Mapped by SQLSTATE, with `P0002` a 404 | The same, except that `P0002` is a 500 | `PGRST_DB_ERROR_STATUS` |
 | `jsonb` from a media-type handler | The JSON, as it is | A `0x01` byte in front of it | Nothing |
 | Text after the last item of `select` (`select=name,projects(count)'`) | Refused, `PGRST100` | Dropped, as PostgREST's parser drops it; a tail that starts with `,` is still refused | Nothing |
+| A write, or a `POST` to a function, whose `Content-Type` this server does not know | Its body is read as JSON | 400 `PGRST102`, with a body or without | Nothing |
 | An unknown column in `select` | 400 `PGRST204`, naming the table | 400 `42703` in PostgreSQL's words, since PostgREST does not check the column | Nothing |
 | `Allow` on a 405 | Sent, as RFC 9110 requires | Not sent | Nothing |
 | `Allow` on a CORS preflight | Sent | Not sent: the preflight is answered without looking the resource up | Nothing |

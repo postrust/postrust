@@ -180,12 +180,21 @@ where
         .get::<postrust_core::trace::TraceContext>()
         .map(|context| context.trace_id);
 
-    // Parse payload
-    if !body_bytes.is_empty()
-        || matches!(
-            api_request.content_media_type,
-            postrust_core::api_request::MediaType::UrlEncoded
-        )
+    // Parse payload. A request that takes no body may still come with one, a
+    // DELETE say, and that one is not parsed.
+    let takes_body = takes_body(&api_request);
+    if takes_body && !reads_body_type(&api_request, state.config().compat_mode) {
+        return Err(postrust_core::Error::InvalidBody(format!(
+            "Content-Type not acceptable: {}",
+            api_request.content_media_type.content_type()
+        )));
+    }
+    if takes_body
+        && (!body_bytes.is_empty()
+            || matches!(
+                api_request.content_media_type,
+                postrust_core::api_request::MediaType::UrlEncoded
+            ))
     {
         let payload = postrust_core::api_request::payload::parse_payload(
             body_bytes,
@@ -530,6 +539,43 @@ const LOCATION_KEY_PREFIX: &str = "pgrst_location_";
 /// the request selected. Never reaches the client: the response body is the
 /// rendered value, read from the first column.
 const MEDIA_ROW_COUNT_COLUMN: &str = "pgrst_media_rows";
+
+/// Whether the request's body is part of what it asks for: a write that is not
+/// a deletion, or a function called with POST.
+fn takes_body(api_request: &ApiRequest) -> bool {
+    use postrust_core::api_request::{Action, DbAction, InvokeMethod, Mutation};
+
+    match &api_request.action {
+        Action::Db(DbAction::RelationMut { mutation, .. }) => !matches!(mutation, Mutation::Delete),
+        Action::Db(DbAction::Routine { invoke_method, .. }) => {
+            matches!(invoke_method, InvokeMethod::Inv)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a body of the request's `Content-Type` can be what it asks for.
+///
+/// Text, XML and bytes are one value. A function can take that as its argument,
+/// and rows cannot be read from it: `fetch` calls a string `text/plain`, so JSON
+/// sent without a `Content-Type` was written as a row of defaults.
+///
+/// Any other type is read as JSON, and refused in compatibility mode, as
+/// PostgREST does.
+fn reads_body_type(api_request: &ApiRequest, compat_mode: bool) -> bool {
+    use postrust_core::api_request::{Action, DbAction, MediaType};
+
+    match &api_request.content_media_type {
+        MediaType::ApplicationJson
+        | MediaType::ArrayJson { strip_nulls: false }
+        | MediaType::UrlEncoded
+        | MediaType::TextCsv => true,
+        MediaType::OctetStream | MediaType::TextPlain | MediaType::TextXml => {
+            matches!(api_request.action, Action::Db(DbAction::Routine { .. }))
+        }
+        _ => !compat_mode,
+    }
+}
 
 /// Whether this request writes the row its URL names.
 fn is_upsert(api_request: &ApiRequest) -> bool {

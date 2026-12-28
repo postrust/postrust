@@ -3,6 +3,30 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+- **REST: a write whose body is `text/plain`, `text/xml` or
+  `application/octet-stream` is 400 `PGRST102`**, as in PostgREST. It was
+  answered, but the body was not read. `fetch` sends a string as `text/plain`
+  when no `Content-Type` is given: name `application/json`.
+- **In compatibility mode a `Content-Type` this server does not know is 400
+  `PGRST102`** on a write and on a `POST` to a function, with a body or without.
+  The body was read as JSON, and still is in default mode.
+- **A JSON body on `GET /rpc/f` no longer gives the function its arguments**, as
+  in PostgREST. They go in the query string.
+
+### Fixed
+
+- **A body that is text, XML or bytes is no longer written as a row of
+  defaults**, and a `PATCH` with one no longer succeeds without a change. A
+  function can still take one as its one argument.
+- **What comes as the body of a `GET` or a `DELETE` is not parsed**, as in
+  PostgREST. One that was not JSON was refused.
+- **`Content-Type` is read in any case**, `application/JSON` say, and the first
+  counts where it holds two.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if
