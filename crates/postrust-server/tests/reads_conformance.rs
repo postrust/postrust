@@ -13,6 +13,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::Response;
 use axum::Router;
 use postrust_core::AppConfig;
 use postrust_server::{Builder, Host};
@@ -193,6 +194,29 @@ async fn schema() {
             "CREATE FUNCTION {s}.all_todos() RETURNS SETOF {s}.todos LANGUAGE sql AS \
              $$ SELECT * FROM {s}.todos $$"
         ),
+        // Functions of plain values, of types this server decodes and does not.
+        format!("CREATE FUNCTION {s}.numbers() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1, 5) $$"),
+        format!(
+            "CREATE FUNCTION {s}.stages(lowest {s}.stage) RETURNS SETOF {s}.stage LANGUAGE sql AS \
+             $$ SELECT v FROM unnest(enum_range(NULL::{s}.stage)) v WHERE v >= lowest $$"
+        ),
+        format!(
+            "CREATE FUNCTION {s}.pairs() RETURNS SETOF int[] LANGUAGE sql AS \
+             $$ VALUES ('{{1,2}}'::int[]), ('{{3,4}}') $$"
+        ),
+        format!("CREATE FUNCTION {s}.nothing() RETURNS void LANGUAGE sql AS $$ SELECT $$"),
+        // Of a table's name, and of rows only the call tells the columns of.
+        format!("CREATE FUNCTION {s}.pets() RETURNS int LANGUAGE sql AS $$ SELECT 5 $$"),
+        format!("CREATE FUNCTION {s}.same(x anyelement DEFAULT ROW(1, 2)) RETURNS anyelement LANGUAGE sql AS $$ SELECT x $$"),
+        format!("CREATE FUNCTION {s}.loose() RETURNS SETOF record LANGUAGE sql AS $$ VALUES (1, 'a') $$"),
+        // Names that begin as an embed's do inside the statement.
+        format!(
+            "CREATE TABLE {s}.lookalikes (id int PRIMARY KEY, pgrst_spread_note text, \
+             data jsonb, todo_id int REFERENCES {s}.todos(id))"
+        ),
+        format!(
+            "INSERT INTO {s}.lookalikes VALUES (1, 'n', '{{\"pgrst_spread_k\": {{\"a\": 1}}}}', 2)"
+        ),
         format!("GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO web_anon"),
         format!("CREATE TABLE {s}.locked (id int, tags text[])"),
         format!("INSERT INTO {s}.locked VALUES (1, '{{l}}'), (2, '{{m}}')"),
@@ -211,6 +235,10 @@ async fn schema() {
 }
 
 async fn router(compat_mode: bool) -> Router {
+    router_with(compat_mode, None).await
+}
+
+async fn router_with(compat_mode: bool, max_rows: Option<i64>) -> Router {
     let mut config = AppConfig::default();
     config.db_uri = database_url();
     config.db_schemas = vec![SCHEMA.to_string()];
@@ -218,6 +246,7 @@ async fn router(compat_mode: bool) -> Router {
     config.db_pool_size = 2;
     config.compat_mode = compat_mode;
     config.db_aggregates_enabled = true;
+    config.db_max_rows = max_rows;
     Builder::new(config, Host::SERVER)
         .build()
         .await
@@ -227,6 +256,21 @@ async fn router(compat_mode: bool) -> Router {
 
 /// GET `path`, which is relative to the API root in either mode.
 async fn get(router: &Router, compat_mode: bool, path: &str) -> (StatusCode, Value) {
+    let response = send(router, compat_mode, path, &[]).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    (status, body)
+}
+
+async fn send(
+    router: &Router,
+    compat_mode: bool,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Response {
     let prefix = if compat_mode { "" } else { "/api" };
     // The paths are written as a client would type them; the wire wants the
     // characters a URI does not allow escaped.
@@ -239,16 +283,12 @@ async fn get(router: &Router, compat_mode: bool, path: &str) -> (StatusCode, Val
             other => other.to_string(),
         })
         .collect();
-    let request = Request::get(format!("{prefix}{escaped}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    (status, body)
+    let mut request = Request::get(format!("{prefix}{escaped}"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::empty()).unwrap();
+    router.clone().oneshot(request).await.unwrap()
 }
 
 #[tokio::test]
@@ -403,6 +443,39 @@ async fn reads_match_postgrest() {
             json!([{"id": 2}, {"id": 3}, {"id": 1}]),
             "compat={compat}"
         );
+
+        // A quoted name in `order`, and a quoted JSON key anywhere.
+        for (path, ids) in [
+            ("/arrays?select=id&order=\"id\".desc", [3, 2, 1]),
+            ("/arrays?select=id&order=\"data\"->\"k\"", [2, 3, 1]),
+            ("/arrays?select=id&\"data\"->\"k\"=gt.0&order=id", [1, 2, 3]),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            assert_eq!(
+                body,
+                json!(ids.map(|id| json!({"id": id}))),
+                "compat={compat} {path}"
+            );
+        }
+        let (_, body) = ask("/arrays?select=data->\"k\"&id=eq.1").await;
+        assert_eq!(body, json!([{"k": 3}]), "compat={compat}");
+        let (_, body) = ask("/owners?select=id,pets(id)&pets.order=\"data\"->\"rank\".desc").await;
+        assert_eq!(
+            body[0]["pets"],
+            json!([{"id": 1}, {"id": 3}, {"id": 2}]),
+            "compat={compat}"
+        );
+        // A column, or a key of a JSON value, named like a spread is no spread.
+        let row = json!({"pgrst_spread_note": "n", "data": {"pgrst_spread_k": {"a": 1}}});
+        let (_, body) = ask("/lookalikes?select=pgrst_spread_note,data").await;
+        assert_eq!(body, json!([row]), "compat={compat}");
+        let (_, body) = ask("/lookalikes?select=pgrst_spread_note,data,...todos(name)").await;
+        let mut spread = row.clone();
+        spread["name"] = json!("b");
+        assert_eq!(body, json!([spread]), "compat={compat}");
+        let (_, body) = ask("/todos?select=lookalikes(pgrst_spread_note,data)&id=eq.2").await;
+        assert_eq!(body, json!([{"lookalikes": [row]}]), "compat={compat}");
 
         // C1: a malformed JSON operand says where and what.
         let (status, body) = ask("/arrays?select=data->>--34").await;
@@ -676,6 +749,94 @@ async fn reads_match_postgrest() {
             true => assert_eq!(body, json!(42)),
             false => assert_eq!(body, json!([{"answer": 42}])),
         }
+
+        // Plain values are rows of one column, named after the function.
+        for (path, function, expected) in [
+            ("/rpc/numbers", "numbers", json!([1, 2, 3, 4, 5])),
+            ("/rpc/numbers?limit=2&offset=1", "numbers", json!([2, 3])),
+            ("/rpc/numbers?limit=0", "numbers", json!([])),
+            (
+                "/rpc/numbers?order=numbers.desc&limit=2",
+                "numbers",
+                json!([5, 4]),
+            ),
+            ("/rpc/numbers?numbers=gt.3", "numbers", json!([4, 5])),
+            (
+                "/rpc/numbers?or=(numbers.eq.1,numbers.eq.3)",
+                "numbers",
+                json!([1, 3]),
+            ),
+            ("/rpc/numbers?select=numbers&limit=1", "numbers", json!([1])),
+            // Those of a type this server does not decode too. An argument is
+            // no filter, whatever its value looks like.
+            (
+                "/rpc/stages?lowest=done&order=stages.desc",
+                "stages",
+                json!(["archived", "done"]),
+            ),
+            (
+                "/rpc/stages?lowest=todo&stages=neq.done",
+                "stages",
+                json!(["todo", "archived"]),
+            ),
+            ("/rpc/pairs?offset=1", "pairs", json!([[3, 4]])),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            let rows = match compat {
+                true => expected,
+                false => {
+                    let named = |value: &Value| json!({ function: value });
+                    expected.as_array().unwrap().iter().map(named).collect()
+                }
+            };
+            assert_eq!(body, rows, "compat={compat} {path}");
+        }
+        // A name that is not that one is refused, as over a table.
+        for path in [
+            "/rpc/numbers?select=nope",
+            "/rpc/numbers?nope=eq.1",
+            "/rpc/numbers?order=nope",
+            "/rpc/answer?nope=eq.1",
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "compat={compat} {path} {body}"
+            );
+        }
+        // What has no such column is answered as it was.
+        let (status, _) = ask("/rpc/nothing?limit=1").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "compat={compat}");
+        for (path, expected) in [
+            ("/rpc/loose", json!({"column1": 1, "column2": "a"})),
+            ("/rpc/same", json!({"f1": 1, "f2": 2})),
+        ] {
+            let (status, body) = ask(path).await;
+            assert_eq!(status, StatusCode::OK, "compat={compat} {path} {body}");
+            let found = body.to_string().contains(&expected.to_string());
+            assert!(found, "compat={compat} {path} {body}");
+        }
+        // One with the name of a table is not that table.
+        let geojson = [("Accept", "application/geo+json")];
+        let response = send(&router, compat, "/rpc/pets", &geojson).await;
+        assert_eq!(response.status(), StatusCode::OK, "compat={compat}");
+
+        // A range is of its rows, and says so.
+        let range = [("Range", "1-2"), ("Prefer", "count=exact")];
+        let response = send(&router, compat, "/rpc/numbers", &range).await;
+        assert_eq!(
+            response.headers()["content-range"],
+            "1-2/5",
+            "compat={compat}"
+        );
+
+        // The server's ceiling holds for them.
+        let few = router_with(compat, Some(2)).await;
+        let (_, body) = get(&few, compat, "/rpc/numbers").await;
+        assert_eq!(body.as_array().unwrap().len(), 2, "compat={compat} {body}");
+
         let (_, body) = ask("/rpc/all_todos?select=id,name&id=gt.1&order=id.desc").await;
         assert_eq!(
             body,

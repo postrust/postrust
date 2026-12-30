@@ -65,6 +65,8 @@ async fn setup(pool: &PgPool, test: &str) {
         "CREATE TABLE {schema}.typed (id int PRIMARY KEY, at timestamptz, plain timestamp, t time, nums int[], level {schema}.level, f float8, code char(3))",
         "CREATE FUNCTION {schema}.nothing() RETURNS void LANGUAGE sql AS $$ SELECT $$",
         "CREATE TABLE {schema}.inbox (id serial PRIMARY KEY, body text, item int REFERENCES {schema}.items)",
+        "CREATE FUNCTION {schema}.shout(text) RETURNS text LANGUAGE sql AS $$ SELECT upper($1) $$",
+        "CREATE FUNCTION {schema}.twice(n int) RETURNS int LANGUAGE sql AS $$ SELECT 2 * n $$",
         "CREATE FUNCTION {schema}.numbers() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1, 3) $$",
         "GRANT ALL ON ALL TABLES IN SCHEMA {schema} TO web_anon",
         "GRANT ALL ON ALL SEQUENCES IN SCHEMA {schema} TO web_anon",
@@ -78,7 +80,12 @@ async fn setup(pool: &PgPool, test: &str) {
 }
 
 async fn app(pool: PgPool, test: &str) -> Router {
+    app_in(pool, test, false).await
+}
+
+async fn app_in(pool: PgPool, test: &str, compat_mode: bool) -> Router {
     let mut config = AppConfig::default();
+    config.compat_mode = compat_mode;
     config.db_uri = database_url();
     config.db_schemas = vec![schema(test)];
     config.db_anon_role = Some("web_anon".to_string());
@@ -697,4 +704,122 @@ async fn a_filter_on_a_column_with_a_leading_underscore_narrows_the_request() {
     let refused = send(&app, "DELETE", "/api/documents?_id=2", &[], "").await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     assert!(refused.body.contains("PGRST100"), "{}", refused.body);
+}
+
+/// Text, XML and bytes are one value, and not rows. `fetch` calls a string
+/// `text/plain`, and what it held was written as a row of defaults.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_body_that_is_not_rows_is_not_written() {
+    let pool = pool().await;
+    setup(&pool, "bodies").await;
+    let app = app(pool.clone(), "bodies").await;
+
+    let sent = |content_type| {
+        [
+            ("Content-Type", content_type),
+            ("Prefer", "return=representation"),
+        ]
+    };
+    let row = r#"{"id": 1, "note": "sent"}"#;
+    for content_type in [
+        "text/plain;charset=UTF-8",
+        "text/xml",
+        "application/octet-stream",
+    ] {
+        for (method, uri) in [
+            ("POST", "/api/defaults"),
+            ("POST", "/api/defaults?columns=note"),
+            ("PATCH", "/api/defaults?id=eq.1"),
+            ("PUT", "/api/defaults?id=eq.1"),
+        ] {
+            let refused = send(&app, method, uri, &sent(content_type), row).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::BAD_REQUEST,
+                "{method} {uri} {content_type}: {}",
+                refused.body
+            );
+            assert!(refused.body.contains("PGRST102"), "{}", refused.body);
+            assert!(
+                refused.body.contains("Content-Type not acceptable"),
+                "{}",
+                refused.body
+            );
+        }
+        // It is what a function with one unnamed parameter takes.
+        let headers = sent(content_type);
+        if content_type.starts_with("text/plain") {
+            let shout = send(&app, "POST", "/api/rpc/shout", &headers, "hello").await;
+            assert_eq!(shout.status, StatusCode::OK, "{}", shout.body);
+            assert!(shout.body.contains("HELLO"), "{}", shout.body);
+        }
+    }
+    let rows = send(&app, "GET", "/api/defaults", &[], "").await;
+    assert_eq!(rows.body, "[]");
+
+    // A type this server does not know is read as JSON.
+    let other = send(
+        &app,
+        "POST",
+        "/api/defaults",
+        &sent("application/geo+json"),
+        row,
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::CREATED, "{}", other.body);
+    assert_eq!(other.body, r#"[{"id":1,"note":"sent"}]"#);
+
+    // In compatibility mode it is refused, as in PostgREST.
+    let compat = app_in(pool.clone(), "bodies", true).await;
+    let refused = send(
+        &compat,
+        "POST",
+        "/api/defaults",
+        &sent("application/geo+json"),
+        row,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    let array = send(
+        &compat,
+        "POST",
+        "/api/defaults",
+        &sent("application/vnd.pgrst.array+json"),
+        r#"[{"id": 2, "note": "sent"}]"#,
+    )
+    .await;
+    assert_eq!(array.status, StatusCode::CREATED, "{}", array.body);
+    // JSON is JSON however it is spelled.
+    for content_type in [
+        "Application/JSON; Charset=x",
+        "application/json, application/json",
+    ] {
+        let uri = "/api/defaults?id=eq.2";
+        let patched = send(
+            &compat,
+            "PATCH",
+            uri,
+            &sent(content_type),
+            r#"{"note": "sent"}"#,
+        )
+        .await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    }
+
+    // A request that takes no body is answered whatever comes with it.
+    for app in [&app, &compat] {
+        for content_type in ["application/json", "text/plain", "image/png"] {
+            let headers = [("Content-Type", content_type)];
+            let read = send(app, "GET", "/api/defaults?id=eq.2", &headers, "hello").await;
+            assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+            assert_eq!(read.body, r#"[{"id":2,"note":"sent"}]"#);
+            let deleted = send(app, "DELETE", "/api/defaults?id=eq.9", &headers, "hello").await;
+            assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+        }
+        // Nor does it give a function its arguments.
+        let headers = [("Content-Type", "application/json")];
+        let called = send(app, "GET", "/api/rpc/twice", &headers, r#"{"n": 2}"#).await;
+        assert_eq!(called.status, StatusCode::NOT_FOUND, "{}", called.body);
+    }
 }

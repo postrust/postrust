@@ -110,7 +110,7 @@ Some cases fail because PostgREST is wrong, or because neither answer is wrong.
 They are listed here so that nobody later "fixes" one without deciding to.
 [`FINDINGS.md`](../scripts/conformance/FINDINGS.md) carries the evidence.
 
-**Default mode, by choice.** Six PostgREST behaviours are matched in
+**Default mode, by choice.** Seven PostgREST behaviours are matched in
 compatibility mode and avoided by default:
 - a `select` cut short at a stray character and the rest discarded;
 - no `Allow` on a 405;
@@ -118,7 +118,8 @@ compatibility mode and avoided by default:
 - `application/json` as the type of an `application/vnd.pgrst.array+json`
   response;
 - `42703` from PostgreSQL for an unknown `select` column;
-- a 406 for `GET /` with an `Accept` it cannot produce.
+- a 406 for `GET /` with an `Accept` it cannot produce;
+- no line end after the last line of a CSV response.
 
 The figures above measure compatibility mode, so these cost nothing in them.
 [PostgREST compatibility mode](compat-mode.md) lists them with what default
@@ -162,6 +163,11 @@ token not yet valid, and none on the one that describes a token withdrawn. See
 **Computed columns of a row type that is no table's.** A function of a composite
 type, or of a table that is not exposed or has grants on its columns alone,
 reads as a column of such rows in PostgREST. Here it is 400 `42703`.
+
+**`pgrst_scalar`.** The column of a function that returns plain values goes by
+this name in PostgREST, and by the function's here: `/rpc/numbers?numbers=gt.3`.
+One that returns `anyelement` or a media type's domain has no such column here,
+and `select`, filters, `limit` and `PGRST_DB_MAX_ROWS` are ignored for it.
 
 **`url-use-legacy-target-names = false`** (1 case). The setting is not read,
 and a filter on `visits.` also reaches an embed aliased from `visits`.

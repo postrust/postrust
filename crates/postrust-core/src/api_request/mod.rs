@@ -389,7 +389,10 @@ fn parse_content_type(headers: &http::HeaderMap) -> Result<MediaType> {
         let ct_str = ct
             .to_str()
             .map_err(|_| Error::InvalidHeader("Content-Type"))?;
-        return Ok(parse_media_type(ct_str.trim()));
+        // The name in any case, and the first where a client sends it twice.
+        let first = ct_str.split(',').next().unwrap_or(ct_str).trim();
+        let (name, parameters) = first.split_at(first.find(';').unwrap_or(first.len()));
+        return Ok(parse_media_type(&(name.to_ascii_lowercase() + parameters)));
     }
     Ok(MediaType::ApplicationJson)
 }

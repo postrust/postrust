@@ -62,6 +62,19 @@ curl "http://localhost:3000/api/rpc/cheaper_than?max_price=25&select=name"
 # [{"name":"Gizmo"}]
 ```
 
+A function can limit its own call. `statement_timeout`,
+`plan_filter.statement_cost_limit` and `default_transaction_isolation`, given to
+it with `SET`, are set before it is called over REST and win over the role's:
+
+```sql
+CREATE FUNCTION report() RETURNS SETOF totals
+  LANGUAGE sql STABLE SET statement_timeout = '5s'
+  AS $$ SELECT * FROM totals $$;
+```
+
+One that returns plain values, `SETOF int` say, has rows of one column with the
+name of the function: `/api/rpc/numbers?numbers=gt.3&order=numbers.desc&limit=2`.
+
 > [!WARNING]
 > PostgreSQL lets every role execute a new function. One created in an exposed
 > schema can be called by anonymous callers until you `REVOKE` it. See
@@ -512,7 +525,10 @@ its JSON.
 
 The response can be sent back as a `text/csv` body, embeds left out. A `json` or
 `jsonb` column is the exception: a CSV body holds text, so `{"k": 1}` is stored
-as a JSON string, as in PostgREST.
+as a JSON string, as in PostgREST. In
+[compatibility mode](compat-mode.md) the last line has no end, as in PostgREST: a
+last row of one null is lost on the way back. An empty result is refused in
+either mode.
 
 ## Response Headers
 

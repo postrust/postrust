@@ -3,6 +3,86 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+- **REST: a write whose body is `text/plain`, `text/xml` or
+  `application/octet-stream` is 400 `PGRST102`**, as in PostgREST. It was
+  answered, but the body was not read. `fetch` sends a string as `text/plain`
+  when no `Content-Type` is given: name `application/json`.
+- **In compatibility mode a `Content-Type` this server does not know is 400
+  `PGRST102`** on a write and on a `POST` to a function, with a body or without.
+  The body was read as JSON, and still is in default mode.
+- **A JSON body on `GET /rpc/f` no longer gives the function its arguments**, as
+  in PostgREST. They go in the query string.
+- **REST: a function that returns plain values**, `RETURNS int` or `SETOF text`
+  say, **is read like a table of one column**, with the name of the function:
+  - `PGRST_DB_MAX_ROWS` holds for it, and cuts what came back whole. On Workers it
+    is 1000 where nothing else is set.
+  - `select`, a filter or `order` with another name is 400. It was ignored, also
+    PostgREST's `pgrst_scalar`.
+  - `limit=0` no longer runs it.
+- **In compatibility mode the JSON of a table or view read is PostgreSQL's**, as
+  PostgREST's is. It has the columns in `select` order, PostgreSQL's white space
+  and fractions of a second, and a `timestamptz` in the session's time zone. A
+  `numeric` that is `NaN` or infinite is text, and was null. A client that parses
+  the JSON has to do nothing, unless it compares such values as text.
+- **REST: of two `select`s, `columns` or `on_conflict`s the first counts**, as in
+  PostgREST. The last did, so a request that has two different ones is answered
+  differently.
+
+### Added
+
+- **`PGRST_ROLE_SETTINGS` takes any setting**, under `settings`:
+  `{"anon":{"settings":{"work_mem":"8MB"}}}`. It took the isolation level and the
+  statement timeout. In Rust it is `RoleSettings::settings`.
+
+### Changed
+
+- **A read of many rows takes less time.** Its rows were copied twice on the way
+  to the answer.
+- **A transaction's isolation level and `READ ONLY` are sent with its `BEGIN`**,
+  which saves a REST request over sqlx a round trip or two. A `BEGIN` that is
+  refused is still logged as an error, now as `Query error: could not begin a
+  transaction: …`.
+- **A read of many rows takes less of this server's time in compatibility mode.**
+  PostgreSQL has a little more to do for it.
+
+### Fixed
+
+- **A body that is text, XML or bytes is no longer written as a row of
+  defaults**, and a `PATCH` with one no longer succeeds without a change. A
+  function can still take one as its one argument.
+- **What comes as the body of a `GET` or a `DELETE` is not parsed**, as in
+  PostgREST. One that was not JSON was refused.
+- **`Content-Type` is read in any case**, `application/JSON` say, and the first
+  counts where it holds two.
+- **A function's own `statement_timeout`, `plan_filter.statement_cost_limit` and
+  `default_transaction_isolation` hold for its call over REST**, as in PostgREST:
+  `CREATE FUNCTION ... SET statement_timeout = '5s'`. They only count if they are
+  set before the statement that calls it, and PostgreSQL sets them after. They win
+  over what `PGRST_ROLE_SETTINGS` gives the role.
+- **`limit`, `offset` and `Range` hold for a function that returns plain values**,
+  and so do filters and `order`: `/rpc/numbers?numbers=gt.3&order=numbers.desc`.
+  All of them came back whatever was asked, and `Content-Range` said they began at
+  the offset. `Prefer: timezone` and a media type's handler for `anyelement` count
+  for them too.
+- **`order` takes quoted names**, as `select` and filters do: `order="Name".desc`,
+  `order="my rel"("a.b")`. The quotes were taken for part of the name, and a
+  comma or a point inside them for the end of it.
+- **A key of a JSON path can be quoted**, in `select`, filters and `order`:
+  `data->"a, b"`. The quotes were taken for part of the key, so a filter matched
+  nothing and a selected value was null.
+- **A point inside a quoted name in `or=(...)` and `and=(...)` is part of the
+  name**: `or=("a.b".eq.1,id.eq.2)`. The name was cut there and the request
+  refused.
+- **A column whose name begins with `pgrst_spread_` is in the answer.** It was
+  taken for an embed's and left out, of a read with no embed too, and so was a
+  key of a JSON value.
+- **In compatibility mode the last line of a `text/csv` response ends without a
+  line break**, and one with no rows is a line break alone, as in PostgREST.
+
 ## 5.1.0
 
 Thirteen pull requests by @thisismydesign, all about REST. **Take this release if

@@ -622,8 +622,8 @@ else.
 transaction, and sends what REST sends before a request's own query: the role,
 the claims (`request.jwt.claims`), the facts about the request, the
 `search_path` (the default schema, then `db_extra_search_path`), the
-`app.settings.*`, the role's `statement_timeout` and isolation level, and
-`db_pre_request`. What comes back is a plain
+`app.settings.*`, the role's isolation level and settings
+(`PGRST_ROLE_SETTINGS`), and `db_pre_request`. What comes back is a plain
 `sqlx::Transaction<'static, Postgres>`; run anything on it with `&mut *tx`.
 
 The request's settings read back as they do in REST:

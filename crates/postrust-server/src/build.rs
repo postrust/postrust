@@ -1951,8 +1951,8 @@ async fn assemble(
         // leaving someone to discover the difference by diffing responses.
         if !cfg!(feature = "compat-key-order") {
             tracing::warn!(
-                "compatibility mode: object keys will be returned in alphabetical order, \
-                 not in select order as PostgREST returns them. Build with \
+                "compatibility mode: except in a plain read, object keys will be returned \
+                 in alphabetical order, not in select order as PostgREST returns them. Build with \
                  --features compat-key-order to match, at a cost of up to 15% throughput \
                  on wide rows."
             );

@@ -227,22 +227,17 @@ impl Tx for SocketTx {
         params: &[SqlParam],
         count_column: &str,
     ) -> Result<RawRows, DbError> {
-        let rows = self.query(sql, params).await?;
-        let first = rows
-            .first()
-            .and_then(|row| row.try_get::<_, Raw>(0).ok()?.0.map(<[u8]>::to_vec));
-        // The last column of the name, as sqlx reads one (see `row_to_json`).
-        let count = rows.first().and_then(|row| {
-            let index = row
-                .columns()
-                .iter()
-                .rposition(|c| c.name() == count_column)?;
-            match row.columns()[index].type_().oid() {
-                oid::INT8 => be_bytes(raw(row, index)?).map(i64::from_be_bytes),
-                _ => None,
-            }
-        });
-        Ok(RawRows::new(rows.len(), first, count))
+        Ok(raw_rows(&self.query(sql, params).await?, count_column))
+    }
+
+    async fn fetch_raw_and_commit(
+        mut self,
+        sql: &str,
+        params: &[SqlParam],
+        count_column: &str,
+    ) -> Result<RawRows, DbError> {
+        let [(rows, _), _] = self.send([(sql, params), ("COMMIT", &[][..])]).await?;
+        Ok(raw_rows(&rows, count_column))
     }
 
     async fn commit(mut self) -> Result<(), DbError> {
@@ -425,6 +420,25 @@ impl SocketTx {
         }
         e.into()
     }
+}
+
+/// What [`Tx::fetch_raw`] reads from its rows.
+fn raw_rows(rows: &[Row], count_column: &str) -> RawRows {
+    let first = rows
+        .first()
+        .and_then(|row| row.try_get::<_, Raw>(0).ok()?.0.map(<[u8]>::to_vec));
+    // The last column of the name, as sqlx reads one (see `row_to_json`).
+    let count = rows.first().and_then(|row| {
+        let index = row
+            .columns()
+            .iter()
+            .rposition(|c| c.name() == count_column)?;
+        match row.columns()[index].type_().oid() {
+            oid::INT8 => be_bytes(raw(row, index)?).map(i64::from_be_bytes),
+            _ => None,
+        }
+    });
+    RawRows::new(rows.len(), first, count)
 }
 
 /// Why a flight failed.

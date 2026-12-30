@@ -15,6 +15,7 @@ use nom::{
     IResult,
 };
 use percent_encoding::percent_decode_str;
+use std::collections::HashSet;
 
 /// Parse a query string into QueryParams.
 ///
@@ -60,6 +61,7 @@ pub fn parse_query_params_with(
         .collect::<Vec<_>>()
         .join("&");
 
+    let mut named = HashSet::new();
     for (key, value) in pairs {
         // PostgREST reads the query string with `parseQueryReplacePlus True`:
         // a raw `+` is a space, while `%2B` is a literal plus. URLSearchParams
@@ -120,6 +122,9 @@ pub fn parse_query_params_with(
         }
 
         match key {
+            // Of several the first counts, as in PostgREST, and the others are
+            // not even read.
+            "select" | "columns" | "on_conflict" if !named.insert(key.to_string()) => {}
             "select" => {
                 params.select = match lenient_select {
                     true => parse_select_lenient(&decoded_value)?,
@@ -1013,29 +1018,84 @@ fn parse_fts(op: FtsOperator, rest: &str) -> Result<Operation> {
 // Order Parsing
 // ============================================================================
 
+/// Cut `input` before the first `end` that is not inside a quoted name.
+///
+/// A quote opens a name where one can begin, and is an ordinary character
+/// anywhere else, or if it is never closed.
+fn cut_unquoted<'a>(input: &'a str, end: &str) -> (&'a str, &'a str) {
+    let mut at = 0;
+    let mut name_begins = true;
+    while let Some(ch) = input[at..].chars().next() {
+        if name_begins && ch == '"' {
+            if let Ok((rest, _)) = parse_quoted_name(&input[at..]) {
+                at = input.len() - rest.len();
+                name_begins = false;
+                continue;
+            }
+        }
+        if input[at..].starts_with(end) {
+            break;
+        }
+        name_begins =
+            matches!(ch, '(' | '>') || (name_begins && ch == ' ' && !input[..at].ends_with('>'));
+        at += ch.len_utf8();
+    }
+    input.split_at(at)
+}
+
+/// Split `input` at each `separator` that is not inside a quoted name.
+fn split_unquoted<'a>(input: &'a str, separator: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut rest = input;
+    loop {
+        let (part, after) = cut_unquoted(rest, separator);
+        parts.push(part);
+        match after.strip_prefix(separator) {
+            Some(after) => rest = after,
+            None => return parts,
+        }
+    }
+}
+
+/// A name as it is without the quotes around it, if it has any.
+fn unquoted_name(name: &str) -> String {
+    match parse_quoted_name(name.trim_start_matches(' ')) {
+        Ok(("", name)) => name,
+        _ => name.to_string(),
+    }
+}
+
+/// The column that a term of `order` names, and its JSON path.
+fn order_field(reference: &str) -> Field {
+    let (column, path) = cut_unquoted(reference, "->");
+    match parse_json_path(path) {
+        Ok(("", json_path)) => Field::with_json_path(unquoted_name(column), json_path),
+        _ => Field::simple(reference),
+    }
+}
+
 /// Parse order parameter: `col.desc.nullsfirst,col2.asc`
 fn parse_order_param(value: &str) -> Result<(EmbedPath, Vec<OrderTerm>)> {
-    let terms: Vec<OrderTerm> = value
-        .split(',')
+    let terms: Vec<OrderTerm> = split_unquoted(value, ",")
+        .into_iter()
         .map(|s| parse_order_term(s.trim()))
         .collect::<Result<Vec<_>>>()?;
     Ok((vec![], terms))
 }
 
 fn parse_order_term(value: &str) -> Result<OrderTerm> {
-    let parts: Vec<&str> = value.split('.').collect();
+    let parts = split_unquoted(value, ".");
     if parts.is_empty() {
         return Err(Error::InvalidQueryParam("order".into()));
     }
 
     let field_name = parts[0];
-    let field = split_json_path(field_name);
     let mut direction = None;
     let mut nulls = None;
 
     // Where each modifier starts within the term, so a word that is not one
     // can be reported at the character that made it not one.
-    let mut at = field_name.len() + 1;
+    let mut at = field_name.chars().count() + 1;
     for part in &parts[1..] {
         match *part {
             "asc" => direction = Some(OrderDirection::Asc),
@@ -1048,16 +1108,17 @@ fn parse_order_term(value: &str) -> Result<OrderTerm> {
             // whatever the table happened to give it.
             other => return Err(unreadable_order(value, at, other)),
         }
-        at += part.len() + 1;
+        at += part.chars().count() + 1;
     }
 
     // `clients(name)` orders by a column of an embedded resource rather than
     // by one of this table's own.
-    if let Some((relation, rest)) = field_name.split_once('(') {
+    let (relation, rest) = cut_unquoted(field_name, "(");
+    if let Some(rest) = rest.strip_prefix('(') {
         if let Some(column) = rest.strip_suffix(')') {
             return Ok(OrderTerm::Relation {
-                relation: relation.to_string(),
-                field: split_json_path(column),
+                relation: unquoted_name(relation),
+                field: order_field(column),
                 direction,
                 nulls,
             });
@@ -1065,7 +1126,7 @@ fn parse_order_term(value: &str) -> Result<OrderTerm> {
     }
 
     Ok(OrderTerm::Field {
-        field,
+        field: order_field(field_name),
         direction,
         nulls,
     })
@@ -1226,8 +1287,9 @@ fn parse_logic_child(item: &str) -> Result<LogicTree> {
         }
     }
 
-    let (key, val) = body
-        .split_once('.')
+    let (key, val) = cut_unquoted(body, ".");
+    let val = val
+        .strip_prefix('.')
         .ok_or_else(|| Error::InvalidQueryParam(item.into()))?;
     let (_, filter) = parse_filter_param(key, &unquote_logic_operand(val))?;
     Ok(LogicTree::Stmt(filter))
@@ -1403,7 +1465,8 @@ fn parse_field_name(input: &str) -> IResult<&str, String> {
     Ok((rest, name))
 }
 
-/// Parse a double-quoted name, honouring backslash escapes.
+/// Parse a double-quoted name, honouring backslash escapes, and the spaces after
+/// it.
 fn parse_quoted_name(input: &str) -> IResult<&str, String> {
     let (rest, _) = char('"')(input)?;
 
@@ -1416,7 +1479,7 @@ fn parse_quoted_name(input: &str) -> IResult<&str, String> {
                     name.push(escaped);
                 }
             }
-            '"' => return Ok((&rest[index + 1..], name)),
+            '"' => return Ok((rest[index + 1..].trim_start_matches(' '), name)),
             other => name.push(other),
         }
     }
@@ -1444,7 +1507,13 @@ fn parse_json_path(input: &str) -> IResult<&str, JsonPath> {
 /// A key made entirely of digits is an array index, which is why this decides
 /// between the two only once the whole key has been read: `data->0xy1` steps
 /// into the key `0xy1`, not into element 0 of an array.
+///
+/// A key in quotes is whatever is between them, and never an index.
 fn parse_json_operand(input: &str) -> IResult<&str, JsonOperand> {
+    if let Ok((rest, key)) = parse_quoted_name(input) {
+        return Ok((rest, JsonOperand::Key(key)));
+    }
+
     let mut end = input.len();
     for (idx, ch) in input.char_indices() {
         // `,` ends the select item, `(` and `)` bound an embedding, `:` starts
@@ -1883,6 +1952,139 @@ mod tests {
         assert_eq!(params.order.len(), 1);
         let (_, terms) = &params.order[0];
         assert_eq!(terms.len(), 2);
+    }
+
+    /// A quoted name may hold what the grammar reserves.
+    #[test]
+    fn order_reads_quoted_names() {
+        let order = |value: &str| {
+            let params = parse_query_params(&format!("order={value}"), false).unwrap();
+            params.order.into_iter().next().unwrap().1
+        };
+        let field = |field: Field, direction, nulls| OrderTerm::Field {
+            field,
+            direction,
+            nulls,
+        };
+        let name = |name: &str| Field::simple(name);
+        let desc = Some(OrderDirection::Desc);
+
+        for (value, expected) in [
+            (
+                r#""Name".desc"#,
+                vec![field(name("Name"), desc.clone(), None)],
+            ),
+            (
+                r#""a,b", "x.y".desc.nullslast,"p(q)","r->s""#,
+                vec![
+                    field(name("a,b"), None, None),
+                    field(name("x.y"), desc.clone(), Some(OrderNulls::Last)),
+                    field(name("p(q)"), None, None),
+                    field(name("r->s"), None, None),
+                ],
+            ),
+            (
+                r#""say \"hi\"""#,
+                vec![field(name("say \"hi\""), None, None)],
+            ),
+            // Spaces around it are not part of it.
+            (
+                r#""my rel"( "a.b" ).desc"#,
+                vec![OrderTerm::Relation {
+                    relation: "my rel".to_string(),
+                    field: name("a.b"),
+                    direction: desc.clone(),
+                    nulls: None,
+                }],
+            ),
+            // A quote is one of its own where no name begins, or none ends.
+            (r#"5""#, vec![field(name("5\""), None, None)]),
+            (
+                r#""open,id"#,
+                vec![
+                    field(name("\"open"), None, None),
+                    field(name("id"), None, None),
+                ],
+            ),
+        ] {
+            assert_eq!(order(value), expected, "{value}");
+        }
+
+        // A word that is no modifier is reported at its character.
+        let error = parse_query_params("order=\"é,ü\".xesc", false).unwrap_err();
+        assert!(error.to_string().contains("column 7"), "{error}");
+
+        let key = |key: &str| JsonOperation::DoubleArrow(JsonOperand::Key(key.to_string()));
+        assert_eq!(
+            order(r#""my data"->>"a.b, c".desc"#),
+            vec![field(
+                Field::with_json_path("my data", vec![key("a.b, c")]),
+                desc.clone(),
+                None
+            )]
+        );
+        assert_eq!(
+            order(r#""my rel"("a.b").desc"#),
+            vec![OrderTerm::Relation {
+                relation: "my rel".to_string(),
+                field: name("a.b"),
+                direction: desc,
+                nulls: None,
+            }]
+        );
+    }
+
+    /// A key in quotes is what is between them, wherever a JSON path is read.
+    #[test]
+    fn a_json_key_may_be_quoted() {
+        let key = |key: &str| JsonOperation::Arrow(JsonOperand::Key(key.to_string()));
+        let path = vec![key("a, b"), key("0")];
+
+        let params = parse_query_params(r#"select=d->"a, b"->"0""#, false).unwrap();
+        assert!(
+            matches!(&params.select[..], [SelectItem::Field { field, .. }] if field.json_path == path),
+            "{:?}",
+            params.select
+        );
+        let params = parse_query_params(r#"d->"a, b"->"0"=eq.1"#, false).unwrap();
+        assert_eq!(params.filters_root[0].field.name, "d");
+        assert_eq!(params.filters_root[0].field.json_path, path);
+
+        // What follows it is still read, a space or not.
+        for lenient in [false, true] {
+            let params = parse_query_params(r#"select=d->"k" ,id"#, lenient).unwrap();
+            assert_eq!(params.select.len(), 2, "{:?}", params.select);
+        }
+        assert!(parse_query_params(r#"order=d-> "a.b""#, false).is_err());
+
+        // In a logic tree the point inside it is not the operator's.
+        let params = parse_query_params(r#"or=(d->"a.b".eq.1,"x.y".eq.2)"#, false).unwrap();
+        let tree = format!("{:?}", params.logic);
+        assert!(
+            tree.contains(r#"Key("a.b")"#) && tree.contains(r#""x.y""#),
+            "{tree}"
+        );
+    }
+
+    /// `select`, `columns` and `on_conflict` count once, and what comes after is
+    /// not even read.
+    #[test]
+    fn of_several_selects_the_first_counts() {
+        let params = parse_query_params(
+            "select=id&select=name&select=)&columns=a&columns=&on_conflict=b&on_conflict=c",
+            false,
+        )
+        .unwrap();
+        let only = parse_query_params("select=id&columns=a&on_conflict=b", false).unwrap();
+        assert_eq!(params.select, only.select);
+        assert_eq!(params.columns, only.columns);
+        assert_eq!(params.on_conflict, only.on_conflict);
+
+        // An empty one too: it selects every column.
+        let params = parse_query_params("select=&select=id", false).unwrap();
+        assert!(params.select.is_empty());
+
+        assert!(parse_query_params("select=)&select=id", false).is_err());
     }
 
     #[test]
