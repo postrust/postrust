@@ -150,27 +150,28 @@ pub fn format_response(
     }
 
     // `;nulls=stripped` asks for keys with a null value to be left out
-    // entirely, rather than sent as nulls.
+    // entirely, rather than sent as nulls. Any other response is written from
+    // the rows where they are: copying them can cost more than writing them.
+    let stripped: Vec<serde_json::Value>;
     let rows = match &media_type {
         MediaType::SingularJson {
             strip_nulls: true, ..
         }
         | MediaType::ArrayJson {
             strip_nulls: true, ..
-        } => result.rows.iter().cloned().map(strip_nulls).collect(),
-        _ => result.rows.clone(),
-    };
-    let result = &QueryResult {
-        rows,
-        ..result.clone()
+        } => {
+            stripped = result.rows.iter().cloned().map(strip_nulls).collect();
+            &stripped
+        }
+        _ => &result.rows,
     };
 
     match &media_type {
         MediaType::ApplicationJson => {
             let body = if result.singular {
-                format_singular_or_null(&result.rows)?
+                format_singular_or_null(rows)?
             } else {
-                format_json_response(&result.rows)?
+                format_json_response(rows)?
             };
             let mut response = Response::new(result.status, body);
             response.set_content_type("application/json; charset=utf-8");
@@ -178,14 +179,14 @@ pub fn format_response(
             Ok(response)
         }
         MediaType::TextCsv => {
-            let body = format_csv_response(&result.rows)?;
+            let body = format_csv_response(rows, result.compat_mode)?;
             let mut response = Response::new(result.status, body);
             response.set_content_type("text/csv; charset=utf-8");
             add_common_headers(&mut response, request, result);
             Ok(response)
         }
         MediaType::SingularJson { nullable, .. } => {
-            let body = format_singular_json(&result.rows, *nullable)?;
+            let body = format_singular_json(rows, *nullable)?;
             let mut response = Response::new(result.status, body);
             response.set_content_type("application/vnd.pgrst.object+json; charset=utf-8");
             add_common_headers(&mut response, request, result);
@@ -194,9 +195,9 @@ pub fn format_response(
         other => {
             // Default to JSON (covers `*/*`, e.g. a default curl request).
             let body = if result.singular {
-                format_singular_or_null(&result.rows)?
+                format_singular_or_null(rows)?
             } else {
-                format_json_response(&result.rows)?
+                format_json_response(rows)?
             };
             let mut response = Response::new(result.status, body);
             // The body is JSON either way, but a client that asked for one of
@@ -355,9 +356,18 @@ fn format_singular_json(
 ///
 /// Rows that are not objects are a scalar function's results, unwrapped. They
 /// have no name of their own, so the column has the one PostgREST gives it.
-fn format_csv_response(rows: &[serde_json::Value]) -> Result<bytes::Bytes, FormatError> {
+///
+/// Every line ends in a line break. PostgREST puts one between lines alone, and
+/// answers no rows with the one between an empty header and nothing.
+fn format_csv_response(
+    rows: &[serde_json::Value],
+    compat_mode: bool,
+) -> Result<bytes::Bytes, FormatError> {
     let Some(first) = rows.first() else {
-        return Ok(bytes::Bytes::new());
+        return Ok(bytes::Bytes::from_static(match compat_mode {
+            true => b"\n",
+            false => b"",
+        }));
     };
 
     // Get headers from first row
@@ -380,6 +390,9 @@ fn format_csv_response(rows: &[serde_json::Value]) -> Result<bytes::Bytes, Forma
         };
         output.push_str(&values.join(","));
         output.push('\n');
+    }
+    if compat_mode {
+        output.pop();
     }
 
     Ok(bytes::Bytes::from(output))
@@ -549,6 +562,28 @@ mod tests {
         );
     }
 
+    /// PostgREST ends the last line of its CSV with nothing.
+    #[test]
+    fn csv_ends_as_postgrest_ends_it_in_compatibility_mode() {
+        let req = ApiRequest {
+            accept_media_types: vec![MediaType::TextCsv],
+            ..Default::default()
+        };
+        let body = |rows: Vec<serde_json::Value>, compat_mode| {
+            let result = QueryResult {
+                compat_mode,
+                ..result(rows, false)
+            };
+            let body = format_response(&req, &result).unwrap().body;
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let rows = || vec![json!({"a": 1, "b": "x"}), json!({"a": 2, "b": null})];
+        assert_eq!(body(rows(), false), "a,b\n1,x\n2,\n");
+        assert_eq!(body(rows(), true), "a,b\n1,x\n2,");
+        assert_eq!(body(vec![], false), "");
+        assert_eq!(body(vec![], true), "\n");
+    }
+
     #[test]
     fn singular_result_renders_bare_object() {
         let req = ApiRequest::default();
@@ -568,5 +603,27 @@ mod tests {
         let req = ApiRequest::default();
         let resp = format_response(&req, &result(vec![json!(1), json!(2)], false)).unwrap();
         assert_eq!(&resp.body[..], b"[1,2]");
+    }
+
+    #[test]
+    fn nulls_are_stripped_only_where_that_was_asked_for() {
+        let mut result = result(vec![json!({"a": null, "id": 1, "n": {"b": null}})], false);
+        let mut body = |media_type| {
+            result.media_type = Some(media_type);
+            let resp = format_response(&ApiRequest::default(), &result).unwrap();
+            String::from_utf8(resp.body.to_vec()).unwrap()
+        };
+        let singular = |strip_nulls| MediaType::SingularJson {
+            nullable: false,
+            strip_nulls,
+        };
+        for (strip_nulls, row) in [
+            (true, r#"{"id":1,"n":{}}"#),
+            (false, r#"{"a":null,"id":1,"n":{"b":null}}"#),
+        ] {
+            assert_eq!(body(singular(strip_nulls)), row);
+            let array = body(MediaType::ArrayJson { strip_nulls });
+            assert_eq!(array, format!("[{row}]"));
+        }
     }
 }

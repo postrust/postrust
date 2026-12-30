@@ -326,7 +326,8 @@ With the round trip set exactly, by delaying every packet the database sends
 Over a plain connection the pipeline is whole: a plain read is three round
 trips (two to connect, and the one flight) where it was seven.
 Past a few milliseconds of distance the Worker answers sooner than the server
-does, because sqlx waits on every statement.
+does, because sqlx waits on every statement. (Since these were measured the
+server sends `BEGIN` with what sets the transaction up, one round trip fewer.)
 
 The native server is unaffected by any of this. Its throughput was measured
 before and after the change, against the tree it started from (2.2.0 with

@@ -325,6 +325,21 @@ pub fn called_table<'a>(
     schema_cache.returned_table(routine)
 }
 
+/// What the called function sets for itself that has to be set before it is
+/// called; see [`Routine::settings`]. Empty where no function is called.
+pub fn called_settings<'a>(
+    request: &ApiRequest,
+    schema_cache: &'a SchemaCache,
+) -> &'a [(String, String)] {
+    let Action::Db(DbAction::Routine { qi, .. }) = &request.action else {
+        return &[];
+    };
+    schema_cache
+        .get_routines(qi)
+        .and_then(|routines| select_overload(routines, request).ok()?)
+        .map_or(&[], |routine| &routine.settings)
+}
+
 /// Whether a signature's parameters are exactly what the request supplied.
 ///
 /// Required parameters must all be given and optional ones may be; an argument
@@ -535,20 +550,45 @@ fn create_db_plan(
     }
 }
 
-/// The columns of a function that declares its own, as a table to read them
-/// through. `None` for a procedure, and for a function that declares none.
+/// The columns of a function's rows, as a table to read them through: those it
+/// declares, or for one that returns plain values the one column that PostgreSQL
+/// names after the function.
+///
+/// `None` for a procedure, and where there is no such column: nothing is
+/// returned, a bare `record`, whose columns only the call says, or what may turn
+/// out to be one, and a value that is a response body as it stands.
 fn routine_output_table(
     routine: &crate::schema_cache::Routine,
 ) -> Option<crate::schema_cache::Table> {
     use crate::schema_cache::{Column, Table};
 
-    if routine.is_procedure || routine.output_columns.is_empty() {
+    if routine.is_procedure {
         return None;
     }
+    let value = match routine.return_type.type_name() {
+        Some(pg_type)
+            if routine.output_columns.is_empty()
+                && !routine.returns_composite
+                && routine.media_type.is_none()
+                && !matches!(
+                    pg_type,
+                    "record"
+                        | "anyelement"
+                        | "anynonarray"
+                        | "anycompatible"
+                        | "anycompatiblenonarray"
+                ) =>
+        {
+            Some((routine.name.clone(), pg_type.to_string()))
+        }
+        _ if routine.output_columns.is_empty() => return None,
+        _ => None,
+    };
 
     let columns = routine
         .output_columns
         .iter()
+        .chain(&value)
         .enumerate()
         .map(|(index, (name, pg_type))| {
             (

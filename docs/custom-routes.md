@@ -41,8 +41,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-postrust-server = "4"                                  # features = ["graphql"] or ["admin-ui"] as needed
-postrust-core = "4"
+postrust-server = "6"                                  # features = ["graphql"] or ["admin-ui"] as needed
+postrust-core = "6"
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
@@ -622,8 +622,8 @@ else.
 transaction, and sends what REST sends before a request's own query: the role,
 the claims (`request.jwt.claims`), the facts about the request, the
 `search_path` (the default schema, then `db_extra_search_path`), the
-`app.settings.*`, the role's `statement_timeout` and isolation level, and
-`db_pre_request`. What comes back is a plain
+`app.settings.*`, the role's isolation level and settings
+(`PGRST_ROLE_SETTINGS`), and `db_pre_request`. What comes back is a plain
 `sqlx::Transaction<'static, Postgres>`; run anything on it with `&mut *tx`.
 
 The request's settings read back as they do in REST:

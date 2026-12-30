@@ -470,7 +470,8 @@ curl -X POST http://localhost:3000/rpc/get_statistics
 
 One difference `PGRST_COMPAT_MODE` cannot switch on is the order of keys within
 each object. Postrust returns them alphabetically; PostgREST returns them in the
-order of the `select` list.
+order of the `select` list, and so does compatibility mode in the reads that
+PostgreSQL writes ([What it changes](compat-mode.md#what-it-changes)).
 
 That is decided when the binary is compiled rather than at run time, because it
 depends on the map type used to hold a JSON object, so it is a Cargo feature:
@@ -741,6 +742,23 @@ overrides it for that role. `statement_timeout` is in milliseconds and is
 applied as a `SET LOCAL` on the request's transaction. Both apply to GraphQL
 operations as they do to REST requests: a GraphQL transaction is set up the
 same way, from the token's database role.
+
+`settings` holds any other setting, by the name and in the spelling `SET` takes
+it, as strings:
+
+```bash
+PGRST_ROLE_SETTINGS='{"anon":{"settings":{"idle_in_transaction_session_timeout":"5s","work_mem":"8MB"}}}'
+```
+
+They are set before the role is, so it is the login role that needs the right to
+set them. One PostgreSQL refuses fails the role's every request with its error,
+which the log has at `debug` for REST. A `statement_timeout` here wins over the
+one above.
+What `ALTER ROLE ... SET` gives a role is applied when it logs in, and a request
+does not: it only takes the role on. List here what should hold for requests.
+`default_transaction_*` have no effect, as they come too late for a transaction
+that has begun, and `search_path` has one over GraphQL alone: every REST request
+sets its own.
 
 JSON rather than one variable per role, because a PostgreSQL role name may hold
 characters an environment variable name cannot. A value that does not parse is

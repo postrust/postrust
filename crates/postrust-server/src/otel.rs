@@ -92,8 +92,8 @@ pub mod names {
     /// Up-down counter: the most connections the pool will open
     /// (`PGRST_DB_POOL`).
     pub const DB_CLIENT_CONNECTION_MAX: &str = "db.client.connection.max";
-    /// Histogram, seconds: how long a request waited for its transaction to
-    /// begin -- a connection from the pool, and `BEGIN`.
+    /// Histogram, seconds: how long a request waited for a connection from the
+    /// pool to begin its transaction on.
     pub const DB_CLIENT_CONNECTION_WAIT_TIME: &str = "db.client.connection.wait_time";
     /// Counter: token cache lookups, by `outcome` (`hit` or `miss`). A request
     /// with no token is neither, and is not counted.

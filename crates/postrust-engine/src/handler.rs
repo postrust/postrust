@@ -180,12 +180,21 @@ where
         .get::<postrust_core::trace::TraceContext>()
         .map(|context| context.trace_id);
 
-    // Parse payload
-    if !body_bytes.is_empty()
-        || matches!(
-            api_request.content_media_type,
-            postrust_core::api_request::MediaType::UrlEncoded
-        )
+    // Parse payload. A request that takes no body may still come with one, a
+    // DELETE say, and that one is not parsed.
+    let takes_body = takes_body(&api_request);
+    if takes_body && !reads_body_type(&api_request, state.config().compat_mode) {
+        return Err(postrust_core::Error::InvalidBody(format!(
+            "Content-Type not acceptable: {}",
+            api_request.content_media_type.content_type()
+        )));
+    }
+    if takes_body
+        && (!body_bytes.is_empty()
+            || matches!(
+                api_request.content_media_type,
+                postrust_core::api_request::MediaType::UrlEncoded
+            ))
     {
         let payload = postrust_core::api_request::payload::parse_payload(
             body_bytes,
@@ -530,6 +539,43 @@ const LOCATION_KEY_PREFIX: &str = "pgrst_location_";
 /// the request selected. Never reaches the client: the response body is the
 /// rendered value, read from the first column.
 const MEDIA_ROW_COUNT_COLUMN: &str = "pgrst_media_rows";
+
+/// Whether the request's body is part of what it asks for: a write that is not
+/// a deletion, or a function called with POST.
+fn takes_body(api_request: &ApiRequest) -> bool {
+    use postrust_core::api_request::{Action, DbAction, InvokeMethod, Mutation};
+
+    match &api_request.action {
+        Action::Db(DbAction::RelationMut { mutation, .. }) => !matches!(mutation, Mutation::Delete),
+        Action::Db(DbAction::Routine { invoke_method, .. }) => {
+            matches!(invoke_method, InvokeMethod::Inv)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a body of the request's `Content-Type` can be what it asks for.
+///
+/// Text, XML and bytes are one value. A function can take that as its argument,
+/// and rows cannot be read from it: `fetch` calls a string `text/plain`, so JSON
+/// sent without a `Content-Type` was written as a row of defaults.
+///
+/// Any other type is read as JSON, and refused in compatibility mode, as
+/// PostgREST does.
+fn reads_body_type(api_request: &ApiRequest, compat_mode: bool) -> bool {
+    use postrust_core::api_request::{Action, DbAction, MediaType};
+
+    match &api_request.content_media_type {
+        MediaType::ApplicationJson
+        | MediaType::ArrayJson { strip_nulls: false }
+        | MediaType::UrlEncoded
+        | MediaType::TextCsv => true,
+        MediaType::OctetStream | MediaType::TextPlain | MediaType::TextXml => {
+            matches!(api_request.action, Action::Db(DbAction::Routine { .. }))
+        }
+        _ => !compat_mode,
+    }
+}
 
 /// Whether this request writes the row its URL names.
 fn is_upsert(api_request: &ApiRequest) -> bool {
@@ -1000,6 +1046,31 @@ async fn execute_plan<'s, S: State>(
                 true => native_columns(&mut db_plan),
                 false => None,
             };
+            let wants_geojson = media_handler.is_none()
+                && !as_csv
+                && api_request
+                    .accept_media_types
+                    .iter()
+                    .any(|m| matches!(m, postrust_core::api_request::MediaType::GeoJson));
+
+            // In compatibility mode PostgreSQL writes a plain read's rows as
+            // JSON, as PostgREST has it do, each column in its own type.
+            // Nothing here looks into them, and to decode every value and
+            // write it again takes longer than most queries do.
+            let by_database = state.config().compat_mode
+                && state.config().db_pre_request.is_none()
+                && media_handler.is_none()
+                && !wants_geojson;
+            let written = match &mut db_plan {
+                DbActionPlan::Read(tree) if by_database => {
+                    let written = written_by_database(api_request, negotiated_media.as_ref());
+                    if written.is_some() {
+                        tree.root.select.iter_mut().for_each(|f| f.native = true);
+                    }
+                    written
+                }
+                _ => None,
+            };
             let db_plan = &db_plan;
 
             // Build SQL
@@ -1237,16 +1308,18 @@ async fn execute_plan<'s, S: State>(
             // Asking for GeoJSON from rows that carry no geometry is an error
             // rather than a plain JSON body: the client asked for features,
             // and a list of objects with no geometry is not features.
-            let wants_geojson = media_handler.is_none()
-                && !as_csv
-                && api_request
-                    .accept_media_types
-                    .iter()
-                    .any(|m| matches!(m, postrust_core::api_request::MediaType::GeoJson));
             let geojson_column = if wants_geojson {
                 let schema_cache = state.schema_cache().await;
-                let target = read_target(api_request, Some(db_plan), &schema_cache);
-                match target.as_ref().and_then(|qi| schema_cache.get_table(qi)) {
+                // Of a function, the table whose rows it returns, and not one
+                // that only has its name.
+                let table = match &api_request.action {
+                    postrust_core::api_request::Action::Db(
+                        postrust_core::api_request::DbAction::Routine { qi, .. },
+                    ) => postrust_core::plan::called_table(api_request, qi, &schema_cache),
+                    _ => read_target(api_request, Some(db_plan), &schema_cache)
+                        .and_then(|qi| schema_cache.get_table(&qi)),
+                };
+                match table {
                     Some(table) => match geometry_key(table, &api_request.query_params.select) {
                         Some(column) => Some(column),
                         None => return Err(postrust_core::Error::MissingGeometryColumn),
@@ -1292,6 +1365,14 @@ async fn execute_plan<'s, S: State>(
 
             if let Some(columns) = csv_columns {
                 sql = write_as_text(&sql, &columns, &embed_level.expressions);
+            }
+
+            if written.is_some() {
+                // `.*`, since a column may be called what the rows are.
+                sql = format!(
+                    "SELECT coalesce(json_agg(pgrst_rows.*), '[]')::text AS pgrst_body, \
+                     count(*) AS {MEDIA_ROW_COUNT_COLUMN} FROM ({sql}) pgrst_rows"
+                );
             }
 
             // A driver finds a prepared statement again by its text. What an
@@ -1403,6 +1484,52 @@ async fn execute_plan<'s, S: State>(
                     },
                     Some(tx),
                 ));
+            }
+
+            if let Some(written) = written {
+                // As below, a read with nothing after it commits with its query.
+                let (raw, total, tx) = match (&api_request.preferences.count, &count_sql) {
+                    (Some(preference), Some(count_sql)) => {
+                        let raw = tx
+                            .fetch_raw(&sql, &params, MEDIA_ROW_COUNT_COLUMN)
+                            .await
+                            .map_err(query_failed)?;
+                        let total = resolve_count(
+                            &mut tx,
+                            preference,
+                            count_sql,
+                            &params,
+                            api_request.max_rows,
+                            state.config().otel_db_statement,
+                        )
+                        .await?;
+                        (raw, total, Some(tx))
+                    }
+                    _ => {
+                        let raw = tx
+                            .fetch_raw_and_commit(&sql, &params, MEDIA_ROW_COUNT_COLUMN)
+                            .await
+                            .map_err(query_failed)?;
+                        (raw, None, None)
+                    }
+                };
+                let rows = raw.count.unwrap_or_default();
+                let offset = top_level_offset(api_request);
+                let content_range =
+                    postrust_response::ContentRange::from_pagination(offset, rows, total);
+                if content_range.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                    return Ok((past_the_end(Some(content_range), offset, total), tx));
+                }
+                let result = QueryResult {
+                    status: content_range.status(),
+                    raw_body: Some(written.body(raw.first.unwrap_or_default(), rows)?),
+                    content_range: Some(content_range),
+                    media_type: negotiated_media,
+                    resolution_applies,
+                    compat_mode: state.config().compat_mode,
+                    ..QueryResult::default()
+                };
+                return Ok((result, tx));
             }
 
             // Embeds already came back with the parent query when the SELECT
@@ -1678,20 +1805,7 @@ async fn execute_plan<'s, S: State>(
                 // (`*/total`) and the `Preference-Applied` of the count that
                 // found the offset out of bounds. The caller swaps in the
                 // error body.
-                return Ok((
-                    QueryResult {
-                        status: StatusCode::RANGE_NOT_SATISFIABLE,
-                        omit_body: true,
-                        content_range,
-                        unsatisfiable: Some(format!(
-                            "An offset of {} was requested, but there are only {} rows.",
-                            offset,
-                            total.unwrap_or(0)
-                        )),
-                        ..Default::default()
-                    },
-                    tx,
-                ));
+                return Ok((past_the_end(content_range, offset, total), tx));
             }
 
             let result = QueryResult {
@@ -1873,7 +1987,7 @@ async fn begin_as_caller<'s, S: State>(
     // applied at all. PostgreSQL says so in its log: "SET LOCAL can only be
     // used in transaction blocks".
     //
-    // A transaction that cannot be begun is logged here, at error, because
+    // A connection that cannot be had is logged here, at error, because
     // nothing later will: the query's own logging never runs. It is the pool
     // running dry -- every connection busy for longer than `db_pool_timeout`
     // -- or the database out of reach, and either is the operator's to fix,
@@ -1881,6 +1995,17 @@ async fn begin_as_caller<'s, S: State>(
     // unavailable; the line carries the cause, and the request's `request_id`
     // and `trace_id` with it.
     //
+    // The function's own settings go on after the role's, so they win. Read
+    // before the transaction begins, so that no connection waits for the cache.
+    let own_settings = match &api_request.action {
+        postrust_core::api_request::Action::Db(postrust_core::api_request::DbAction::Routine {
+            ..
+        }) => {
+            postrust_core::plan::called_settings(api_request, &*state.schema_cache().await).to_vec()
+        }
+        _ => Vec::new(),
+    };
+
     // Timed for the pool's wait metric when a host is measuring it; see
     // `crate::observe`. A failure is timed too: a wait that ended in
     // `db_pool_timeout` is the one most worth seeing.
@@ -1900,7 +2025,20 @@ async fn begin_as_caller<'s, S: State>(
     // They are queued rather than run: they go out with the query, in one
     // flight where the driver can pipeline, and a failure among them is the
     // query's.
-    postrust_core::Session::new(state.config(), auth.role.clone(), auth.claim_settings())
+    let mut session =
+        postrust_core::Session::new(state.config(), auth.role.clone(), auth.claim_settings());
+    for (name, value) in own_settings {
+        session = match name.as_str() {
+            // `read uncommitted`, the one level without a name here, is
+            // `read committed` in PostgreSQL.
+            "default_transaction_isolation" => session.isolation(Some(
+                postrust_core::config::IsolationLevel::parse_config(&value)
+                    .unwrap_or(postrust_core::config::IsolationLevel::ReadCommitted),
+            )),
+            _ => session.setting(name, value),
+        };
+    }
+    session
         .schema(api_request.schema.clone())
         .request(api_request.method.clone(), api_request.path.clone())
         .headers(&api_request.headers)
@@ -2314,6 +2452,88 @@ fn read_tree_mut(plan: &mut DbActionPlan) -> Option<&mut postrust_core::plan::Re
     match plan {
         DbActionPlan::Read(tree) => Some(tree),
         DbActionPlan::Call { read, .. } | DbActionPlan::MutateRead { read, .. } => read.as_mut(),
+    }
+}
+
+/// How PostgreSQL writes the rows of a read.
+enum Written {
+    Array,
+    /// The one row there has to be, or `null` for none where that is allowed.
+    Object {
+        nullable: bool,
+    },
+}
+
+impl Written {
+    /// The response's type and body, of the array PostgreSQL wrote.
+    fn body(&self, array: Vec<u8>, rows: i64) -> Result<(String, Vec<u8>), postrust_core::Error> {
+        let nullable = match self {
+            Written::Array => return Ok(("application/json".to_string(), array)),
+            Written::Object { nullable } => *nullable,
+        };
+        let object = match rows {
+            1 => array[1..array.len() - 1].to_vec(),
+            0 if nullable => b"null".to_vec(),
+            _ => {
+                return Err(postrust_core::Error::NotSingular {
+                    rows: rows as usize,
+                })
+            }
+        };
+        Ok(("application/vnd.pgrst.object+json".to_string(), object))
+    }
+}
+
+/// What a read past the last row is answered with. The caller adds the body of
+/// the error.
+fn past_the_end(
+    content_range: Option<postrust_response::ContentRange>,
+    offset: i64,
+    total: Option<i64>,
+) -> QueryResult {
+    QueryResult {
+        status: StatusCode::RANGE_NOT_SATISFIABLE,
+        omit_body: true,
+        content_range,
+        unsatisfiable: Some(format!(
+            "An offset of {} was requested, but there are only {} rows.",
+            offset,
+            total.unwrap_or(0)
+        )),
+        ..Default::default()
+    }
+}
+
+/// How PostgreSQL can write the rows of a read, if they are to be sent as they
+/// come. The columns of a spread are put in place here, and nulls are
+/// left out here, so neither can be.
+fn written_by_database(
+    api_request: &ApiRequest,
+    media: Option<&postrust_core::api_request::MediaType>,
+) -> Option<Written> {
+    use postrust_core::api_request::{MediaType, SelectItem};
+
+    fn spreads(select: &[SelectItem]) -> bool {
+        select.iter().any(|item| match item {
+            SelectItem::Field { .. } => false,
+            SelectItem::Relation { select, .. } => spreads(select),
+            SelectItem::SpreadRelation { .. } => true,
+        })
+    }
+    if spreads(&api_request.query_params.select) {
+        return None;
+    }
+    match media? {
+        MediaType::ApplicationJson
+        | MediaType::Any
+        | MediaType::ArrayJson { strip_nulls: false } => Some(Written::Array),
+        MediaType::SingularJson {
+            nullable,
+            strip_nulls: false,
+        } => Some(Written::Object {
+            nullable: *nullable,
+        }),
+        _ => None,
     }
 }
 
@@ -3405,6 +3625,9 @@ fn spread_output_names(
 /// walks the response and, wherever it finds one, moves its columns up into
 /// the surrounding object and drops the name.
 ///
+/// Known by the names in `columns`, and not by how they begin: a column of the
+/// client's may begin the same.
+///
 /// It recurses first, so a spread nested inside another is already flattened
 /// by the time its parent is -- which is what carries a grandchild's columns
 /// all the way up.
@@ -3428,7 +3651,7 @@ fn flatten_spreads(
 
             let spread_keys: Vec<String> = object
                 .keys()
-                .filter(|key| key.starts_with(SPREAD_KEY_PREFIX))
+                .filter(|key| columns.contains_key(*key))
                 .cloned()
                 .collect();
 

@@ -268,6 +268,9 @@ impl<'a> Session<'a> {
         if let Some(timeout) = role_settings.and_then(|r| r.statement_timeout) {
             settings.push(("statement_timeout".to_string(), timeout.to_string()));
         }
+        if let Some(role_settings) = role_settings {
+            settings.extend(role_settings.settings.clone());
+        }
 
         if self.set_search_path {
             settings.push(("search_path".to_string(), self.search_path()));
@@ -454,7 +457,7 @@ mod tests {
     }
 
     /// Everything at once, in PostgREST's order: the role's isolation level
-    /// over the server's, the role's statement timeout before the role, the
+    /// over the server's, the role's own settings before the role, the
     /// app settings after the claims, the time zone last, and then the
     /// pre-request function with each part of its name escaped.
     #[test]
@@ -470,6 +473,7 @@ mod tests {
             RoleSettings {
                 isolation_level: Some(IsolationLevel::Serializable),
                 statement_timeout: Some(5000),
+                settings: [("work_mem".to_string(), "8MB".to_string())].into(),
             },
         );
         config
@@ -488,10 +492,12 @@ mod tests {
             vec![
                 SessionStatement::new("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", vec![]),
                 SessionStatement::new(
-                    set_config(11),
+                    set_config(12),
                     text(&[
                         "statement_timeout",
                         "5000",
+                        "work_mem",
+                        "8MB",
                         "search_path",
                         r#""api", "ext""#,
                         "role",
@@ -575,7 +581,7 @@ mod tests {
             "editor".to_string(),
             RoleSettings {
                 isolation_level: Some(IsolationLevel::Serializable),
-                statement_timeout: None,
+                ..RoleSettings::default()
             },
         );
         let first = |session: Session| session.statements()[0].sql.clone();

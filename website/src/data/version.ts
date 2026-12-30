@@ -1,5 +1,5 @@
 /** The latest published release: the releases page and the site's software data read it. */
-export const LATEST = "5.1.0";
+export const LATEST = "6.0.0";
 
 /**
  * The prerelease the docs on this branch describe, or "" once it is stable

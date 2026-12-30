@@ -661,7 +661,7 @@ answer, not how fast.
 | OpenAPI | ✅ (2.0, and 3.0 with the admin-ui feature) | ✅ (2.0) |
 | GraphQL | ✅ | ❌ |
 | Admin UI | ✅ (Swagger, Scalar) | ❌ |
-| Object key order | Alphabetical, or select order with `compat-key-order` | Select order |
+| Object key order | Alphabetical, or select order with `compat-key-order` and in most reads in compatibility mode | Select order |
 
 Binary sizes are measured; the rest of this table is a feature comparison
 rather than a measurement. Throughput is deliberately absent — see
@@ -681,7 +681,7 @@ the rest are documented here so you don't assume bit-for-bit compatibility.
 | RPC response shape | Bare result: `{...}` for a single/scalar return, a top-level array for set-returning functions | Array-wrapped, function-name-keyed: `[{"foo": {...}}]` | Un-wrapped to match PostgREST |
 | Config source | Config file **and** env vars | Environment variables only | — |
 | Root endpoint `/` | OpenAPI spec | Small JSON server-info document; with `PGRST_OPENAPI_ROOT=true`, the OpenAPI spec at `/api`, by `Accept` | The same OpenAPI spec with `PGRST_OPENAPI_ROOT=true`; server info otherwise |
-| Object key order | Select order | Alphabetical, or select order with the `compat-key-order` build feature | Unchanged — it is a build-time choice |
+| Object key order | Select order | Alphabetical, or select order with the `compat-key-order` build feature | Select order in the reads that PostgreSQL writes ([most of them](docs/compat-mode.md#what-it-changes)); elsewhere as by default |
 | `Prefer: tx=rollback` | Honoured | Not implemented, and not reported as applied | — |
 | JWT `exp` / `nbf` | All checked to the second | `exp` to the second; 30s clock skew on `nbf` and `iat` | — |
 | JWT secret starting with `{` that is not a valid JWK/JWKS | Used as an HMAC secret | Refused at startup | — |

@@ -137,8 +137,8 @@ Notes:
 - `http.route` is the route, not the path -- `/api/{*path}` for every REST
   resource -- so the series stay few. A request that matched no route has no
   `http.route`; a method outside the standard nine is `_OTHER`.
-- `db.client.connection.wait_time` is measured around beginning a REST
-  request's transaction: the wait for a pooled connection, and `BEGIN`.
+- `db.client.connection.wait_time` is a REST request's wait for a pooled
+  connection. Its `BEGIN` goes out later, with the first statement.
   Rising waits mean the pool (`PGRST_DB_POOL`) is too small for the load, or
   connections are held too long.
 - The JWT cache counts lookups from REST and GraphQL alike. A request with no

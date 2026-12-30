@@ -22,16 +22,17 @@ PGRST_COMPAT_MODE=true        # or POSTRUST_COMPAT_MODE=true
 
 Both names are read; the value is a boolean, and anything else stops start-up.
 
-One thing cannot be switched on at run time: the order of keys within an
-object. PostgREST returns them in `select` order, Postrust alphabetically, and
-which one a binary does is fixed when it is compiled, by the `compat-key-order`
-Cargo feature. See [Key ordering](configuration.md#key-ordering-a-build-time-choice).
+One thing cannot be switched on at run time for every response: the order of
+keys within an object. PostgREST returns them in `select` order. So does
+compatibility mode where PostgreSQL writes the response, which is most reads.
+What Postrust writes has them alphabetically, unless it was compiled with the
+`compat-key-order` Cargo feature. See [Key ordering](configuration.md#key-ordering-a-build-time-choice).
 The feature is accepted by `postrust-server` and `postrust-worker`.
 
 At start-up compatibility mode logs
 `PostgREST compatibility mode enabled: REST surface also served at /`, and, if
 the binary was built without `compat-key-order`, a warning that keys will come
-back in alphabetical order. If a route given to `Builder::nest` would answer
+back in alphabetical order except in a plain read. If a route given to `Builder::nest` would answer
 where a table's name, or `rpc`, would now be served at the root, it logs a
 warning naming the route and saying the table is still served at `/api/<table>`.
 
@@ -46,15 +47,18 @@ warning naming the route and saying the table is still served at `/api/<table>`.
 | Error statuses | Mapped by SQLSTATE, with `P0002` a 404 | The same, except that `P0002` is a 500 | `PGRST_DB_ERROR_STATUS` |
 | `jsonb` from a media-type handler | The JSON, as it is | A `0x01` byte in front of it | Nothing |
 | Text after the last item of `select` (`select=name,projects(count)'`) | Refused, `PGRST100` | Dropped, as PostgREST's parser drops it; a tail that starts with `,` is still refused | Nothing |
+| A write, or a `POST` to a function, whose `Content-Type` this server does not know | Its body is read as JSON | 400 `PGRST102`, with a body or without | Nothing |
 | An unknown column in `select` | 400 `PGRST204`, naming the table | 400 `42703` in PostgreSQL's words, since PostgREST does not check the column | Nothing |
 | `Allow` on a 405 | Sent, as RFC 9110 requires | Not sent | Nothing |
 | `Allow` on a CORS preflight | Sent | Not sent: the preflight is answered without looking the resource up | Nothing |
+| The end of a `text/csv` response | A line break after every line | None after the last line; without rows, a line break alone | Nothing |
 | Response type for `Accept: application/vnd.pgrst.array+json` | That type | `application/json`, or `application/vnd.pgrst.array+json;nulls=stripped` when that was asked for | Nothing |
 | `GET /` with an `Accept` other than JSON, OpenAPI or `*/*` | The directory, as JSON | 406 `PGRST107` | Nothing |
 | PostgREST's OpenAPI document, with `PGRST_OPENAPI_ROOT=true` | At `/api`, when `Accept` names `application/openapi+json`; `basePath` is `/api` | At `/`, for any `Accept` it can answer; `basePath` is `/`, or the path of `PGRST_OPENAPI_SERVER_PROXY_URI` | `Accept: application/openapi+json` |
 | The admin UI's OpenAPI document | Paths with the `/api` prefix | Paths without it | Nothing |
 | `OPTIONS` preflight | Answers for paths under `/api` | Also answers for the REST paths at the root | Nothing |
-| Object key order | Alphabetical | Alphabetical, unless built with `compat-key-order` | The build feature; independent of the mode |
+| JSON of a table or view read | Written by Postrust | Written by PostgreSQL's `json_agg`, as by PostgREST: columns in `select` order whatever the build, its white space, its fractions of a second (`05.6`, not `05.600`), a `timestamptz` in the session's time zone, and a `numeric`'s `"NaN"` and `"Infinity"`, where the default is null. An embed has its columns in `select` order too, where PostgREST's have the order and the white space of `jsonb`. A read with a spread, `nulls=stripped`, `application/geo+json` or `PGRST_DB_PRE_REQUEST` is written by Postrust all the same | Nothing |
+| Object key order elsewhere | Alphabetical | Alphabetical, unless built with `compat-key-order` | The build feature; independent of the mode |
 
 The RPC shape, with the same function in both modes:
 
