@@ -1508,9 +1508,14 @@ fn build_dynamic_schema(
         builder = builder.register(input);
     }
 
-    // Each scalar's GraphQL name paired with the PostgreSQL type it came from.
-    // A sanitized name would otherwise hide the real type in the description.
-    let mut scalar_sources: std::collections::BTreeMap<String, String> =
+    // Every scalar the generated types name. A sanitized spelling also keeps
+    // the PostgreSQL type it came from, because that is what its description
+    // should show; a scalar whose name did not change is described by its
+    // GraphQL name. That keeps the description independent of which field --
+    // or which array spelling, `_uuid` beside `uuid` -- the schema visits
+    // first.
+    let mut scalar_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut sanitized_sources: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     for object in generated.object_types.values() {
         // Both halves. A column a role may set without seeing is named by the
@@ -1520,22 +1525,23 @@ fn build_dynamic_schema(
         // unbuildable, which costs the role every field it has.
         for field in object.fields.iter().chain(&object.writable_fields) {
             let name = leaf_scalar_name(&field.graphql_type);
-            let source = field.source_type.clone().unwrap_or_else(|| name.clone());
-            scalar_sources.entry(name).or_insert(source);
+            if let Some(source) = &field.sanitized_type {
+                sanitized_sources.insert(name.clone(), source.clone());
+            }
+            scalar_names.insert(name);
         }
     }
     // Used as an argument type in its own right, whether or not any column is
     // one: `objects`, `_set` and the mutation inputs are still JSON.
-    scalar_sources
-        .entry("JSON".to_string())
-        .or_insert_with(|| "JSON".to_string());
+    scalar_names.insert("JSON".to_string());
     // A function's arguments name scalars of their own: a table may have no
     // geometry column while a function takes one.
     let mut add_pg_type = |pg_type: &str| {
         let name = leaf_scalar_name(&crate::types::pg_type_to_graphql(pg_type));
-        scalar_sources
-            .entry(name)
-            .or_insert_with(|| pg_type.to_string());
+        if let Some(source) = crate::types::sanitized_type_name(pg_type) {
+            sanitized_sources.insert(name.clone(), source);
+        }
+        scalar_names.insert(name);
     };
     for function in &generated.function_fields {
         for (_, pg_type, _) in &function.arguments {
@@ -1564,11 +1570,9 @@ fn build_dynamic_schema(
     // raster comparison names `geometry`. Taken from what was generated rather
     // than listed here, because a list here is a second place to keep in step
     // and it fell out of step twice.
-    for name in bool_exp_scalars {
-        scalar_sources.entry(name.clone()).or_insert(name);
-    }
+    scalar_names.extend(bool_exp_scalars);
 
-    for (name, source) in scalar_sources {
+    for name in scalar_names {
         if matches!(name.as_str(), "Int" | "Float" | "String" | "Boolean" | "ID") {
             continue;
         }
@@ -1578,6 +1582,10 @@ fn build_dynamic_schema(
         if generated.enum_types.contains_key(&name) {
             continue;
         }
+        let source = sanitized_sources
+            .get(&name)
+            .map(String::as_str)
+            .unwrap_or(name.as_str());
         builder = builder
             .register(Scalar::new(&name).description(format!("The PostgreSQL `{}` type.", source)));
     }
@@ -12907,6 +12915,7 @@ mod tests {
                     type_max_length: "public.users".into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 },
                 RoutineParam {
                     name: "other".into(),
@@ -12914,6 +12923,7 @@ mod tests {
                     type_max_length: "app.fa_cases".into(),
                     required: true,
                     variadic: false,
+                    session: false,
                 },
             ],
             return_type: RetType::Single("boolean".into()),
@@ -12957,6 +12967,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("a schema with a row-typed function argument should build");
         let sdl = schema.sdl();
@@ -12973,6 +12984,58 @@ mod tests {
         assert!(
             sdl.contains("The PostgreSQL `app.fa_cases` type."),
             "the scalar description names the real type:\n{sdl}"
+        );
+    }
+
+    #[test]
+    fn a_scalar_description_does_not_take_its_array_spelling() {
+        let mut cache = create_test_schema_cache();
+        let users = cache
+            .tables
+            .get_mut(&QualifiedIdentifier::new("public", "users"))
+            .unwrap();
+        users.columns.insert(
+            "identifiers".into(),
+            Column {
+                name: "identifiers".into(),
+                description: None,
+                nullable: true,
+                data_type: "ARRAY".into(),
+                nominal_type: "_uuid".into(),
+                qualified_type: String::new(),
+                foreign_type: false,
+                max_len: None,
+                default: None,
+                enum_values: vec![],
+                is_pk: false,
+                position: 3,
+                always_generated: false,
+                domain_type: None,
+            },
+        );
+
+        let config = SchemaConfig::default();
+        let generated = build_schema(&cache, &config);
+        let schema = build_dynamic_schema(
+            &generated,
+            &cache,
+            None,
+            None,
+            Arc::new(Default::default()),
+            std::time::Duration::from_secs(30),
+            None,
+            &[],
+        )
+        .expect("a schema with a uuid array column should build");
+        let sdl = schema.sdl();
+
+        assert!(
+            sdl.contains("The PostgreSQL `uuid` type."),
+            "the scalar is described by its GraphQL name:\n{sdl}"
+        );
+        assert!(
+            !sdl.contains("The PostgreSQL `_uuid` type."),
+            "the array spelling is not the scalar's type:\n{sdl}"
         );
     }
 

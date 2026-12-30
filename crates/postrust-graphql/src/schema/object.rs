@@ -21,10 +21,10 @@ pub struct GraphQLField {
     /// PostgreSQL type, required)`. Empty for a column, and for a computed
     /// field that takes only the row and the session.
     pub arguments: Vec<(String, String, bool)>,
-    /// The PostgreSQL type this field's scalar is spelled from, when it came
-    /// from the database. The scalar's description names that type, even where
-    /// its GraphQL name had to be sanitized to a different spelling.
-    pub source_type: Option<String>,
+    /// The PostgreSQL type whose spelling had to be sanitized, when it differs
+    /// from the scalar's GraphQL name. The scalar's description names it; every
+    /// other scalar is described by its GraphQL name.
+    pub sanitized_type: Option<String>,
 }
 
 impl GraphQLField {
@@ -40,7 +40,7 @@ impl GraphQLField {
             nullable,
             is_pk: column.is_pk,
             arguments: Vec::new(),
-            source_type: Some(column.nominal_type.clone()),
+            sanitized_type: crate::types::sanitized_type_name(&column.nominal_type),
         }
     }
 
@@ -119,7 +119,7 @@ impl TableObjectType {
             nullable: true,
             is_pk: false,
             arguments: Vec::new(),
-            source_type: Some(computed.data_type.clone()),
+            sanitized_type: crate::types::sanitized_type_name(&computed.data_type),
         }
     }
 
@@ -152,6 +152,7 @@ impl TableObjectType {
                 // GraphQL contract.
                 if let Some(given) = names.column_type(&table.schema, &table.name, &column.name) {
                     field.graphql_type = given;
+                    field.sanitized_type = None;
                 }
                 // A column may be exposed under another name. This is the one
                 // place the schema decides that; every resolver reads it back

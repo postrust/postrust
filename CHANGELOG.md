@@ -9,9 +9,11 @@ releases are described by their tags and the pull requests behind them.
 
 - **A schema-qualified PostgreSQL type name is sanitized into a valid GraphQL
   scalar name** instead of being emitted with a dot. `public.fa_cases` becomes
-  `pg_type__public_fa_cases`. The `pg_type__` prefix is reserved: a table whose
-  generated type name would start with it gets a `t_` prefix instead, so the
-  scalar cannot replace that table's object type.
+  `pg_type__public_fa_cases`. Its description names the original type; a scalar
+  whose name did not change is described by its GraphQL name, so descriptions do
+  not depend on schema generation order. The `pg_type__` prefix is reserved: a
+  table whose generated type name would start with it gets a `t_` prefix
+  instead, so the scalar cannot replace that table's object type.
 
 ## 5.1.0
 

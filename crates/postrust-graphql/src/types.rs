@@ -165,6 +165,31 @@ fn graphql_type_name(name: &str) -> String {
     sanitized
 }
 
+/// The PostgreSQL type name to name in a scalar's description, when sanitizing
+/// changed its spelling; `None` when the GraphQL name is already the
+/// PostgreSQL name.
+///
+/// Only the leaf type is considered, so `uuid[]` and `uuid` describe the same
+/// scalar as `uuid`. That keeps the description independent of which field the
+/// schema happens to visit first.
+pub(crate) fn sanitized_type_name(pg_type: &str) -> Option<String> {
+    let leaf = leaf_pg_type_name(pg_type);
+    let normalized = leaf.to_lowercase();
+    (graphql_type_name(&normalized) != normalized).then(|| leaf.to_string())
+}
+
+/// The leaf PostgreSQL type name, past any array wrapping.
+fn leaf_pg_type_name(pg_type: &str) -> &str {
+    let trimmed = pg_type.trim();
+    if let Some(inner) = trimmed.strip_prefix('_') {
+        return leaf_pg_type_name(inner);
+    }
+    if let Some(inner) = trimmed.strip_suffix("[]") {
+        return leaf_pg_type_name(inner);
+    }
+    trimmed
+}
+
 /// Check if a PostgreSQL type is nullable in GraphQL context.
 pub fn is_nullable_type(nullable: bool, is_pk: bool) -> bool {
     // Primary keys are never null in GraphQL
@@ -199,6 +224,33 @@ mod tests {
             pg_type_to_graphql("pg_type__public_fa_cases"),
             GraphQLType::Custom("pg_type__pg_type__public_fa_cases".to_string())
         );
+    }
+
+    #[test]
+    fn test_sanitized_type_name_only_when_spelling_changed() {
+        assert_eq!(
+            sanitized_type_name("public.fa_cases"),
+            Some("public.fa_cases".to_string())
+        );
+        assert_eq!(
+            sanitized_type_name("app.fa_cases[]"),
+            Some("app.fa_cases".to_string())
+        );
+        assert_eq!(
+            sanitized_type_name("_app.fa_cases"),
+            Some("app.fa_cases".to_string())
+        );
+        assert_eq!(
+            sanitized_type_name("pg_type__public_fa_cases"),
+            Some("pg_type__public_fa_cases".to_string())
+        );
+        // Names GraphQL already allows describe themselves by the GraphQL
+        // scalar name, including their array spellings.
+        for pg_type in [
+            "uuid", "_uuid", "uuid[]", "int8", "_int8", "numeric", "_numeric",
+        ] {
+            assert_eq!(sanitized_type_name(pg_type), None, "{pg_type}");
+        }
     }
 
     #[test]
