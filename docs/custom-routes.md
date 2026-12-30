@@ -41,8 +41,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-postrust-server = "4"                                  # features = ["graphql"] or ["admin-ui"] as needed
-postrust-core = "4"
+postrust-server = "6"                                  # features = ["graphql"] or ["admin-ui"] as needed
+postrust-core = "6"
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
