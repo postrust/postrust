@@ -60,7 +60,7 @@ docker run -d --name postrust --network postrust -p 3000:3000 \
   -e PGRST_DB_SCHEMAS=api \
   -e PGRST_DB_ANON_ROLE=web_anon \
   -e PGRST_JWT_SECRET=$JWT_SECRET \
-  postrust/postrust:5.1.0
+  postrust/postrust:6.0.0
 ```
 
 Check that it is up and can reach the database:

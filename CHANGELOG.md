@@ -3,9 +3,25 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
-## Unreleased
+## 6.0.0
+
+Eleven pull requests by @thisismydesign, all about REST. A write whose body is
+not rows is refused rather than written as a row of defaults, functions that
+return plain values can be filtered, ordered and paged, a function's own
+`statement_timeout` holds for its call, and quoted names work wherever a column
+is named. Reads of many rows take less time.
+
+It is a major release for the HTTP API: some requests that were answered are
+refused, or answered differently, as in PostgREST. They are listed below. The
+Rust API only gains things.
+
+Released beside it: `postrust-worker` 3.0.0, which answers REST as this release
+does, and `postrust-proxy` 3.0.1, which only moves to `postrust-core` 6.
 
 ### Upgrading
+
+Change the tag, or the version in `Cargo.toml`, all the Postrust crates together.
+Then read what applies to you here.
 
 - **REST: a write whose body is `text/plain`, `text/xml` or
   `application/octet-stream` is 400 `PGRST102`**, as in PostgREST. It was
