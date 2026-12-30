@@ -176,41 +176,17 @@ export default component$(() => {
         <div class="container-wide py-12">
           <div class="mb-4 flex items-center gap-3">
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
-              MAJOR
+              MINOR
             </span>
             <span class="text-sm text-neutral-500">
-              Stricter writes, and functions read like tables
+              REST much closer to PostgREST
             </span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            A write whose body is not rows is refused, where it was stored as a
-            row of defaults. A function that returns plain values can be
-            filtered, ordered and paged like a table, and its own{" "}
-            <code class="text-base">statement_timeout</code> holds for its call.
-            Quoted names work wherever a column is named, and reads of many rows
-            take less time.
-          </p>
-          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            <strong>Upgrading:</strong> send writes as{" "}
-            <code class="text-base">application/json</code>: a{" "}
-            <code class="text-base">text/plain</code> body, which{" "}
-            <code class="text-base">fetch</code> sends when no type is given, is
-            now a 400. The{" "}
-            <a
-              href="https://github.com/postrust/postrust/releases/tag/v6.0.0"
-              class="text-primary-600 hover:underline"
-            >
-              6.0.0 notes
-            </a>{" "}
-            list the other changes. Released beside it:{" "}
-            <code class="text-base">postrust-worker</code> 3.0.0 and{" "}
-            <code class="text-base">postrust-proxy</code> 3.0.1.
-          </p>
-          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            5.1.0: thirteen REST fixes. A <code class="text-base">$</code> and a number
+            Thirteen REST fixes. A <code class="text-base">$</code> and a number
             in a <code class="text-base">like</code> filter could make an update
             or a delete reach the wrong rows, so anyone serving REST should
             upgrade. Embeds are joined, ordered, paged and filtered as in
@@ -218,7 +194,7 @@ export default component$(() => {
             write works for every type.
           </p>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            <strong>Upgrading to 5.1.0:</strong> a few requests are refused, such as
+            <strong>Upgrading:</strong> a few requests are refused now, such as
             an <code class="text-base">order</code> by an alias, and three
             structs of the Rust API have new fields. That is an exception to our
             versioning rules, which the{" "}
