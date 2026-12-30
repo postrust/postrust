@@ -1,0 +1,8 @@
+# The only mention of the role `caller`, which is enough for it to be a parent.
+actions:
+  - name: notify
+    definition:
+      handler: http://localhost:3000
+    permissions:
+      - role: caller
+custom_types: {}

@@ -114,8 +114,11 @@ EOF
 - **The corpus is not representative traffic.** A test suite concentrates on
   edge cases and error paths by design. Everyday CRUD scores far higher than
   the suite average — measure both before quoting a number.
-- **Some divergences are intentional.** The root endpoint serving server info
-  rather than the OpenAPI spec, for one. They are counted, not excluded.
+- **Some divergences are intentional.** They are counted, not excluded.
+- **The OpenAPI document names the address it is served from**, so both servers
+  are given one `PGRST_OPENAPI_SERVER_PROXY_URI`. Without it every `GET /` would
+  differ by a host name. Postrust serves the document only with
+  `PGRST_OPENAPI_ROOT=true`, which the harness sets.
 - `Content-Type` is compared without its `charset` parameter.
 - Bodies are compared as parsed JSON where both sides parse, so object key
   ordering never affects a result — build with `compat-key-order` if you want

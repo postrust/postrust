@@ -2264,6 +2264,1139 @@ async fn to_one_relationship_is_embedded() {
     drop_schema(&pool, &schema).await;
 }
 
+/// The same operation with a whole number and then a fraction, on one
+/// connection. Each is the same SQL text with a value of another type behind
+/// the same parameter, and the statement the connection kept from the first
+/// was sent the second: `price: 5.5` was stored as 4617878467915022336.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_number_is_the_number_sent_whatever_was_sent_before_it() {
+    // One connection, so that every statement finds what the last one left.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url())
+        .await
+        .expect("failed to connect to test database");
+    let schema = unique_schema_name("numbers");
+    create_widgets_schema(&pool, &schema).await;
+    let state = build_state(&pool, &schema, None, false).await;
+
+    let sent = [
+        ("5", "5.00"),
+        ("5.5", "5.50"),
+        ("\"1234567.25\"", "1234567.25"),
+        ("7", "7.00"),
+    ];
+    for round in 0..2 {
+        for (at, (price, stored)) in sent.iter().enumerate() {
+            let said = format!("{round}-{at}");
+            // Written, changed, added to and compared, each with the value.
+            let data = execute_ok(
+                &state,
+                &pool,
+                &schema,
+                &format!(
+                    "mutation {{ \
+                       insert_widgets_one(object: {{name: \"{said}\", category: \"n\", \
+                         price: {price}, stock: 1}}) {{ price }} \
+                       update_widgets(where: {{name: {{_eq: \"{said}\"}}}}, \
+                         _set: {{price: {price}}}) {{ returning {{ price }} }} \
+                     }}"
+                ),
+            )
+            .await;
+            let wanted: f64 = stored.parse().unwrap();
+            assert_eq!(
+                data["insert_widgets_one"]["price"].as_f64(),
+                Some(wanted),
+                "{said}"
+            );
+            assert_eq!(
+                data["update_widgets"]["returning"][0]["price"].as_f64(),
+                Some(wanted),
+                "{said}"
+            );
+            let data = execute_ok(
+                &state,
+                &pool,
+                &schema,
+                &format!(
+                    "{{ widgets(where: {{name: {{_eq: \"{said}\"}}, price: {{_eq: {price}}}}}) \
+                       {{ price }} }}"
+                ),
+            )
+            .await;
+            assert_eq!(data["widgets"].as_array().map(Vec::len), Some(1), "{said}");
+            let kept: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT price::text FROM {schema}.widgets WHERE name = '{said}'"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(&kept, stored, "{said}");
+        }
+    }
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// What a role is served of the functions beside its tables, as a real
+/// Hasura serves them: the first comparison with one found three ways a role
+/// here was offered more.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_role_is_served_the_functions_the_metadata_gives_it_and_no_others() {
+    let pool = connect().await;
+    let schema = unique_schema_name("fnroles");
+    create_widgets_schema(&pool, &schema).await;
+    pool.execute(AssertSqlSafe(format!(
+        r#"
+        CREATE TABLE {schema}.vault (id int PRIMARY KEY);
+        INSERT INTO {schema}.vault VALUES (1);
+        -- Trusts what it is handed: the server is to hand it the session.
+        CREATE FUNCTION {schema}.mine(claims json) RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$
+            SELECT * FROM {schema}.widgets
+            WHERE id = (claims ->> 'x-hasura-artist-id')::int $$;
+        CREATE FUNCTION {schema}.asked_by(widget_row {schema}.widgets, claims json)
+            RETURNS text LANGUAGE sql STABLE AS $$
+            SELECT claims ->> 'x-hasura-artist-id' $$;
+        -- A relationship that is a function, and asks who is asking.
+        CREATE FUNCTION {schema}.own(widget_row {schema}.widgets, claims json)
+            RETURNS SETOF {schema}.widgets LANGUAGE sql STABLE AS $$
+            SELECT w.* FROM {schema}.widgets w
+            WHERE w.id = widget_row.id
+              AND w.id = (claims ->> 'x-hasura-artist-id')::int $$;
+        -- A function that lives somewhere other than the default schema.
+        DROP SCHEMA IF EXISTS {schema}_far CASCADE;
+        CREATE SCHEMA {schema}_far;
+        CREATE FUNCTION {schema}_far.every() RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+        -- A function that can be called with nothing.
+        CREATE FUNCTION {schema}.cheap(under numeric DEFAULT 100000)
+            RETURNS SETOF {schema}.widgets LANGUAGE sql STABLE AS $$
+            SELECT * FROM {schema}.widgets WHERE price < under $$;
+        -- A function that writes.
+        CREATE FUNCTION {schema}.restock() RETURNS SETOF {schema}.widgets
+            LANGUAGE sql VOLATILE AS $$
+            UPDATE {schema}.widgets SET stock = stock + 1 WHERE id = 1 RETURNING * $$;
+        CREATE FUNCTION {schema}.never_tracked() RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+        CREATE FUNCTION {schema}.vault_widgets(vault_row {schema}.vault)
+            RETURNS SETOF {schema}.widgets
+            LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.widgets $$;
+        "#
+    )))
+    .await
+    .expect("create functions failed");
+
+    let names = format!(
+        r#"{{
+          "tables": {{
+            "{schema}.widgets": {{"permissions": {{"listener": {{
+                "select": {{"columns": "*", "filter": {{}}, "allow_aggregations": true,
+                            "computed_fields": ["asked_by"]}},
+                "insert": {{"columns": "*", "check": {{}}, "set": {{"stock": 7}}}}}}}}}},
+            "{schema}.vault": {{"computed_fields": {{"vault_widgets": "vault_widgets"}}}}
+          }},
+          "functions": {{"{schema}.mine": {{"session_argument": "claims"}},
+                        "{schema}.asked_by": {{"session_argument": "claims"}},
+                        "{schema}.own": {{"session_argument": "claims"}},
+                        "{schema}.restock": {{"roles": ["listener"]}},
+                        "{schema}.cheap": {{}},
+                        "{schema}_far.every": {{}}}}
+        }}"#
+    );
+    let schemas = vec![schema.to_string(), format!("{schema}_far")];
+    let cache = SchemaCache::load(&pool, &schemas).await.expect("load");
+    let mut config = SchemaConfig::default();
+    config.exposed_schemas = schemas;
+    config.names = postrust_graphql::names::NameOverrides::parse(&names).expect("names");
+    config.tracked_only = true;
+    let state = Arc::new(GraphQLState::new(pool.clone(), Arc::new(cache), config).expect("schema"));
+
+    // The session argument is the server's: the caller is who the session
+    // says (`artist_id` 1), and has nowhere to say otherwise.
+    let data = execute_as(&state, &pool, &schema, "{ mine { id } }").await;
+    assert_eq!(ids_of(&data, "mine"), vec![1]);
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        r#"{ mine(args: {claims: "{\"x-hasura-artist-id\": \"2\"}"}) { id } }"#,
+    )
+    .await;
+    assert!(refused.contains("args"), "{refused}");
+
+    // The same of a computed field's function: filled, and not offered.
+    let data = execute_as(&state, &pool, &schema, "{ widgets(limit: 1) { asked_by } }").await;
+    assert_eq!(data["widgets"][0]["asked_by"], "1");
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        r#"{ widgets { asked_by(args: {claims: "{}"}) } }"#,
+    )
+    .await;
+    assert!(refused.contains("args"), "{refused}");
+
+    // A function the metadata does not name is not a field because the role
+    // can read what it returns.
+    let refused = execute_as_err(&state, &pool, &schema, "{ never_tracked { id } }").await;
+    assert!(refused.contains("never_tracked"), "{refused}");
+    // Nor is the computed field of a table the role cannot read, with a row
+    // the client writes out for itself.
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        r#"{ vault_widgets(args: {vault_row: "(1)"}) { id } }"#,
+    )
+    .await;
+    assert!(refused.contains("vault_widgets"), "{refused}");
+
+    // A function's aggregate, in an order: its rows are read under an
+    // alias, and were ordered by a table that was not in the statement.
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ mine_aggregate(order_by: {id: desc}, limit: 1) { aggregate { count } nodes { id } } }",
+    )
+    .await;
+    assert_eq!(data["mine_aggregate"]["aggregate"]["count"], 1);
+    assert_eq!(data["mine_aggregate"]["nodes"][0]["id"], 1);
+
+    // A relationship that is a function is handed the session wherever it is
+    // read, and a `where`, an aggregate in one and an ordering read it too.
+    for asked in [
+        "{ widgets(where: {own: {}}) { id } }",
+        "{ widgets(where: {own_aggregate: {count: {predicate: {_gt: 0}}}}) { id } }",
+    ] {
+        let data = execute_as(&state, &pool, &schema, asked).await;
+        assert_eq!(ids_of(&data, "widgets"), vec![1], "{asked}");
+    }
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ widgets(order_by: [{own_aggregate: {count: desc}}, {id: asc}], limit: 1) { id } }",
+    )
+    .await;
+    assert_eq!(ids_of(&data, "widgets"), vec![1]);
+
+    // A function outside the default schema is named after its schema, as a
+    // table there is.
+    let field = format!("{schema}_far_every");
+    let data = execute_as(&state, &pool, &schema, &format!("{{ {field} {{ id }} }}")).await;
+    assert!(!ids_of(&data, &field).is_empty());
+    let refused = execute_as_err(&state, &pool, &schema, "{ every { id } }").await;
+    assert!(refused.contains("every"), "{refused}");
+
+    // A function whose every argument has a default is called without
+    // `args`, and with them.
+    let data = execute_as(&state, &pool, &schema, "{ cheap { id } }").await;
+    assert!(!ids_of(&data, "cheap").is_empty());
+    let data = execute_as(&state, &pool, &schema, "{ cheap(args: {under: 0}) { id } }").await;
+    assert!(ids_of(&data, "cheap").is_empty());
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ cheap_aggregate { aggregate { count } } }",
+    )
+    .await;
+    assert!(data["cheap_aggregate"]["aggregate"]["count"].as_i64() > Some(0));
+
+    // A column the permission fills in is not one the role is asked for:
+    // offered, what was sent for it was dropped without a word.
+    let written = r#"name: "n", category: "c", price: 1"#;
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        &format!("mutation {{ insert_widgets_one(object: {{{written}}}) {{ stock }} }}"),
+    )
+    .await;
+    assert_eq!(data["insert_widgets_one"]["stock"], 7);
+    // Nor is a relationship that is a function somewhere to insert a row.
+    for refused_field in ["stock: 1", "own: {data: []}"] {
+        let refused = execute_as_err(
+            &state,
+            &pool,
+            &schema,
+            &format!(
+                "mutation {{ insert_widgets_one(object: {{{written}, {refused_field}}}) {{ id }} }}"
+            ),
+        )
+        .await;
+        let field = refused_field.split(':').next().expect("a name");
+        assert!(refused.contains(field), "{refused}");
+    }
+
+    // A function that writes is called by the mutation that names it and has
+    // no aggregate beside it, which would be a second way to call it.
+    let data = execute_as(&state, &pool, &schema, "mutation { restock { id } }").await;
+    assert_eq!(ids_of(&data, "restock"), vec![1]);
+    let refused = execute_as_err(
+        &state,
+        &pool,
+        &schema,
+        "mutation { restock_aggregate { aggregate { count } } }",
+    )
+    .await;
+    assert!(refused.contains("restock_aggregate"), "{refused}");
+
+    // To an administrator too, the tracked function and no other.
+    let served = state.schema.sdl();
+    assert!(served.contains("mine("), "{served}");
+    assert!(!served.contains("never_tracked"), "{served}");
+    assert!(!served.contains("claims"), "{served}");
+
+    drop_schema(&pool, &format!("{schema}_far")).await;
+    drop_schema(&pool, &schema).await;
+}
+
+/// A value that is more than text is compared as what it is. A `uuid` key
+/// read back after a write and a document compared with a document each
+/// went over as text and met `uuid = text` and `jsonb = text`, neither of
+/// which PostgreSQL has; the first rolled the write back.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_key_and_a_document_are_compared_as_their_own_types() {
+    let pool = connect().await;
+    let schema = unique_schema_name("typed");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.notes (
+             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+             body text NOT NULL, meta jsonb, tags text[])"
+    )))
+    .await
+    .expect("create failed");
+    // A renamed column is one of the things that has written rows read again.
+    let names =
+        format!(r#"{{"tables": {{"{schema}.notes": {{"columns": {{"body": "content"}}}}}}}}"#);
+    let state = build_federated_state_with_names(&pool, &schema, &names).await;
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        r#"mutation { insert_notes_one(object: {content: "b", meta: {kind: "b"},
+             tags: ["x", "y"]}) { id content } }"#,
+    )
+    .await;
+    assert_eq!(data["insert_notes_one"]["content"], "b");
+    // Nothing to write is nothing written, and not an error.
+    let nothing = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "mutation { insert_notes(objects: []) { affected_rows returning { id } } }",
+    )
+    .await;
+    assert_eq!(nothing["insert_notes"]["affected_rows"], 0);
+    assert_eq!(nothing["insert_notes"]["returning"], serde_json::json!([]));
+    let id = data["insert_notes_one"]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        &format!(
+            r#"mutation {{ update_notes(where: {{id: {{_eq: "{id}"}}}}, _set: {{content: "c"}})
+                 {{ returning {{ id content }} }} }}"#
+        ),
+    )
+    .await;
+    assert_eq!(data["update_notes"]["returning"][0]["content"], "c");
+
+    for filter in [
+        r#"meta: {_eq: {kind: "b"}}"#,
+        r#"meta: {_neq: {kind: "a"}}"#,
+    ] {
+        let data = execute_ok(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ notes(where: {{{filter}}}) {{ content }} }}"),
+        )
+        .await;
+        assert_eq!(data["notes"].as_array().map(Vec::len), Some(1), "{filter}");
+    }
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        r#"{ notes(where: {meta: {_eq: {kind: "a"}}}) { content } }"#,
+    )
+    .await;
+    assert_eq!(data["notes"].as_array().map(Vec::len), Some(0));
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A foreign key promises a row, and a permission may keep that row back.
+/// The relationship was declared non-null on the key's word, so one project
+/// whose owner the role is not shown failed the whole query; Hasura answers
+/// `owner: null`.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_parent_the_role_is_not_shown_is_null_and_the_rest_is_answered() {
+    let pool = connect().await;
+    let schema = unique_schema_name("withheld");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.owner (id int PRIMARY KEY, name text NOT NULL);
+         CREATE TABLE {schema}.project (id int PRIMARY KEY,
+             owner_id int NOT NULL REFERENCES {schema}.owner);
+         INSERT INTO {schema}.owner VALUES (1, 'one'), (2, 'two');
+         INSERT INTO {schema}.project VALUES (10, 1), (20, 2);"
+    )))
+    .await
+    .expect("create failed");
+    let names = format!(
+        r#"{{"tables": {{
+            "{schema}.owner": {{"permissions": {{"listener": {{"select": {{
+                "columns": "*", "filter": {{"id": {{"_eq": "X-Hasura-Artist-Id"}}}}}}}}}}}},
+            "{schema}.project": {{"permissions": {{"listener": {{"select": {{
+                "columns": "*", "filter": {{}}}}}}}}}}
+        }}}}"#
+    );
+    let state = build_federated_state_with_names(&pool, &schema, &names).await;
+
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ project(order_by: {id: asc}) { id owner { name } } }",
+    )
+    .await;
+    assert_eq!(
+        data["project"],
+        serde_json::json!([
+            {"id": 10, "owner": {"name": "one"}},
+            {"id": 20, "owner": null},
+        ])
+    );
+    // Where nothing can keep it back, the key's promise stands.
+    assert!(
+        state.schema.sdl().contains("owner: owner!"),
+        "{}",
+        state.schema.sdl()
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// `distinct_on` is an argument of an aggregate and was not read by it: the
+/// widgets were counted where the categories were asked for.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_aggregate_counts_the_distinct_rows_it_was_asked_for() {
+    let pool = connect().await;
+    let schema = unique_schema_name("distinctagg");
+    create_widgets_schema(&pool, &schema).await;
+    let state = build_state(&pool, &schema, None, false).await;
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ widgets_aggregate(distinct_on: category, order_by: [{category: asc}, {price: desc}]) \
+           { aggregate { count max { price } } nodes { name } } \
+           all: widgets_aggregate { aggregate { count } } }",
+    )
+    .await;
+    assert_eq!(data["widgets_aggregate"]["aggregate"]["count"], 2);
+    assert_eq!(data["all"]["aggregate"]["count"], 4);
+    // The dearest of each category: charlie of the books, delta of the tools.
+    assert_eq!(
+        data["widgets_aggregate"]["nodes"],
+        serde_json::json!([{"name": "charlie"}, {"name": "delta"}])
+    );
+    assert_eq!(
+        data["widgets_aggregate"]["aggregate"]["max"]["price"].as_f64(),
+        Some(40.75)
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// What a value is written as is what Hasura reads it as.
+///
+/// A `numeric` keeps every digit, where it went through a double on the way
+/// in and again on the way out. Text is read as the type of where it was
+/// written -- an array as PostgreSQL writes one, a number in a variable --
+/// and text that is not that type is PostgreSQL's refusal, a
+/// `data-exception`. A null for a column that takes none is refused before
+/// the database is asked.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_written_value_is_read_as_hasura_reads_it() {
+    let pool = connect().await;
+    let schema = unique_schema_name("written");
+    pool.execute(AssertSqlSafe(format!(
+        r#"DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.thing (id int PRIMARY KEY, title text NOT NULL,
+             amount numeric, nums int[], meta jsonb);
+         INSERT INTO {schema}.thing VALUES (1, 'a', NULL, NULL, '{{"k": 1}}');"#
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    // As the server does it: the document is prepared, then run, and a
+    // refusal is the code and the words Hasura's envelope would carry.
+    let ask = |query: &'static str, variables: serde_json::Value| {
+        let (state, pool, schema) = (state.clone(), pool.clone(), schema.clone());
+        async move {
+            let coded = |error: &async_graphql::ServerError| {
+                let body =
+                    postrust_graphql::hasura::envelope(async_graphql::Response::from_errors(vec![
+                        error.clone(),
+                    ]));
+                let code = body["errors"][0]["extensions"]["code"]
+                    .as_str()
+                    .unwrap_or("");
+                (code.to_string(), error.message.clone())
+            };
+            let request =
+                Request::new(query).variables(async_graphql::Variables::from_json(variables));
+            let request =
+                match postrust_graphql::hasura::prepare(Some(&state.schema), request, None) {
+                    Ok(request) => request,
+                    Err((_, errors)) => return Err(coded(&errors[0])),
+                };
+            let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+                .await
+                .expect("failed to load schema cache");
+            let auth = AuthResult {
+                role: TEST_ROLE.to_string(),
+                claims: HashMap::new(),
+            };
+            let write: postrust_graphql::context::SharedWrite = Default::default();
+            let context =
+                GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth)
+                    .with_write(std::sync::Arc::clone(&write));
+            let response = state
+                .schema
+                .execute(request.data(context).data(pool.clone()))
+                .await;
+            if let Some(tx) = write.lock().await.take() {
+                match response.errors.is_empty() {
+                    true => tx.commit().await.expect("commit"),
+                    false => tx.rollback().await.expect("rollback"),
+                }
+            }
+            match response.errors.first() {
+                Some(error) => Err(coded(error)),
+                // As text, which is where the digits either are or are not.
+                None => Ok(serde_json::to_string(&response.data).expect("json")),
+            }
+        }
+    };
+    let none = serde_json::Value::Null;
+
+    // Every digit, written as a number or as text, in the document or not.
+    for (query, variables) in [
+        (
+            "mutation { update_thing(where: {id: {_eq: 1}},
+                 _set: {amount: 12345678901234567890.123456789}) { returning { amount } } }",
+            none.clone(),
+        ),
+        (
+            r#"mutation { update_thing(where: {id: {_eq: 1}},
+                 _set: {amount: "12345678901234567890.123456789"}) { returning { amount } } }"#,
+            none.clone(),
+        ),
+        (
+            "mutation ($amount: numeric) { update_thing(where: {id: {_eq: 1}},
+                 _set: {amount: $amount}) { returning { amount } } }",
+            serde_json::from_str(r#"{"amount": 12345678901234567890.123456789}"#).unwrap(),
+        ),
+    ] {
+        pool.execute(AssertSqlSafe(format!(
+            "UPDATE {schema}.thing SET amount = NULL"
+        )))
+        .await
+        .expect("reset");
+        let answer = ask(query, variables).await.expect(query);
+        assert_eq!(
+            answer, r#"{"update_thing":{"returning":[{"amount":12345678901234567890.123456789}]}}"#,
+            "{query}"
+        );
+    }
+
+    // An array as PostgreSQL writes one, and text that is not one.
+    let answer = ask(
+        r#"mutation { insert_thing_one(object: {id: 2, title: "b", nums: "{5,6}"}) { nums } }"#,
+        none.clone(),
+    )
+    .await;
+    assert_eq!(
+        answer.as_deref(),
+        Ok(r#"{"insert_thing_one":{"nums":[5,6]}}"#)
+    );
+    let answer = ask(
+        "mutation ($row: thing_insert_input!) { insert_thing_one(object: $row) { nums } }",
+        serde_json::json!({"row": {"id": 3, "title": "c", "nums": "{7, 8}"}}),
+    )
+    .await;
+    assert_eq!(
+        answer.as_deref(),
+        Ok(r#"{"insert_thing_one":{"nums":[7,8]}}"#)
+    );
+    let answer = ask(
+        r#"{ thing(where: {nums: {_contains: "{5}"}}) { id } }"#,
+        none.clone(),
+    )
+    .await;
+    assert_eq!(answer.as_deref(), Ok(r#"{"thing":[{"id":2}]}"#));
+
+    // Text read as the number it spells, wherever it was written.
+    for (query, variables) in [
+        (r#"{ thing(where: {id: {_eq: "1"}}) { id } }"#, none.clone()),
+        (r#"{ thing(where: {id: {_in: "1"}}) { id } }"#, none.clone()),
+        (
+            "query ($id: Int!) { thing(where: {id: {_eq: $id}}) { id } }",
+            serde_json::json!({"id": "1"}),
+        ),
+        (
+            "query ($where: thing_bool_exp) { thing(where: $where) { id } }",
+            serde_json::json!({"where": {"id": {"_in": ["1"]}}}),
+        ),
+    ] {
+        let answer = ask(query, variables).await;
+        assert_eq!(answer.as_deref(), Ok(r#"{"thing":[{"id":1}]}"#), "{query}");
+    }
+
+    // And what PostgreSQL would have refused, in its words and Hasura's code.
+    for (query, variables, code, words) in [
+        (
+            r#"{ thing(where: {id: {_eq: "one"}}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            r#"invalid input syntax for type integer: "one""#,
+        ),
+        (
+            "query ($id: Int!) { thing_by_pk(id: $id) { id } }",
+            serde_json::json!({"id": "x"}),
+            "data-exception",
+            r#"invalid input syntax for type integer: "x""#,
+        ),
+        (
+            r#"mutation { insert_thing_one(object: {id: 9, title: "z", nums: "5"}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            r#"malformed array literal: "5""#,
+        ),
+        (
+            r#"mutation { insert_thing_one(object: {id: 9, title: "z", nums: "{5,x}"}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            r#"invalid input syntax for type integer: "x""#,
+        ),
+        (
+            r#"{ thing(where: {meta: {_in: [{k: 1}]}}) { id } }"#,
+            none.clone(),
+            "data-exception",
+            "invalid input syntax for type json",
+        ),
+        (
+            r#"{ thing(offset: "x") { id } }"#,
+            none.clone(),
+            "validation-failed",
+            "expected a 32-bit integer, or a 64-bit integer represented as a string \
+             for type 'Int', but found a string",
+        ),
+        // A null for a column that takes none, written or left unsaid.
+        (
+            "mutation { insert_thing_one(object: {id: 9, title: null}) { id } }",
+            none.clone(),
+            "validation-failed",
+            "unexpected null value for type 'String'",
+        ),
+        (
+            "mutation ($title: String) { update_thing(where: {id: {_eq: 1}},
+                 _set: {title: $title}) { affected_rows } }",
+            none.clone(),
+            "validation-failed",
+            "unexpected null value for type 'String'",
+        ),
+    ] {
+        let answer = ask(query, variables).await;
+        assert_eq!(
+            answer,
+            Err((code.to_string(), words.to_string())),
+            "{query}"
+        );
+    }
+
+    // A null where the column takes one is still written.
+    let answer = ask(
+        "mutation { update_thing(where: {id: {_eq: 2}}, _set: {nums: null}) { affected_rows } }",
+        none,
+    )
+    .await;
+    assert_eq!(
+        answer.as_deref(),
+        Ok(r#"{"update_thing":{"affected_rows":1}}"#)
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// An array column is compared with an array.
+///
+/// It was given its element's comparisons: no `_contains`, and an `_eq` that
+/// took one element where PostgreSQL compares with an array.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_array_column_is_compared_with_an_array() {
+    let pool = connect().await;
+    let schema = unique_schema_name("arraycmp");
+    pool.execute(AssertSqlSafe(format!(
+        r#"DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.item (id int PRIMARY KEY, tags text[], nums int[],
+             ids uuid[], amounts numeric[]);
+         INSERT INTO {schema}.item VALUES
+             (1, '{{red,blue}}', '{{1,2}}', '{{00000000-0000-0000-0000-000000000001}}', '{{1.5}}'),
+             (2, '{{red}}', '{{1}}', '{{}}', '{{2}}'),
+             (3, '{{}}', '{{3,4}}', NULL, NULL),
+             (4, NULL, NULL, NULL, NULL),
+             (5, '{{"b c","q\"q","x,y",NULL}}', '{{2,1}}', NULL, NULL);"#
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    for (condition, ids) in [
+        (r#"{tags: {_contains: ["red"]}}"#, vec![1, 2]),
+        (r#"{tags: {_contains: ["red", "blue"]}}"#, vec![1]),
+        (r#"{tags: {_contains: []}}"#, vec![1, 2, 3, 5]),
+        (r#"{tags: {_contained_in: ["red", "blue"]}}"#, vec![1, 2, 3]),
+        (r#"{tags: {_eq: ["red", "blue"]}}"#, vec![1]),
+        (r#"{tags: {_eq: ["blue", "red"]}}"#, vec![]),
+        (r#"{tags: {_eq: []}}"#, vec![3]),
+        (r#"{tags: {_neq: ["red"]}}"#, vec![1, 3, 5]),
+        (r#"{tags: {_in: [["red"], []]}}"#, vec![2, 3]),
+        (r#"{tags: {_nin: [["red"], []]}}"#, vec![1, 5]),
+        (r#"{tags: {_in: []}}"#, vec![]),
+        (r#"{tags: {_is_null: true}}"#, vec![4]),
+        // What an element is made of is not what an array is written with.
+        (r#"{tags: {_contains: ["b c", "q\"q", "x,y"]}}"#, vec![5]),
+        // Text where a list goes is PostgreSQL's own text for an array, as
+        // it is where one is written.
+        (r#"{tags: {_contains: "{blue}"}}"#, vec![1]),
+        (r#"{nums: {_contains: [1]}}"#, vec![1, 2, 5]),
+        (r#"{nums: {_eq: [1, 2]}}"#, vec![1]),
+        (r#"{nums: {_gt: [1, 2]}}"#, vec![3, 5]),
+        (r#"{nums: {_lte: [1, 2]}}"#, vec![1, 2]),
+        (r#"{nums: {_in: [[1], [3, 4]]}}"#, vec![2, 3]),
+        (
+            r#"{ids: {_contains: ["00000000-0000-0000-0000-000000000001"]}}"#,
+            vec![1],
+        ),
+        (r#"{amounts: {_contains: [1.5]}}"#, vec![1]),
+        (r#"{amounts: {_eq: [2]}}"#, vec![2]),
+        (
+            r#"{_and: [{tags: {_contains: ["red"]}}, {_not: {nums: {_contains: [2]}}}]}"#,
+            vec![2],
+        ),
+    ] {
+        let data = execute_ok(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ item(where: {condition}, order_by: {{id: asc}}) {{ id }} }}"),
+        )
+        .await;
+        let found: Vec<i64> = data["item"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["id"].as_i64().expect("id"))
+            .collect();
+        assert_eq!(found, ids, "{condition}");
+    }
+
+    // By a variable, declared as the list it is.
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    let auth = AuthResult {
+        role: TEST_ROLE.to_string(),
+        claims: HashMap::new(),
+    };
+    let context = GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth);
+    let request = Request::new(
+        "query ($tags: [String!], $any: [[Int!]!]) {
+             item(where: {tags: {_contains: $tags}, nums: {_in: $any}}, order_by: {id: asc}) { id } }",
+    )
+    .variables(async_graphql::Variables::from_json(
+        serde_json::json!({"tags": ["red"], "any": [[1], [1, 2]]}),
+    ))
+    .data(context)
+    .data(pool.clone());
+    let response = state.schema.execute(request).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.into_json().expect("json")["item"],
+        serde_json::json!([{"id": 1}, {"id": 2}])
+    );
+
+    // And what an array cannot be asked is refused before the database is.
+    for condition in [
+        r#"{tags: {_like: "r%"}}"#,
+        r#"{nums: {_eq: ["one"]}}"#,
+        r#"{tags: {_contains: [null]}}"#,
+        r#"{tags: {_in: ["red"]}}"#,
+    ] {
+        execute_err(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ item(where: {condition}) {{ id }} }}"),
+        )
+        .await;
+    }
+}
+
+/// What a delete took with it is not listed under the row it deleted.
+///
+/// The rows were read in the statement that deleted them, and a statement
+/// sees the database as it was before it ran: a project deleted with its
+/// owner was still among the owner's projects in `returning`.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn what_a_delete_cascades_to_is_not_in_returning() {
+    let pool = connect().await;
+    let schema = unique_schema_name("delcascade");
+    pool.execute(AssertSqlSafe(format!(
+        r#"DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.owner (id int PRIMARY KEY, name text NOT NULL,
+             tags text[], at timestamptz, doc jsonb, raw bytea, score numeric);
+         CREATE TABLE {schema}.project (id int PRIMARY KEY,
+             owner_id int NOT NULL REFERENCES {schema}.owner ON DELETE CASCADE);
+         INSERT INTO {schema}.owner VALUES
+             (1, 'one', '{{a,"b c"}}', '2024-02-03 04:05:06.789+00', '{{"k": [1, 2.50]}}', '\x00ff', 1.50),
+             (2, 'one', '{{a,"b c"}}', '2024-02-03 04:05:06.789+00', '{{"k": [1, 2.50]}}', '\x00ff', 1.50),
+             (3, 'three', NULL, NULL, NULL, NULL, NULL);
+         INSERT INTO {schema}.project VALUES (10, 1), (11, 1), (20, 2), (30, 3);"#
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    let columns = "name tags at doc raw score";
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        &format!(
+            "mutation {{ delete_owner(where: {{id: {{_eq: 1}}}}) {{ affected_rows returning {{
+                 id {columns} projects {{ id }}
+                 projects_aggregate {{ aggregate {{ count }} }} }} }} }}"
+        ),
+    )
+    .await;
+    let nested = &data["delete_owner"];
+    assert_eq!(nested["affected_rows"], 1, "{data}");
+    assert_eq!(nested["returning"][0]["id"], 1, "{data}");
+    assert_eq!(nested["returning"][0]["projects"], serde_json::json!([]));
+    assert_eq!(
+        nested["returning"][0]["projects_aggregate"]["aggregate"]["count"],
+        0
+    );
+
+    // The row itself reads as it does where nothing hangs off it.
+    let plain = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        &format!(
+            "mutation {{ delete_owner(where: {{id: {{_eq: 2}}}}) {{ returning {{ {columns} }} }} }}"
+        ),
+    )
+    .await;
+    let plain = &plain["delete_owner"]["returning"][0];
+    for column in columns.split(' ') {
+        assert_eq!(
+            nested["returning"][0][column].to_string(),
+            plain[column].to_string(),
+            "{column}"
+        );
+    }
+
+    // What a deleted row points at is still there, and still read.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "mutation { delete_project(where: {id: {_eq: 30}}) { returning { id owner { name } } }
+                    none: delete_owner(where: {id: {_eq: 99}}) {
+                        affected_rows returning { id projects { id } } } }",
+    )
+    .await;
+    assert_eq!(
+        data["delete_project"]["returning"],
+        serde_json::json!([{"id": 30, "owner": {"name": "three"}}])
+    );
+    assert_eq!(
+        data["none"],
+        serde_json::json!({"affected_rows": 0, "returning": []})
+    );
+
+    let left: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.project"
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(left, 0);
+}
+
+/// A null where a condition belongs is not "no condition". It was, and no
+/// condition on a delete is every row.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_delete_whose_condition_is_null_deletes_nothing() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nullwhere");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.owner (id int PRIMARY KEY, name text NOT NULL);
+         CREATE TABLE {schema}.project (id int PRIMARY KEY,
+             owner_id int NOT NULL REFERENCES {schema}.owner);
+         INSERT INTO {schema}.owner VALUES (1, 'one'), (2, 'two');
+         INSERT INTO {schema}.project VALUES (10, 1), (20, 2);"
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, false).await;
+
+    // A read whose whole `where` is null is a read with none.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ project(where: null) { id } project_aggregate(where: null) { aggregate { count } } }",
+    )
+    .await;
+    assert_eq!(data["project"].as_array().map(Vec::len), Some(2));
+    assert_eq!(data["project_aggregate"]["aggregate"]["count"], 2);
+
+    // One expression where `_or` takes a list is a list of one.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ project(where: {_or: {id: {_eq: 10}}}) { id } }",
+    )
+    .await;
+    assert_eq!(data["project"], serde_json::json!([{"id": 10}]));
+    // A null compared with is refused in a read too, rather than matching
+    // nothing and not saying why.
+    for condition in [
+        "{id: {_eq: null}}",
+        "{id: null}",
+        "{owner: {name: {_neq: null}}}",
+    ] {
+        let refused = execute_err(
+            &state,
+            &pool,
+            &schema,
+            &format!("{{ project(where: {condition}) {{ id }} }}"),
+        )
+        .await;
+        assert!(refused.contains("null"), "{condition}: {refused}");
+    }
+    let refused = execute_err(
+        &state,
+        &pool,
+        &schema,
+        "query ($id: Int) { project(where: {id: {_eq: $id}}) { id } }",
+    )
+    .await;
+    assert!(refused.contains("null"), "{refused}");
+
+    for condition in [
+        "null",
+        "{id: {_eq: null}}",
+        "{id: null}",
+        "{owner: null}",
+        "{_not: null}",
+        "{_or: [{id: {_eq: 999}}, {owner: null}]}",
+        "{owner: {projects_aggregate: null}}",
+        "{id: {_is_null: null}}",
+    ] {
+        let refused = execute_err(
+            &state,
+            &pool,
+            &schema,
+            &format!("mutation {{ delete_project(where: {condition}) {{ affected_rows }} }}"),
+        )
+        .await;
+        assert!(!refused.is_empty(), "{condition}");
+    }
+    // And a variable nobody set is a null.
+    let refused = execute_err(
+        &state,
+        &pool,
+        &schema,
+        "mutation ($x: owner_bool_exp) { delete_project(where: {owner: $x}) { affected_rows } }",
+    )
+    .await;
+    assert!(!refused.is_empty());
+    let left: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.project"
+    )))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 2);
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A table with no columns is a table PostgreSQL allows and a type GraphQL
+/// does not. It is left out, and the tables beside it are served.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_table_without_columns_is_left_out_and_the_rest_are_served() {
+    let pool = connect().await;
+    let schema = unique_schema_name("nocolumns");
+    create_related_schema(&pool, &schema).await;
+    pool.execute(AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.nothing (); \
+         CREATE TABLE {schema}.emptied (gone int); \
+         ALTER TABLE {schema}.emptied DROP COLUMN gone"
+    )))
+    .await
+    .expect("setup failed");
+
+    let state = build_state(&pool, &schema, None, false).await;
+    let sdl = state.schema.sdl();
+    assert!(
+        !sdl.contains("nothing") && !sdl.contains("emptied"),
+        "{sdl}"
+    );
+    let data = execute_ok(&state, &pool, &schema, "{ authors { name } }").await;
+    assert_eq!(data["authors"].as_array().map(Vec::len), Some(3));
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// One relationship asked for twice, under two aliases, is two readings of
+/// it: each with its own arguments and its own selection. A client compares
+/// "in print" with "out of print" this way, and a fragment-heavy one names the
+/// same relationship in several places with different fields.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_relationship_asked_for_twice_is_read_twice() {
+    let pool = connect().await;
+    let schema = unique_schema_name("reltwice");
+    create_related_schema(&pool, &schema).await;
+
+    let state = build_state(&pool, &schema, None, false).await;
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ authors(order_by: [{id: asc}]) { \
+             name \
+             printed: books(where: {in_print: {_eq: true}}, order_by: [{id: asc}]) { title } \
+             gone: books(where: {in_print: {_eq: false}}) { id in_print } \
+             books(order_by: [{id: desc}]) { id chapters { heading } } \
+           } \
+           books(order_by: [{id: asc}]) { \
+             writer: author { name } \
+             author { id } \
+           } }",
+    )
+    .await;
+
+    assert_eq!(
+        data["authors"][0],
+        serde_json::json!({
+            "name": "ada",
+            "printed": [{"title": "a-one"}],
+            "gone": [{"id": 2, "in_print": false}],
+            "books": [
+                {"id": 2, "chapters": []},
+                {"id": 1, "chapters": [{"heading": "a-one-c1"}, {"heading": "a-one-c2"}]},
+            ],
+        })
+    );
+    assert_eq!(
+        data["books"][2],
+        serde_json::json!({"writer": {"name": "grace"}, "author": {"id": 2}})
+    );
+
+    // Under one key the selections add up, as two fragments naming the same
+    // relationship do; an alias may be the name of a column beside it; and an
+    // aggregate is aliased like the list it counts.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "fragment Titles on authors { books(order_by: [{id: asc}]) { title } } \
+         fragment Chapters on authors { books(order_by: [{id: asc}]) { chapters { heading } } } \
+         { authors(where: {id: {_eq: 1}}) { \
+             ...Titles ...Chapters \
+             called: name \
+             name: books(where: {in_print: {_eq: false}}) { title } \
+             all: books_aggregate { aggregate { count } } \
+             all: books_aggregate { aggregate { max { id } } nodes { id } } \
+             all: books_aggregate { nodes { title } } \
+             printed: books_aggregate(where: {in_print: {_eq: true}}) { \
+               aggregate { count } \
+               nodes { title by: author { name } } \
+             } \
+           } }",
+    )
+    .await;
+    assert_eq!(
+        data["authors"][0],
+        serde_json::json!({
+            "books": [
+                {"title": "a-one", "chapters": [{"heading": "a-one-c1"}, {"heading": "a-one-c2"}]},
+                {"title": "a-two", "chapters": []},
+            ],
+            "called": "ada",
+            "name": [{"title": "a-two"}],
+            "all": {
+                "aggregate": {"count": 2, "max": {"id": 2}},
+                "nodes": [{"id": 1, "title": "a-one"}, {"id": 2, "title": "a-two"}],
+            },
+            "printed": {
+                "aggregate": {"count": 1},
+                "nodes": [{"title": "a-one", "by": {"name": "ada"}}],
+            },
+        })
+    );
+
+    // And in what a write hands back.
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "mutation { update_authors(where: {id: {_eq: 2}}, _set: {name: \"hopper\"}) { \
+           returning { name mine: books { title } books { id } } } }",
+    )
+    .await;
+    assert_eq!(
+        data["update_authors"]["returning"][0],
+        serde_json::json!({"name": "hopper", "mine": [{"title": "g-one"}], "books": [{"id": 3}]})
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// `__typename` inside a relationship is answered by the schema, as it is at
 /// the root. Apollo Client asks for it in every selection set, and a
 /// Federation router asks for it on every entity reference it follows, so a
@@ -2680,6 +3813,275 @@ async fn a_ceiling_bounds_the_page_and_not_the_count() {
     drop_schema(&pool, &schema).await;
 }
 
+/// A function returning one row is a field that is that row or null, and a
+/// function of the query root is one a subscription can be to.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_function_of_one_row_is_a_row_and_a_function_is_subscribed_to() {
+    use futures::StreamExt;
+
+    let pool = connect().await;
+    let schema = unique_schema_name("onerow");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.project (id int PRIMARY KEY, title text NOT NULL, note text);
+         INSERT INTO {schema}.project VALUES (1, 'one', NULL), (2, 'two', 'n');
+         CREATE FUNCTION {schema}.latest() RETURNS {schema}.project LANGUAGE sql STABLE AS $$
+             SELECT * FROM {schema}.project ORDER BY id DESC LIMIT 1 $$;
+         CREATE FUNCTION {schema}.numbered(n int) RETURNS {schema}.project
+             LANGUAGE sql STABLE AS $$ SELECT * FROM {schema}.project WHERE id = n $$;
+         CREATE FUNCTION {schema}.titled(part text) RETURNS SETOF {schema}.project
+             LANGUAGE sql STABLE AS $$
+             SELECT * FROM {schema}.project WHERE title LIKE '%' || part || '%' $$;"
+    )))
+    .await
+    .expect("create failed");
+    let state = build_state(&pool, &schema, None, true).await;
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ latest { id title }
+           one: numbered(args: {n: 1}) { id note }
+           none: numbered(args: {n: 9}) { id }
+           filtered: latest(where: {id: {_eq: 1}}) { id }
+           latest_aggregate { aggregate { count } }
+           gone: numbered_aggregate(args: {n: 9}) { aggregate { count } }
+           query: __type(name: \"query_root\") { fields { name type { kind name } } } }",
+    )
+    .await;
+    assert_eq!(data["latest"], serde_json::json!({"id": 2, "title": "two"}));
+    assert_eq!(data["one"], serde_json::json!({"id": 1, "note": null}));
+    assert_eq!(data["none"], serde_json::Value::Null);
+    assert_eq!(data["filtered"], serde_json::Value::Null);
+    assert_eq!(data["latest_aggregate"]["aggregate"]["count"], 1);
+    assert_eq!(data["gone"]["aggregate"]["count"], 0);
+    let latest = data["query"]["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .find(|field| field["name"] == "latest")
+        .expect("the field");
+    assert_eq!(
+        latest["type"],
+        serde_json::json!({"kind": "OBJECT", "name": "project"})
+    );
+
+    // The subscription root has what the query root has.
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    let ctx = GraphQLContext::new(
+        pool.clone(),
+        SchemaCacheRef::from_static(cache),
+        AuthResult {
+            role: TEST_ROLE.to_string(),
+            claims: HashMap::new(),
+        },
+    );
+    let request =
+        Request::new("subscription { titled(args: {part: \"o\"}, order_by: {id: asc}) { id } }")
+            .data(ctx)
+            .data(pool.clone());
+    let mut stream = state.schema.execute_stream(request);
+    let rows = |response: async_graphql::Response| {
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        serde_json::to_value(&response.data).expect("serialisable")["titled"].clone()
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        .await
+        .expect("the first answer did not arrive")
+        .expect("the stream ended");
+    assert_eq!(rows(first), serde_json::json!([{"id": 1}, {"id": 2}]));
+    pool.execute(AssertSqlSafe(format!(
+        "INSERT INTO {schema}.project VALUES (3, 'four', NULL)"
+    )))
+    .await
+    .expect("insert failed");
+    let next = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        .await
+        .expect("the changed answer did not arrive")
+        .expect("the stream ended");
+    assert_eq!(
+        rows(next),
+        serde_json::json!([{"id": 1}, {"id": 2}, {"id": 3}])
+    );
+    drop(stream);
+
+    let data = execute_ok(
+        &state,
+        &pool,
+        &schema,
+        "{ live: __type(name: \"subscription_root\") { fields { name } } }",
+    )
+    .await;
+    let live: Vec<&str> = data["live"]["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .filter_map(|field| field["name"].as_str())
+        .collect();
+    for name in [
+        "latest",
+        "latest_aggregate",
+        "numbered",
+        "titled",
+        "titled_aggregate",
+    ] {
+        assert!(live.contains(&name), "{name}: {live:?}");
+    }
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// A stream answers with the rows past its cursor, a batch at a time, and a
+/// subscription to a row that is not there answers null and goes on.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_stream_reads_on_from_its_cursor_and_an_absent_row_is_null() {
+    use futures::StreamExt;
+
+    let pool = connect().await;
+    let schema = unique_schema_name("stream");
+    pool.execute(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.event (id int PRIMARY KEY, kind text NOT NULL);
+         INSERT INTO {schema}.event VALUES (1, 'a'), (2, 'b'), (3, 'a');"
+    )))
+    .await
+    .expect("create failed");
+    let schemas = vec![schema.clone()];
+    let cache = SchemaCache::load(&pool, &schemas)
+        .await
+        .expect("failed to load schema cache");
+    let mut config = SchemaConfig::default();
+    config.exposed_schemas = schemas.clone();
+    config.enable_mutations = true;
+    config.enable_subscriptions = true;
+    config.subscription_refresh_seconds = 1;
+    let state = Arc::new(
+        GraphQLState::new(pool.clone(), Arc::new(cache), config)
+            .expect("failed to build GraphQL schema"),
+    );
+    let subscribe = |query: &'static str| {
+        let state = Arc::clone(&state);
+        let pool = pool.clone();
+        let schemas = schemas.clone();
+        async move {
+            let cache = SchemaCache::load(&pool, &schemas)
+                .await
+                .expect("failed to load schema cache");
+            let ctx = GraphQLContext::new(
+                pool.clone(),
+                SchemaCacheRef::from_static(cache),
+                AuthResult {
+                    role: TEST_ROLE.to_string(),
+                    claims: HashMap::new(),
+                },
+            );
+            async_graphql::Executor::execute_stream(
+                &state.schema,
+                Request::new(query).data(ctx).data(pool.clone()),
+                None,
+            )
+        }
+    };
+    async fn next(
+        stream: &mut (impl futures::Stream<Item = async_graphql::Response> + Unpin),
+    ) -> serde_json::Value {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("no answer arrived")
+            .expect("the stream ended");
+        postrust_graphql::hasura::envelope(response)
+    }
+
+    let mut stream = Box::pin(
+        subscribe(
+            "subscription { event_stream(batch_size: 2, cursor: {initial_value: {id: 0}}) { id } }",
+        )
+        .await,
+    );
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 1}, {"id": 2}]}})
+    );
+    // A full batch is followed at once by what is left, and nothing is sent
+    // twice.
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 3}]}})
+    );
+    // A row changed behind the cursor is not news; one past it is.
+    pool.execute(AssertSqlSafe(format!(
+        "UPDATE {schema}.event SET kind = 'z' WHERE id = 1;
+         INSERT INTO {schema}.event VALUES (4, 'a')"
+    )))
+    .await
+    .expect("write failed");
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 4}]}})
+    );
+    drop(stream);
+
+    // Downwards, and narrowed.
+    let mut stream = Box::pin(
+        subscribe(
+            "subscription { event_stream(batch_size: 10, where: {kind: {_eq: \"a\"}},
+                 cursor: [{initial_value: {id: 4}, ordering: DESC}]) { id kind } }",
+        )
+        .await,
+    );
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"event_stream": [{"id": 3, "kind": "a"}]}})
+    );
+    drop(stream);
+
+    for refused in [
+        "subscription { event_stream(batch_size: 0, cursor: {initial_value: {id: 0}}) { id } }",
+        "subscription { event_stream(batch_size: 1, cursor: {initial_value: {id: 0, kind: \"a\"}}) { id } }",
+        "subscription { event_stream(batch_size: 1, cursor: {initial_value: {}}) { id } }",
+        "subscription { event_stream(batch_size: 1, cursor: []) { id } }",
+    ] {
+        let mut stream = Box::pin(subscribe(refused).await);
+        let answer = next(&mut stream).await;
+        assert!(answer.get("errors").is_some(), "{refused}: {answer}");
+    }
+
+    // A row that is not there yet: null now, and the row when it is.
+    let mut stream =
+        Box::pin(subscribe("subscription { soon: event_by_pk(id: 9) { id kind } }").await);
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"soon": null}})
+    );
+    pool.execute(AssertSqlSafe(format!(
+        "INSERT INTO {schema}.event VALUES (9, 'late')"
+    )))
+    .await
+    .expect("insert failed");
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"soon": {"id": 9, "kind": "late"}}})
+    );
+    // And null again once it is gone.
+    pool.execute(AssertSqlSafe(format!(
+        "DELETE FROM {schema}.event WHERE id = 9"
+    )))
+    .await
+    .expect("delete failed");
+    assert_eq!(
+        next(&mut stream).await,
+        serde_json::json!({"data": {"soon": null}})
+    );
+    drop(stream);
+
+    drop_schema(&pool, &schema).await;
+}
+
 /// A live query answers now, and answers again when what it answered stops
 /// being true. This drives the refresh rather than the notifications, because
 /// the test schema carries no trigger -- which is exactly the case the refresh
@@ -3017,9 +4419,10 @@ async fn execute_as_response(
     schema: &str,
     query: &str,
 ) -> async_graphql::Response {
-    let cache = SchemaCache::load(pool, &[schema.to_string()])
-        .await
-        .expect("failed to load schema cache");
+    // The cache the state was built with, as the server hands a request:
+    // it carries what the metadata said of it, which a fresh load does not.
+    let _ = schema;
+    let cache = (*state.schema_cache).clone();
     let mut session = HashMap::new();
     session.insert("artist_id".to_string(), "1".to_string());
     let ctx = GraphQLContext::new(
@@ -3384,4 +4787,251 @@ async fn the_session_reaches_policies_and_functions_through_a_noinherit_authenti
         (authenticator.as_str(), None),
         "the role and the session variables ended with their transactions"
     );
+}
+
+/// A table whose root fields are withheld is read through a relationship, by
+/// its own row filter, and cannot be asked for at a root.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn a_table_without_root_fields_is_read_through_a_relationship() {
+    let pool = connect().await;
+    let schema = unique_schema_name("roots");
+    create_permission_schema(&pool, &schema).await;
+    let names = format!(
+        r#"{{"tables": {{
+            "{schema}.artist": {{
+                "name": "artist",
+                "relationships": {{"track_artist_id_fkey": "tracks"}},
+                "permissions": {{"listener": {{"select": {{"columns": "*", "filter": {{}}}}}}}}
+            }},
+            "{schema}.track": {{
+                "name": "track",
+                "permissions": {{"listener": {{"select": {{
+                    "columns": "*", "filter": {{"min_rank": {{"_lt": 5}}}},
+                    "query_root_fields": [], "subscription_root_fields": []
+                }}}}}}
+            }}
+        }}}}"#
+    );
+    let state = build_state_with_names(&pool, &schema, &names).await;
+
+    let data = execute_as(
+        &state,
+        &pool,
+        &schema,
+        "{ artist(where: {id: {_eq: 1}}) { tracks(order_by: [{id: asc}]) { id } } }",
+    )
+    .await;
+    assert_eq!(
+        data,
+        serde_json::json!({"artist": [{"tracks": [{"id": 1}, {"id": 3}]}]})
+    );
+    for root in ["track { id }", "track_by_pk(id: 1) { id }"] {
+        execute_as_err(&state, &pool, &schema, &format!("{{ {root} }}")).await;
+    }
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// Names for `artist`, `track` and two functions returning tracks, with this
+/// `track` permission for `listener`.
+async fn state_with_track_permission(
+    pool: &PgPool,
+    schema: &str,
+    track: &str,
+) -> Arc<GraphQLState> {
+    pool.execute(AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION {schema}.all_tracks() RETURNS SETOF {schema}.track
+             LANGUAGE sql STABLE AS 'SELECT * FROM {schema}.track';
+         CREATE OR REPLACE FUNCTION {schema}.touch_tracks() RETURNS SETOF {schema}.track
+             LANGUAGE sql VOLATILE AS 'SELECT * FROM {schema}.track';"
+    )))
+    .await
+    .expect("failed to create the functions");
+    let names = format!(
+        r#"{{"tables": {{
+            "{schema}.artist": {{
+                "name": "artist",
+                "relationships": {{"track_artist_id_fkey": "tracks"}},
+                "permissions": {{"listener": {{"select": {{"columns": "*", "filter": {{}}}}}}}}
+            }},
+            "{schema}.track": {{
+                "name": "track",
+                "permissions": {{"listener": {track}}}
+            }}
+        }}, "functions": {{
+            "{schema}.touch_tracks": {{"exposed_as": "mutation", "roles": ["listener"]}}
+        }}}}"#
+    );
+    build_state_with_names(pool, schema, &names).await
+}
+
+/// `allow_aggregations` withholds the count of a table by every route to it,
+/// and granted, each route answers with the rows the permission shows.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_aggregate_withheld_is_withheld_by_every_route() {
+    // Each route, and what it answers for the three tracks of five that the
+    // filter below shows, two of them the first artist's.
+    let routes = [
+        (
+            "{ track_aggregate { aggregate { count } } }",
+            serde_json::json!({"track_aggregate": {"aggregate": {"count": 3}}}),
+        ),
+        (
+            "{ artist_by_pk(id: 1) { tracks_aggregate { aggregate { count } } } }",
+            serde_json::json!(
+                {"artist_by_pk": {"tracks_aggregate": {"aggregate": {"count": 2}}}}
+            ),
+        ),
+        (
+            "{ artist(where: {tracks_aggregate: {count: {predicate: {_eq: 2}}}}) { id } }",
+            serde_json::json!({"artist": [{"id": 1}]}),
+        ),
+        (
+            "{ all_tracks_aggregate { aggregate { count } } }",
+            serde_json::json!({"all_tracks_aggregate": {"aggregate": {"count": 3}}}),
+        ),
+    ];
+    let pool = connect().await;
+    let schema = unique_schema_name("agg");
+    create_permission_schema(&pool, &schema).await;
+
+    let filter = r#""columns": "*", "filter": {"min_rank": {"_lt": 5}}"#;
+    let granted = format!(r#"{{"select": {{{filter}, "allow_aggregations": true}}}}"#);
+    let state = state_with_track_permission(&pool, &schema, &granted).await;
+    for (query, answer) in &routes {
+        assert_eq!(
+            &execute_as(&state, &pool, &schema, query).await,
+            answer,
+            "{query}"
+        );
+    }
+
+    let withheld = format!(r#"{{"select": {{{filter}}}}}"#);
+    let state = state_with_track_permission(&pool, &schema, &withheld).await;
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    for (query, _) in &routes {
+        execute_as_err(&state, &pool, &schema, query).await;
+        // An administrator is answered from the whole schema regardless.
+        let auth = AuthResult {
+            role: TEST_ROLE.to_string(),
+            claims: HashMap::new(),
+        };
+        let admin = GraphQLContext::new(
+            pool.clone(),
+            SchemaCacheRef::from_static(cache.clone()),
+            auth,
+        )
+        .with_identity(Some("admin".to_string()), true);
+        let answer = execute_in(&state, &pool, admin, query).await;
+        assert!(answer.errors.is_empty(), "{query}: {:?}", answer.errors);
+    }
+
+    // The predicate is refused from a variable too, where it is a value and
+    // not part of the document.
+    let request = |state: &Arc<GraphQLState>| {
+        let state = Arc::clone(state);
+        let pool = pool.clone();
+        let schema = schema.clone();
+        async move {
+            let cache = SchemaCache::load(&pool, &[schema])
+                .await
+                .expect("failed to load schema cache");
+            let auth = AuthResult {
+                role: TEST_ROLE.to_string(),
+                claims: HashMap::new(),
+            };
+            let context =
+                GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth)
+                    .with_identity(Some("listener".to_string()), false);
+            let variables = async_graphql::Variables::from_json(serde_json::json!(
+                {"where": {"tracks_aggregate": {"count": {"predicate": {"_eq": 2}}}}}
+            ));
+            let request =
+                Request::new("query ($where: artist_bool_exp) { artist(where: $where) { id } }")
+                    .variables(variables)
+                    .data(context)
+                    .data(pool);
+            let listener = state
+                .schema_for(Some("listener"), false)
+                .expect("the role has a schema");
+            listener.execute(request).await
+        }
+    };
+    let refused = request(&state).await;
+    assert!(!refused.errors.is_empty(), "{:?}", refused.data);
+    let state = state_with_track_permission(&pool, &schema, &granted).await;
+    let answered = request(&state).await;
+    assert!(answered.errors.is_empty(), "{:?}", answered.errors);
+
+    drop_schema(&pool, &schema).await;
+}
+
+/// An upsert by a role that may insert and not update: it may leave the row
+/// that is there alone, and may not overwrite it.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn an_upsert_without_an_update_permission_writes_nothing_over() {
+    let pool = connect().await;
+    let schema = unique_schema_name("upsert");
+    create_permission_schema(&pool, &schema).await;
+    let names = |update: &str| {
+        format!(
+            r#"{{"tables": {{"{schema}.artist": {{"name": "artist", "permissions": {{
+                "listener": {{
+                    "select": {{"columns": "*", "filter": {{}}}},
+                    "insert": {{"columns": "*", "check": {{}}}}{update}
+                }}
+            }}}}}}}}"#
+        )
+    };
+    let upsert = |columns: &str| {
+        format!(
+            "mutation {{ insert_artist(objects: [{{id: 1, rank: 99}}],
+                on_conflict: {{constraint: artist_pkey, update_columns: [{columns}]}})
+                {{ affected_rows }} }}"
+        )
+    };
+
+    let state = build_state_with_names(&pool, &schema, &names("")).await;
+    assert_eq!(
+        execute_as(&state, &pool, &schema, &upsert("")).await,
+        serde_json::json!({"insert_artist": {"affected_rows": 0}})
+    );
+    execute_as_err(&state, &pool, &schema, &upsert("rank")).await;
+    assert_eq!(
+        execute_as_err(&state, &pool, &schema, &upsert("_PLACEHOLDER")).await,
+        "erroneous column name"
+    );
+
+    // Past the role's schema, which has no such column to name, the write is
+    // still refused -- and says which grant is missing.
+    let cache = SchemaCache::load(&pool, std::slice::from_ref(&schema))
+        .await
+        .expect("failed to load schema cache");
+    let auth = AuthResult {
+        role: TEST_ROLE.to_string(),
+        claims: HashMap::new(),
+    };
+    let context = GraphQLContext::new(pool.clone(), SchemaCacheRef::from_static(cache), auth)
+        .with_identity(Some("listener".to_string()), false);
+    let response = execute_in(&state, &pool, context, &upsert("rank")).await;
+    assert_eq!(response.errors.len(), 1, "{:?}", response.data);
+    assert_eq!(
+        response.errors[0].message,
+        "role \"listener\" has no update permission on \"artist\""
+    );
+
+    // With the permission, the same upsert overwrites.
+    let updating = r#", "update": {"columns": ["rank"], "filter": {}}"#;
+    let state = build_state_with_names(&pool, &schema, &names(updating)).await;
+    assert_eq!(
+        execute_as(&state, &pool, &schema, &upsert("rank")).await,
+        serde_json::json!({"insert_artist": {"affected_rows": 1}})
+    );
+
+    drop_schema(&pool, &schema).await;
 }

@@ -69,12 +69,17 @@ pub struct GraphQLState {
     /// One schema for every such role rather than one each: they are all the
     /// same schema, since what they were granted is the same nothing.
     pub ungranted_schema: Option<Schema>,
+    /// The schemas of database roles that may do less than the ones above
+    /// say. See [`GraphQLState::schema_for_caller`].
+    granted_schemas: crate::grants::GrantedSchemas,
     /// Schema configuration
     pub config: SchemaConfig,
     /// Subscription fields
     pub subscription_fields: Vec<SubField>,
     /// Notification broker for subscriptions
     pub broker: Arc<RwLock<Option<NotifyBroker>>>,
+    /// The pool to listen on, where it is not `pool`.
+    listen_pool: Option<PgPool>,
 }
 
 /// async-graphql's dynamic resolver requires every union value to carry a
@@ -118,6 +123,43 @@ impl Extension for NullableFederationEntity {
                 Ok(Some(Value::Null))
             }
             result => result,
+        }
+    }
+}
+
+/// Answers `null` for a subscription to one row that is not there.
+///
+/// See where a live query is read: the absence is noted on the request's
+/// context, and the response the library made of it -- an error -- is
+/// replaced by the answer it stands for. This is the hook around a whole
+/// response, run once for each, and not the one around every field.
+struct AbsentRow;
+
+impl ExtensionFactory for AbsentRow {
+    fn create(&self) -> Arc<dyn Extension> {
+        Arc::new(Self)
+    }
+}
+
+#[async_graphql::async_trait::async_trait]
+impl Extension for AbsentRow {
+    async fn execute(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        operation_name: Option<&str>,
+        next: async_graphql::extensions::NextExecute<'_>,
+    ) -> async_graphql::Response {
+        let response = next.run(ctx, operation_name).await;
+        let absent = ctx
+            .data_opt::<GraphQLContext>()
+            .and_then(|gql_ctx| gql_ctx.absent_row.lock().ok()?.take());
+        match absent {
+            Some(key) => {
+                let mut data = async_graphql::indexmap::IndexMap::new();
+                data.insert(async_graphql::Name::new(key), Value::Null);
+                async_graphql::Response::new(Value::Object(data))
+            }
+            None => response,
         }
     }
 }
@@ -166,20 +208,31 @@ fn build_role_schemas(
             ));
             let mut role_config = config.clone();
             role_config.role = Some(role.to_string());
+            // The resolvers read the document again when they run, so what is
+            // a backend's alone is taken out of the copy this schema carries
+            // and not only out of its fields: an insert that overwrites on
+            // conflict asks the update permission, with no update field in
+            // sight.
+            if !backend {
+                role_config.names = config.names.without_backend_only(role);
+            }
 
             let generated = build_schema(&view, &role_config);
-            // Subscriptions are left to the unrestricted schema for now: a live
-            // query is one this server answers from notifications rather than from
-            // the query root, so restricting it is a different piece of work from
-            // restricting a read.
+            // A live query mirrors this role's own query root and re-reads
+            // through the same resolvers, so the permissions that narrow a
+            // query narrow every answer of a subscription too.
+            let subscription_fields = role_config
+                .enable_subscriptions
+                .then(|| generate_subscription_fields(&view, &generated));
             let built = build_dynamic_schema(
                 &generated,
                 &view,
-                None,
+                subscription_fields.as_deref(),
                 role_config.max_rows,
                 Arc::new(role_config.names.clone()),
                 role_config.subscription_refresh(),
                 Some(role),
+                &role_config.extensions.0,
             );
 
             match built {
@@ -193,8 +246,8 @@ fn build_role_schemas(
                 // path already reads as a refusal: it fails closed, loudly, and
                 // alone.
                 Err(e) => tracing::error!(
-                    "GraphQL schema for role \"{}\" could not be built, \
-                 so that role is refused: {}",
+                    "GraphQL schema for role \"{}\" could not be built, so that role \
+                     is answered from the schema of a role with nothing granted: {}",
                     role,
                     e
                 ),
@@ -239,6 +292,8 @@ fn build_ungranted_schema(
         Arc::new(role_config.names.clone()),
         role_config.subscription_refresh(),
         Some(NOBODY),
+        // Nothing: a role nobody named was granted nothing, by anyone.
+        &[],
     )
     .map_err(|e| {
         tracing::error!(
@@ -249,6 +304,18 @@ fn build_ungranted_schema(
     .ok()
 }
 
+/// The cache the unrestricted schema is built from: all of it, or only the
+/// tables the document names where the configuration asks for that.
+fn unrestricted_view<'a>(
+    cache: &'a SchemaCache,
+    config: &SchemaConfig,
+) -> std::borrow::Cow<'a, SchemaCache> {
+    match config.tracked_only {
+        true => std::borrow::Cow::Owned(crate::role::tracked(cache, &config.names)),
+        false => std::borrow::Cow::Borrowed(cache),
+    }
+}
+
 impl GraphQLState {
     /// Create new GraphQL state from schema cache.
     pub fn new(
@@ -256,15 +323,18 @@ impl GraphQLState {
         schema_cache: Arc<SchemaCache>,
         config: SchemaConfig,
     ) -> Result<Self, GraphQLError> {
-        let generated_schema = build_schema(&schema_cache, &config);
+        let schema_cache = with_something_in_every_table(schema_cache);
+        let schema_cache = crate::schema::with_session_arguments(schema_cache, &config.names);
+        let unrestricted = unrestricted_view(&schema_cache, &config);
+        let generated_schema = build_schema(&unrestricted, &config);
         let subscription_fields = if config.enable_subscriptions {
-            generate_subscription_fields(&schema_cache, &generated_schema)
+            generate_subscription_fields(&unrestricted, &generated_schema)
         } else {
             Vec::new()
         };
         let schema = build_dynamic_schema(
             &generated_schema,
-            &schema_cache,
+            &unrestricted,
             if config.enable_subscriptions {
                 Some(subscription_fields.as_slice())
             } else {
@@ -274,8 +344,10 @@ impl GraphQLState {
             Arc::new(config.names.clone()),
             config.subscription_refresh(),
             None,
+            &config.extensions.0,
         )?;
 
+        crate::grants::warn_of_ungrantable(&schema_cache, &config.names);
         let role_schemas = build_role_schemas(&schema_cache, &config)?;
         let ungranted_schema = build_ungranted_schema(&schema_cache, &config);
 
@@ -286,10 +358,135 @@ impl GraphQLState {
             schema,
             role_schemas,
             ungranted_schema,
+            granted_schemas: Default::default(),
             config,
             subscription_fields,
             broker: Arc::new(RwLock::new(None)),
+            listen_pool: None,
         })
+    }
+
+    /// Listen for notifications on `pool` rather than the one queries use,
+    /// holding at most one connection of it.
+    ///
+    /// For a server whose queries go through a pooler in transaction mode,
+    /// where a `LISTEN` hears nothing. Call it before
+    /// [`init_subscriptions`](Self::init_subscriptions).
+    pub fn listen_on(mut self, pool: PgPool) -> Self {
+        self.listen_pool = Some(pool);
+        self
+    }
+
+    /// Which schema answers for a caller speaking as `role`, whose requests
+    /// run as the database role `database_role`.
+    ///
+    /// [`schema_for`](Self::schema_for), narrowed to what PostgreSQL lets that
+    /// role do: a column it has no SELECT on is not in its types, one it may
+    /// not write is not in its inputs, and a table it may do nothing with is
+    /// not there. The queries such a schema makes list the columns the role
+    /// has, where the others read rows whole -- which a role granted some of a
+    /// table's columns may not do.
+    ///
+    /// Not for an administrator, who is answered from the schema that has
+    /// everything whichever role it runs as, and is refused by the database
+    /// where that role may not.
+    ///
+    /// Built on the first request that needs it and kept, one for each
+    /// distinct set of grants: every role the connection can become is too
+    /// many to build at start-up, and most are the same or need none, being
+    /// short of nothing.
+    pub fn schema_for_caller(
+        &self,
+        role: Option<&str>,
+        database_role: &str,
+        backend: bool,
+    ) -> Option<Schema> {
+        let served = self.schema_for(role, backend)?;
+        if role == Some(postrust_auth::hasura::ADMIN_ROLE) {
+            return Some(served.clone());
+        }
+        let documented = self.config.names.has_permissions();
+        // A role the document grants nothing has nothing to narrow.
+        if documented
+            && !role.is_some_and(|role| self.role_schemas.contains_key(&(role.to_string(), false)))
+        {
+            return Some(served.clone());
+        }
+        let Some(grants) = self
+            .granted_schemas
+            .grants(&self.schema_cache, database_role)
+        else {
+            return Some(served.clone());
+        };
+        // Without a document a Hasura role decides nothing, and is a name the
+        // caller chose: not one to keep a schema under.
+        let role = role.filter(|_| documented);
+        // The flag matters only where it hides something; see
+        // `build_role_schemas`.
+        let backend = backend
+            && role.is_some_and(|role| crate::role::has_backend_only(&self.config.names, role));
+        let build = |grants| self.build_granted_schema(role, database_role, backend, grants);
+        self.granted_schemas.schema(role, backend, grants, build)
+    }
+
+    /// Build the schema of one role as a database role may use it. `None`, and
+    /// an error logged, where it cannot be: the caller is then refused rather
+    /// than answered from a schema that says more.
+    fn build_granted_schema(
+        &self,
+        role: Option<&str>,
+        database_role: &str,
+        backend: bool,
+        grants: Arc<crate::grants::DatabaseGrants>,
+    ) -> Option<Schema> {
+        let mut config = self.config.clone();
+        config.role = role.map(str::to_string);
+        config.names.database = Some(grants);
+        if let Some(role) = role {
+            crate::grants::warn_of_shortfall(
+                &self.schema_cache,
+                &config.names,
+                role,
+                database_role,
+            );
+        }
+        let tracked = match role {
+            Some(_) => std::borrow::Cow::Borrowed(self.schema_cache.as_ref()),
+            None => unrestricted_view(&self.schema_cache, &config),
+        };
+        let mut view = crate::grants::cache_for_database(&tracked, &config.names);
+        if let Some(role) = role {
+            view = crate::role::cache_for_role(&view, &config.names, role, backend);
+            // See `build_role_schemas`.
+            if !backend {
+                config.names = config.names.without_backend_only(role);
+            }
+        }
+        let generated = build_schema(&view, &config);
+        let subscription_fields = config
+            .enable_subscriptions
+            .then(|| generate_subscription_fields(&view, &generated));
+        build_dynamic_schema(
+            &generated,
+            &view,
+            subscription_fields.as_deref(),
+            config.max_rows,
+            Arc::new(config.names.clone()),
+            config.subscription_refresh(),
+            role,
+            &config.extensions.0,
+        )
+        .map_err(|e| {
+            tracing::error!(
+                "the GraphQL schema of the database role \"{}\"{} could not be built, so its \
+                 requests are refused: {}",
+                database_role,
+                role.map(|role| format!(" as \"{role}\""))
+                    .unwrap_or_default(),
+                e
+            )
+        })
+        .ok()
     }
 
     /// Which schema answers for a caller speaking as this role.
@@ -330,17 +527,19 @@ impl GraphQLState {
     /// Rebuild the schema (e.g., after schema cache refresh).
     #[allow(clippy::needless_update)]
     pub fn rebuild(&mut self) -> Result<(), GraphQLError> {
+        self.granted_schemas = Default::default();
         self.role_schemas = build_role_schemas(&self.schema_cache, &self.config)?;
         self.ungranted_schema = build_ungranted_schema(&self.schema_cache, &self.config);
-        self.generated_schema = build_schema(&self.schema_cache, &self.config);
+        let unrestricted = unrestricted_view(&self.schema_cache, &self.config);
+        self.generated_schema = build_schema(&unrestricted, &self.config);
         self.subscription_fields = if self.config.enable_subscriptions {
-            generate_subscription_fields(&self.schema_cache, &self.generated_schema)
+            generate_subscription_fields(&unrestricted, &self.generated_schema)
         } else {
             Vec::new()
         };
         self.schema = build_dynamic_schema(
             &self.generated_schema,
-            &self.schema_cache,
+            &unrestricted,
             if self.config.enable_subscriptions {
                 Some(self.subscription_fields.as_slice())
             } else {
@@ -350,6 +549,7 @@ impl GraphQLState {
             Arc::new(self.config.names.clone()),
             self.config.subscription_refresh(),
             None,
+            &self.config.extensions.0,
         )?;
         Ok(())
     }
@@ -362,7 +562,10 @@ impl GraphQLState {
             return Ok(());
         }
 
-        let broker = NotifyBroker::new(self.pool.clone());
+        let broker = match &self.listen_pool {
+            Some(pool) => NotifyBroker::with_one_connection(pool.clone()),
+            None => NotifyBroker::new(self.pool.clone()),
+        };
 
         // Collect all channels to listen on
         let channels: Vec<String> = self
@@ -435,12 +638,22 @@ pub async fn graphql_handler(
     ctx: GraphQLContext,
     req: GraphQLRequest,
 ) -> GraphQLResponse {
+    // The caller's own schema, by both of its roles. Where none could be built
+    // there is nothing to answer it from.
+    let role = ctx.hasura_role.as_deref();
+    let Some(schema) = state.schema_for_caller(role, ctx.role(), false) else {
+        return async_graphql::Response::from_errors(vec![async_graphql::ServerError::new(
+            "there is no schema for this role",
+            None,
+        )])
+        .into();
+    };
     let request = req
         .into_inner()
         .data(ctx)
         .data(state.pool.clone())
         .data(Arc::clone(&state.broker));
-    state.schema.execute(request).await.into()
+    schema.execute(request).await.into()
 }
 
 /// Handle GraphQL WebSocket subscription upgrade.
@@ -452,7 +665,7 @@ pub async fn graphql_handler(
 /// the operations it runs. `postrust-server` serves its WebSocket routes with
 /// its own handler, which settles the identity from `connection_init` exactly
 /// as an HTTP request's is settled; an embedder needing the same must insert a
-/// [`GraphQLContext`](crate::context::GraphQLContext) per operation itself.
+/// [`GraphQLContext`] per operation itself.
 pub async fn graphql_ws_handler(
     State(state): State<Arc<GraphQLState>>,
     protocol: async_graphql_axum::GraphQLProtocol,
@@ -507,6 +720,55 @@ fn table_column_for<'a>(
     column_for(names, &table.schema, &table.name, field)
 }
 
+/// A table's columns, less any the database does not let this schema's role
+/// read. The cache a resolver holds is everybody's, so whatever reads "every
+/// column" of one asks here which those are.
+fn readable_columns<'a>(
+    table: &'a postrust_core::schema_cache::Table,
+    names: &'a crate::names::NameOverrides,
+) -> impl Iterator<Item = &'a postrust_core::schema_cache::Column> {
+    table.columns.values().filter(|column| {
+        names.database_allows(
+            &table.schema,
+            &table.name,
+            crate::role::Verb::Select,
+            &column.name,
+        )
+    })
+}
+
+/// The row a write answers with, as JSON: [`row_json`] of the written row, or
+/// of the columns of it that may be read, since `RETURNING` reads what it
+/// names as a query does. Where that is none, the row is still counted.
+fn written_row_json(
+    names: &crate::names::NameOverrides,
+    schema_name: &str,
+    table_name: &str,
+    row: &str,
+    column_types: &HashMap<String, String>,
+) -> String {
+    let Some(listed) = names.listed_columns(schema_name, table_name) else {
+        return row_json(row, column_types);
+    };
+    if listed.is_empty() {
+        return "'{}'::json".to_string();
+    }
+    let columns: Vec<String> = listed
+        .iter()
+        .map(|column| format!("{}.{}", row, postrust_sql::escape_ident(column)))
+        .collect();
+    let types = column_types
+        .iter()
+        .filter(|(column, _)| listed.contains(*column))
+        .map(|(column, pg_type)| (column.clone(), pg_type.clone()))
+        .collect();
+    format!(
+        "(SELECT {} FROM (SELECT {}) AS pgrst_written)",
+        row_json("pgrst_written", &types),
+        columns.join(", ")
+    )
+}
+
 /// The select list that renames a table's columns to the fields they are
 /// exposed as, or `None` where nothing is renamed.
 ///
@@ -522,9 +784,7 @@ fn rename_projection(
     if !names.renames_columns(&table.schema, &table.name) {
         return None;
     }
-    let parts: Vec<String> = table
-        .columns
-        .values()
+    let parts: Vec<String> = readable_columns(table, names)
         .map(|column| {
             let exposed = names
                 .column(&table.schema, &table.name, &column.name)
@@ -552,9 +812,7 @@ fn exposed_column_types(
     table: &postrust_core::schema_cache::Table,
     names: &crate::names::NameOverrides,
 ) -> HashMap<String, String> {
-    table
-        .columns
-        .values()
+    readable_columns(table, names)
         .map(|column| {
             let exposed = names
                 .column(&table.schema, &table.name, &column.name)
@@ -584,7 +842,289 @@ fn leaf_scalar_name(graphql_type: &crate::types::GraphQLType) -> String {
     }
 }
 
+/// What makes an extension's [`rows_field`](crate::extension::SchemaExtender::rows_field):
+/// a field of the table's row type, answered by the table's own list reader
+/// with one more condition on it.
+fn rows_lookup(
+    generated: &GeneratedSchema,
+    max_rows: Option<i64>,
+    names: Arc<crate::names::NameOverrides>,
+    role: Option<&str>,
+) -> crate::extension::RowsLookup {
+    use crate::extension::Rows;
+
+    /// What is known of one table that has rows to give in this schema.
+    struct Readable {
+        spec: Arc<QueryFieldSpec>,
+        /// The row type, and the name its argument types are made from.
+        row_type: String,
+        local_type_name: String,
+        /// The columns this schema lets be read, each with a type a value
+        /// can be cast to to be compared with it.
+        readable: HashMap<String, String>,
+        /// What answers an aggregate of the rows, where this schema has the
+        /// types of one: a role is given leave to aggregate apart from its
+        /// leave to read.
+        aggregate: Option<Arc<AggregateSpec>>,
+    }
+
+    let relationships = Arc::new(generated.relationship_fields.clone());
+    let mut tables: HashMap<(String, String), Readable> = HashMap::new();
+    for field in &generated.query_fields {
+        // The list field is the one read; a table with no row type for this
+        // role has none worth the name.
+        if field.is_by_pk || !field.rows {
+            continue;
+        }
+        let Some(object) = generated.object_types.values().find(|object| {
+            !object.fields.is_empty()
+                && object.table.schema == field.schema_name
+                && object.table.name == field.table_name
+        }) else {
+            continue;
+        };
+        let mut readable = HashMap::new();
+        for column in object.table.columns.keys() {
+            let exposed = names
+                .column(&field.schema_name, &field.table_name, column)
+                .unwrap_or(column);
+            if object.fields.iter().any(|f| f.name == exposed) {
+                let castable = object
+                    .table
+                    .get_column(column)
+                    .map(|column| column.nominal_type.clone())
+                    .unwrap_or_else(|| "text".to_string());
+                readable.insert(column.to_string(), castable);
+            }
+        }
+        let spec = Arc::new(QueryFieldSpec {
+            schema_name: field.schema_name.clone(),
+            table_name: field.table_name.clone(),
+            type_name: field.type_name.clone(),
+            is_by_pk: false,
+            pk_columns: field.pk_columns.clone(),
+            max_rows,
+            relationships: Arc::clone(&relationships),
+            names: Arc::clone(&names),
+            call: None,
+        });
+        tables.insert(
+            (field.schema_name.clone(), field.table_name.clone()),
+            Readable {
+                spec,
+                row_type: field
+                    .return_type
+                    .trim_matches(|c| c == '[' || c == ']' || c == '!')
+                    .to_string(),
+                local_type_name: field.local_type_name.clone(),
+                readable,
+                aggregate: field.aggregates.then(|| {
+                    Arc::new(AggregateSpec {
+                        schema_name: field.schema_name.clone(),
+                        table_name: field.table_name.clone(),
+                        type_name: field.type_name.clone(),
+                        max_rows,
+                        relationships: Arc::clone(&relationships),
+                        names: Arc::clone(&names),
+                        call: None,
+                    })
+                }),
+            },
+        );
+    }
+    let unrestricted = role.is_none() && !names.is_granted();
+
+    Arc::new(move |schema, table, name, rows, columns, key| {
+        let Some(found) = tables.get(&(schema.to_string(), table.to_string())) else {
+            // Only the unrestricted schema can tell a table nobody may read
+            // from one that is not there; it is always built.
+            return match unrestricted {
+                true => Err(format!(
+                    "the field \"{name}\" reads \"{schema}.{table}\", which this schema has no \
+                     rows of"
+                )),
+                false => Ok(None),
+            };
+        };
+        if columns.is_empty() {
+            return Err(format!(
+                "the field \"{name}\" joins \"{schema}.{table}\" on no column, which is every row"
+            ));
+        }
+        let mut on = Vec::with_capacity(columns.len());
+        for column in columns {
+            match found.readable.get(column) {
+                Some(castable) => on.push((column.clone(), castable.clone())),
+                // A role's view of a table has no column the role may not
+                // read, so only the unrestricted schema can call one missing.
+                None if unrestricted => {
+                    return Err(format!(
+                        "the field \"{name}\" joins \"{schema}.{table}\" on \"{column}\", which \
+                         it has no such column to read"
+                    ));
+                }
+                None => return Ok(None),
+            }
+        }
+
+        let on = Arc::new(on);
+        // What tells this field from every other, for those that wait
+        // together to be of one query.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let many = rows == Rows::Many;
+        // Withheld by absence, as the table's own aggregate root is.
+        let aggregate = match (rows, &found.aggregate) {
+            (Rows::Aggregate, None) => return Ok(None),
+            (Rows::Aggregate, Some(aggregate)) => Some(Arc::clone(aggregate)),
+            _ => None,
+        };
+        let ty = match (&aggregate, many) {
+            (Some(_), _) => TypeRef::named(crate::schema::aggregate::aggregate_type_name(
+                &found.local_type_name,
+            )),
+            (None, true) => TypeRef::named_nn_list_nn(&found.row_type),
+            (None, false) => TypeRef::named(&found.row_type),
+        };
+        let with_arguments = many || aggregate.is_some();
+        let spec = Arc::clone(&found.spec);
+        let field = Field::new(name, ty, move |ctx| {
+            let (spec, key, on) = (Arc::clone(&spec), Arc::clone(&key), Arc::clone(&on));
+            let aggregate = aggregate.clone();
+            FieldFuture::new(async move {
+                let nothing = || match many {
+                    true => Some(FieldValue::list(Vec::<FieldValue>::new())),
+                    false => None,
+                };
+                let values = key(&ctx).map_err(async_graphql::Error::new)?;
+                let Some(values) = values else {
+                    return Ok(nothing());
+                };
+                // A null equals nothing, in SQL and in Hasura's joins; and a
+                // key of the wrong length is a mistake that must not become
+                // a wider question than was meant.
+                if values.len() != on.len() {
+                    return Err(async_graphql::Error::new(format!(
+                        "a join on {} columns was given {} values",
+                        on.len(),
+                        values.len()
+                    )));
+                }
+                if values.iter().any(serde_json::Value::is_null) {
+                    return Ok(nothing());
+                }
+                // Refused here, for this object alone: in the query it would
+                // be read as something other than one value.
+                if values
+                    .iter()
+                    .any(|value| value.is_array() || value.is_object())
+                {
+                    return Err(async_graphql::Error::new(
+                        "a join was given a list or an object where one value belongs",
+                    ));
+                }
+
+                // With every other object this selection is resolved on: one
+                // query for them all. See `crate::joined`.
+                let gql_ctx = ctx.data::<GraphQLContext>()?;
+                let at = ctx.ctx.item.pos;
+                let joined = gql_ctx.joins.join((id, at.line, at.column), values);
+                let keys = joined.closed.await;
+                let read = joined
+                    .rows
+                    .get_or_init(|| async {
+                        let mut all = Vec::with_capacity(keys.len());
+                        // In parts, so that no one statement is without end.
+                        for part in keys.chunks(JOINED_AT_ONCE) {
+                            let join = Joined {
+                                on: on.as_slice(),
+                                keys: part,
+                                one: !many,
+                            };
+                            match &aggregate {
+                                None => all.extend(
+                                    query_rows_joined(&ctx, &spec, Some(join), None).await?.1,
+                                ),
+                                // Kept as the one thing each key has.
+                                Some(aggregate) => {
+                                    for value in
+                                        aggregate_values(&ctx, aggregate, Some(join)).await?
+                                    {
+                                        all.push(vec![value.into_json().map_err(|e| {
+                                            async_graphql::Error::new(e.to_string())
+                                        })?]);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Arc::new(all))
+                    })
+                    .await;
+                let rows = match read {
+                    Ok(rows) => rows.get(joined.at).cloned().unwrap_or_default(),
+                    Err(e) => return Err(e.clone()),
+                };
+                if aggregate.is_some() {
+                    return Ok(rows
+                        .into_iter()
+                        .next()
+                        .map(|value| FieldValue::value(json_to_value(value))));
+                }
+                Ok(rows_as_field_value(rows, !many))
+            })
+        });
+        Ok(Some(match with_arguments {
+            true => with_row_arguments(field, &found.local_type_name),
+            false => field,
+        }))
+    })
+}
+
+/// The root fields and the type names a built schema has, read from its SDL.
+fn taken_names(schema: &Schema, federation: bool) -> Result<crate::extension::Taken, GraphQLError> {
+    use async_graphql::parser::types::{TypeKind, TypeSystemDefinition};
+
+    let (query_root, mutation_root, subscription_root) = match federation {
+        true => ("Query", "Mutation", "Subscription"),
+        false => ("query_root", "mutation_root", "subscription_root"),
+    };
+    let document = async_graphql::parser::parse_schema(schema.sdl())
+        .map_err(|e| GraphQLError::SchemaError(format!("the schema's own SDL: {e}")))?;
+    let mut taken = crate::extension::Taken {
+        query: HashSet::new(),
+        mutation: HashSet::new(),
+        subscription: HashSet::new(),
+        types: HashSet::new(),
+    };
+    for definition in document.definitions {
+        let TypeSystemDefinition::Type(definition) = definition else {
+            continue;
+        };
+        let definition = definition.node;
+        let name = definition.name.node.to_string();
+        if let TypeKind::Object(object) = &definition.kind {
+            let fields = object.fields.iter().map(|f| f.node.name.node.to_string());
+            if name == query_root {
+                taken.query.extend(fields);
+            } else if name == mutation_root {
+                taken.mutation.extend(fields);
+            } else if name == subscription_root {
+                taken.subscription.extend(fields);
+            }
+        }
+        taken.types.insert(name);
+    }
+    // Built in, so not in the SDL, and not anybody's to register again.
+    for scalar in ["Int", "Float", "String", "Boolean", "ID"] {
+        taken.types.insert(scalar.to_string());
+    }
+    Ok(taken)
+}
+
 /// Build the dynamic async-graphql schema from our generated schema.
+// One more argument than clippy likes: each is a different thing the schema is
+// made from, and a struct for one call shape would only move the list.
+#[allow(clippy::too_many_arguments)]
 fn build_dynamic_schema(
     generated: &GeneratedSchema,
     _schema_cache: &SchemaCache,
@@ -597,7 +1137,57 @@ fn build_dynamic_schema(
     // columns may be read -- Hasura grants the two separately, and a role that
     // may set a column it cannot read is ordinary rather than exotic.
     role: Option<&str>,
+    // Root fields from outside the database, for this role. Empty for the
+    // schema of a role nobody named: see `crate::extension`.
+    extensions: &[Arc<dyn crate::extension::SchemaExtension>],
 ) -> Result<Schema, GraphQLError> {
+    // What the schema has before anything is added to it, so that nothing
+    // added can take the name of something there. Read from the schema as it
+    // is built without extensions rather than worked out beside it: the names
+    // of the roots come from a dozen places, and a second list of them would
+    // be wrong the day one is added. It costs building the schema twice, at
+    // start-up and on a reload, and only where there are extensions.
+    let extra = if extensions.is_empty() {
+        crate::extension::SchemaExtender::default()
+    } else {
+        let plain = build_dynamic_schema(
+            generated,
+            _schema_cache,
+            subscription_fields,
+            max_rows,
+            Arc::clone(&names),
+            subscription_refresh,
+            role,
+            &[],
+        )?;
+        let taken = taken_names(&plain, generated.enable_federation)?;
+        let rows = rows_lookup(generated, max_rows, Arc::clone(&names), role);
+        crate::extension::gather(extensions, crate::extension::Scope { role }, taken, rows)
+            .map_err(GraphQLError::SchemaGeneration)?
+    };
+    let (extra_query, extra_mutation, extra_subscription, extra_types, mut extra_tables) =
+        extra.into_parts();
+    // A field for a table this schema has no type for. Where the schema is a
+    // role's, that is a role that cannot read the table, and it does not get
+    // the field. Where it is the unrestricted one, nobody could ever be
+    // answered it, which is a mistake in how the field was declared.
+    let unrestricted = role.is_none() && !names.is_granted();
+    if unrestricted {
+        if let Some(field) = extra_tables.iter().find(|field| {
+            !generated.object_types.values().any(|obj| {
+                !obj.fields.is_empty()
+                    && obj.table.schema == field.schema
+                    && obj.table.name == field.table
+            })
+        }) {
+            return Err(GraphQLError::SchemaGeneration(format!(
+                "extension \"{}\" adds the field \"{}\" to \"{}.{}\", which this schema has no \
+                 type for",
+                field.owner, field.name, field.schema, field.table
+            )));
+        }
+    }
+
     // Create object types for each table
     let mut object_types: HashMap<String, Object> = HashMap::new();
 
@@ -614,27 +1204,95 @@ fn build_dynamic_schema(
             .get(type_name)
             .map(|r| r.as_slice())
             .unwrap_or(&[]);
+        // The fields extensions add to this table's rows, for this role.
+        let mut added: Vec<(String, String, Field)> = Vec::new();
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut extra_tables)
+            .into_iter()
+            .partition(|field| obj.table.schema == field.schema && obj.table.name == field.table);
+        extra_tables = others;
+        for field in mine {
+            let mut exposed = Vec::with_capacity(field.requires.len());
+            let mut readable = true;
+            for column in &field.requires {
+                // A role's schema is built from the tables as that role sees
+                // them, where a column it may not read is simply absent. Only
+                // the unrestricted schema can tell that from a column that
+                // does not exist, and it is always built.
+                if obj.table.get_column(column).is_none() && !unrestricted {
+                    readable = false;
+                    continue;
+                }
+                if obj.table.get_column(column).is_none() {
+                    return Err(GraphQLError::SchemaGeneration(format!(
+                        "extension \"{}\" adds the field \"{}\" to \"{}.{}\", which has no \
+                         column \"{}\" for it to be answered from",
+                        field.owner, field.name, field.schema, field.table, column
+                    )));
+                }
+                let name = names
+                    .column(&field.schema, &field.table, column)
+                    .unwrap_or(column);
+                // A column this role may not read: the field is a function of
+                // it, so the role does not get the field.
+                readable &= obj.fields.iter().any(|f| f.name == name);
+                exposed.push((column.clone(), async_graphql::Name::new(name)));
+            }
+            if readable {
+                added.push((
+                    field.owner.clone(),
+                    field.name.clone(),
+                    field.into_field(exposed),
+                ));
+            }
+        }
+        // A foreign key promises a row and a permission may keep it back:
+        // a project whose owner this role is not shown has no owner to give
+        // it. Declared non-null, that one absence failed the whole query
+        // ("non-null types require a return value"), where Hasura answers
+        // `owner: null`.
+        let may_be_withheld = |rel: &RelationshipField| {
+            let Some(role) = role else { return false };
+            let target = rel.relationship.foreign_table();
+            names
+                .permissions(&target.schema, &target.name, role)
+                .and_then(|granted| granted.select.as_ref())
+                .is_some_and(|select| match &select.filter {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::Object(filter) => !filter.is_empty(),
+                    _ => true,
+                })
+        };
         let table_obj = create_object_type(
             obj,
             relationships,
             generated.federation_entities.get(type_name),
-        );
+            added,
+            &may_be_withheld,
+        )
+        .map_err(GraphQLError::SchemaGeneration)?;
         object_types.insert(type_name.clone(), table_obj);
     }
 
-    // Aggregate types: every readable table gets them, because every table has
-    // a count even when it has nothing to sum -- and so does a table a role may
-    // count and not read, which is the whole of what such a role was granted.
+    // Aggregate types: every table this schema may aggregate gets them,
+    // because every table has a count even when it has nothing to sum -- and
+    // so does a table a role may count and not read, which is the whole of
+    // what such a role was granted. One whose rows are readable needs them
+    // even with its own aggregate root withheld, since relationships and
+    // functions name them too; one with no rows is reached by nothing else.
+    //
     // Read from the roots that were generated rather than worked out again,
     // for the reason the write inputs are: two answers to one question drift.
+    // A table that may not be aggregated gets none, readable or not.
     let countable: HashSet<&str> = generated
         .query_fields
         .iter()
-        .filter(|field| field.aggregates && !field.is_by_pk)
+        .filter(|field| {
+            field.aggregates && !field.is_by_pk && (field.rows || field.aggregate_exposed.any())
+        })
         .map(|field| field.type_name.as_str())
         .collect();
     for (type_name, obj) in &generated.object_types {
-        if obj.fields.is_empty() && !countable.contains(type_name.as_str()) {
+        if !countable.contains(type_name.as_str()) {
             continue;
         }
         for aggregate_type in create_aggregate_types(&obj.local_name, obj) {
@@ -756,6 +1414,18 @@ fn build_dynamic_schema(
         None
     };
 
+    // What the extensions add, already checked against what is there.
+    let query = extra_query
+        .into_iter()
+        .fold(query, |query, field| query.field(field));
+    let mutation = match (mutation, extra_mutation.is_empty()) {
+        (mutation, true) => mutation,
+        (mutation, false) => Some(extra_mutation.into_iter().fold(
+            mutation.unwrap_or_else(|| Object::new(mutation_root)),
+            |mutation, field| mutation.field(field),
+        )),
+    };
+
     // Create subscription type if enabled
     let subscription = subscription_fields.map(|_| {
         create_subscription_type(
@@ -765,6 +1435,7 @@ fn build_dynamic_schema(
             Arc::clone(&relationships),
             Arc::clone(&names),
             subscription_refresh,
+            extra_subscription,
         )
     });
 
@@ -790,6 +1461,18 @@ fn build_dynamic_schema(
         });
     }
 
+    // What the stream fields of the subscription root name.
+    if subscription.is_some() {
+        builder = builder.extension(AbsentRow);
+        let (inputs, ordering) = stream_inputs(generated, names.as_ref());
+        for input in inputs {
+            builder = builder.register(input);
+        }
+        if let Some(ordering) = ordering {
+            builder = builder.register(ordering);
+        }
+    }
+
     // Register all object types
     for (_, obj) in object_types {
         builder = builder.register(obj);
@@ -797,6 +1480,9 @@ fn build_dynamic_schema(
 
     // Register query type
     builder = builder.register(query);
+    for ty in extra_types {
+        builder = builder.register(ty);
+    }
 
     // Register mutation type if present
     if let Some(mutation) = mutation {
@@ -1018,6 +1704,15 @@ fn build_dynamic_schema(
                 if !insertable_types.contains(relationship.target_type.as_str()) {
                     continue;
                 }
+                // A relationship that is a function has no key to write the
+                // new row under: what was inserted through one was inserted
+                // attached to nothing.
+                if matches!(
+                    relationship.relationship,
+                    postrust_core::schema_cache::Relationship::Computed { .. }
+                ) {
+                    continue;
+                }
                 if !taken.insert(relationship.name.as_str()) {
                     continue;
                 }
@@ -1070,13 +1765,18 @@ fn build_dynamic_schema(
             let mut any_numeric = false;
             let mut any_jsonb = false;
             for field in &update_fields {
-                if matches!(&field.graphql_type, crate::types::GraphQLType::Json) {
-                    any_jsonb = true;
-                }
                 set = set.field(InputValue::new(
                     &field.name,
                     write_type_ref(&field.graphql_type),
                 ));
+                // Every operator but `_set` works from the value that is there,
+                // and so reads the column it writes.
+                if !reads_what_it_writes(&names, table, field) {
+                    continue;
+                }
+                if matches!(&field.graphql_type, crate::types::GraphQLType::Json) {
+                    any_jsonb = true;
+                }
                 // Only a number can be added to, and a list of them is not a
                 // number: `_inc` takes the scalar or nothing.
                 if crate::schema::aggregate::is_incrementable(&field.graphql_type) {
@@ -1141,7 +1841,9 @@ fn build_dynamic_schema(
                                 local_type_name, operator
                             ));
                     for field in &update_fields {
-                        if !matches!(&field.graphql_type, crate::types::GraphQLType::Json) {
+                        if !matches!(&field.graphql_type, crate::types::GraphQLType::Json)
+                            || !reads_what_it_writes(&names, table, field)
+                        {
                             continue;
                         }
                         input = input.field(InputValue::new(&field.name, item()));
@@ -1229,13 +1931,14 @@ fn build_dynamic_schema(
 
     // What a predicate over a related set may ask. Registered only for the
     // tables something points at with a to-many relationship, which is the
-    // only place the field naming them exists.
+    // only place the field naming them exists -- and which the role may
+    // aggregate, since without that the field is not there either.
     {
         use crate::input::bool_exp as be;
         let mut targets: BTreeMap<&str, &str> = BTreeMap::new();
         for relationships in generated.relationship_fields.values() {
             for relationship in relationships {
-                if relationship.is_list {
+                if relationship.is_list && relationship.aggregates {
                     targets.insert(
                         relationship.target_local_name.as_str(),
                         relationship.target_type.as_str(),
@@ -1329,7 +2032,10 @@ fn build_dynamic_schema(
         // overwrite, so a role that may set a column without seeing it may
         // name it here. Where no update permission narrows them these are the
         // table's own columns, which is what the enum listed before.
-        let updatable_columns = write_fields(object, &names, role, crate::role::Verb::Update);
+        let mut updatable_columns = write_fields(object, &names, role, crate::role::Verb::Update);
+        // What it writes is `EXCLUDED`'s, the row that was not inserted, and
+        // PostgreSQL counts reading a column of that as reading the table's.
+        updatable_columns.retain(|field| reads_what_it_writes(&names, &object.table, field));
         if object.table.unique_constraints.is_empty() {
             continue;
         }
@@ -1350,7 +2056,7 @@ fn build_dynamic_schema(
         for field in &updatable_columns {
             updatable = updatable.item(EnumItem::new(&field.name));
         }
-        // An update permission granting no column leaves the enum with no
+        // No update permission, or one granting no column, leaves the enum with no
         // members, which is not a legal type -- and dropping the enum would
         // drop `on_conflict` with it, so an insert that names one would fail
         // to build rather than be refused. Hasura's answer is a member that
@@ -1608,6 +2314,59 @@ fn agg_select_column(base_name: &str) -> String {
     crate::input::order_by::select_column_type_name(base_name)
 }
 
+/// The cache without the tables that have no columns.
+///
+/// `CREATE TABLE t ()` is a table, and a GraphQL object or input has to have
+/// a field: its types could not be built, and that took every other table's
+/// API down with it. Taken out here, of the cache as the database has it,
+/// and not where types are made: a role's view of a table it may count and
+/// not read has no columns either, and that one is served.
+fn with_something_in_every_table(cache: Arc<SchemaCache>) -> Arc<SchemaCache> {
+    if cache.tables.values().all(|table| !table.columns.is_empty()) {
+        return cache;
+    }
+    let mut kept = (*cache).clone();
+    kept.tables.retain(|_, table| {
+        let has_columns = !table.columns.is_empty();
+        if !has_columns {
+            tracing::warn!(
+                "GraphQL: {}.{} has no columns, which no GraphQL type can say; it is left out",
+                table.schema,
+                table.name
+            );
+        }
+        has_columns
+    });
+    Arc::new(kept)
+}
+
+/// The key a relationship's rows are kept under in their parent's row.
+///
+/// A relationship can be asked for more than once in one selection, each
+/// time under another alias and with its own arguments and fields:
+/// `printed: books(where: ..)` beside `gone: books(where: ..)`. Each is a
+/// reading of its own, so each has a key of its own. The alias alone would
+/// not do, since `name: author { .. }` may sit beside a column called `name`,
+/// which is kept under the column's name whatever it is aliased to; a colon
+/// is in no GraphQL name.
+fn embed_key(name: &str, alias: Option<&str>) -> String {
+    match alias {
+        Some(alias) if alias != name => format!("{name}:{alias}"),
+        _ => name.to_string(),
+    }
+}
+
+/// The field an [`embed_key`] is a reading of.
+fn embed_field(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(name, _)| name)
+}
+
+/// The key of the field being resolved.
+fn own_embed_key(ctx: &ResolverContext<'_>) -> String {
+    let field = ctx.ctx.field();
+    embed_key(field.name(), field.alias())
+}
+
 /// One key of the parent object, as a value.
 fn child_value(ctx: &ResolverContext<'_>, key: &str) -> Option<Value> {
     match ctx.parent_value.as_value() {
@@ -1625,6 +2384,11 @@ fn child_of<'a>(ctx: &ResolverContext<'_>, key: &str) -> Option<FieldValue<'a>> 
         None | Some(Value::Null) => None,
         Some(value) => Some(FieldValue::value(value)),
     }
+}
+
+/// A permission that could not be applied, said as the grant it was asked of.
+fn refused(fault: &crate::role::Fault, verb: crate::role::Verb) -> async_graphql::Error {
+    coded_error(fault.code(), fault.for_verb(verb))
 }
 
 /// An error carrying the code Hasura would give it.
@@ -1672,7 +2436,14 @@ fn database_error(error: sqlx::Error) -> async_graphql::Error {
         // be a difference rather than a match.
         _ => "",
     };
-    let error = async_graphql::Error::new(format!("{}{}", described, db.message()));
+    // Marked as the database's own, for `code_for`: an error with no code
+    // and no place in the answer is otherwise taken for a document refused
+    // before anything ran, and `operator does not exist` is not that.
+    let error = async_graphql::Error {
+        message: format!("{}{}", described, db.message()),
+        source: Some(Arc::new(crate::hasura::FromDatabase)),
+        extensions: None,
+    };
     // And the code, where the SQLSTATE says which one. Only the codes Hasura's
     // corpus pins are set: everything else is left for `code_for` to classify,
     // which is a guess from the message text and says so. Replacing that guess
@@ -1720,7 +2491,14 @@ fn create_object_type(
     obj: &TableObjectType,
     relationships: &[RelationshipField],
     federation_entity: Option<&FederationEntity>,
-) -> Object {
+    // Fields extensions add, as (extension, name, field). One that takes the
+    // name of anything else on the type is an error: unlike a relationship,
+    // nothing derived it, so there is no sensible loser to leave out.
+    added: Vec<(String, String, Field)>,
+    // Whether the row at the end of a relationship may be one this schema's
+    // role is not shown.
+    may_be_withheld: &dyn Fn(&RelationshipField) -> bool,
+) -> Result<Object, String> {
     let mut object = Object::new(&obj.name);
     let entity_is_shared = federation_entity.is_some_and(|entity| entity.shared);
     if let Some(entity) = federation_entity {
@@ -1856,10 +2634,9 @@ fn create_object_type(
             );
             continue;
         }
-        let field_name = rel.name.clone();
         let field_type = if rel.is_list {
             TypeRef::named_nn_list_nn(&rel.target_type)
-        } else if always_present(rel, &obj.table) {
+        } else if always_present(rel, &obj.table) && !may_be_withheld(rel) {
             TypeRef::named_nn(&rel.target_type)
         } else {
             TypeRef::named(&rel.target_type)
@@ -1867,10 +2644,9 @@ fn create_object_type(
 
         let is_list = rel.is_list;
         let mut gql_field = Field::new(&rel.name, field_type, move |ctx| {
-            let field_name = field_name.clone();
             FieldFuture::new(async move {
                 if let Some(Value::Object(map)) = ctx.parent_value.as_value() {
-                    let key = async_graphql::Name::new(&field_name);
+                    let key = async_graphql::Name::new(own_embed_key(&ctx));
                     match map.get(&key) {
                         // A row that points at nothing has no related row, and
                         // the answer to that is null -- not an object whose
@@ -1935,11 +2711,11 @@ fn create_object_type(
         // `author { articles_aggregate { aggregate { count } } }` -- the count
         // of a row's children without fetching them, which is the query behind
         // every "12 comments" beside a post. Only for a relationship to many:
-        // counting one row is not a question anyone asks.
-        if rel.is_list {
+        // counting one row is not a question anyone asks. And only where the
+        // role may aggregate those rows, by the permission on their table.
+        if rel.is_list && rel.aggregates {
             let aggregate_field = format!("{}_aggregate", rel.name);
             if taken.insert(aggregate_field.clone()) {
-                let key = aggregate_field.clone();
                 fields.push((
                     aggregate_field.clone(),
                     Field::new(
@@ -1948,13 +2724,12 @@ fn create_object_type(
                             &rel.target_local_name,
                         )),
                         move |ctx| {
-                            let key = key.clone();
                             FieldFuture::new(async move {
                                 // Absent where the parent has no children at
                                 // all; the aggregate type's own resolvers read
                                 // a missing key as zero and an empty list.
                                 Ok(Some(FieldValue::value(
-                                    child_value(&ctx, &key).unwrap_or(Value::Null),
+                                    child_value(&ctx, &own_embed_key(&ctx)).unwrap_or(Value::Null),
                                 )))
                             })
                         },
@@ -2002,12 +2777,23 @@ fn create_object_type(
         }
     }
 
+    for (owner, name, field) in added {
+        if !taken.insert(name.clone()) {
+            return Err(format!(
+                "extension \"{owner}\" adds the field \"{name}\" to \"{}\", which already has \
+                 one of that name",
+                obj.name
+            ));
+        }
+        fields.push((name, field));
+    }
+
     fields.sort_by(|(a, _), (b, _)| a.cmp(b));
     for (_, field) in fields {
         object = object.field(field);
     }
 
-    object
+    Ok(object)
 }
 
 /// A root field, whichever root it is on.
@@ -2155,8 +2941,8 @@ fn create_query_type(
         // A table this role may count and not read has no row type, so the
         // list root that would answer with one is not built. The entry is
         // still here for the aggregate root below, which is what such a role
-        // was granted.
-        if field.rows {
+        // was granted. Nor is one its `query_root_fields` leaves out.
+        if field.rows && field.exposed.query {
             roots.push((field.name.clone(), gql_field));
         }
 
@@ -2167,7 +2953,7 @@ fn create_query_type(
         // Not built at all for a role whose permission withholds it: counting
         // rows is a way of learning about them, so it is granted separately
         // from reading them and refused by absence rather than at execution.
-        if !is_by_pk && field.aggregates {
+        if !is_by_pk && field.aggregates && field.aggregate_exposed.query {
             let agg_spec = Arc::new(AggregateSpec {
                 schema_name: field.schema_name.clone(),
                 table_name: field.table_name.clone(),
@@ -2296,10 +3082,26 @@ fn write_fields<'a>(
     role: Option<&str>,
     verb: crate::role::Verb,
 ) -> Vec<&'a crate::schema::object::GraphQLField> {
-    let allowed = role.and_then(|role| {
-        names
-            .permissions(&object.table.schema, &object.table.name, role)
-            .and_then(|granted| granted.write_columns(verb))
+    let granted =
+        role.and_then(|role| names.permissions(&object.table.schema, &object.table.name, role));
+    let allowed = match role {
+        None => None,
+        // A role without the grant may write no column under it. That is not
+        // the same as a grant that names none in particular, and reading it
+        // as one listed every column in the `_update_column` of a role with
+        // no update permission: each of them refused only when used.
+        Some(_) => match granted.and_then(|granted| granted.write_columns(verb)) {
+            None => return Vec::new(),
+            some => some,
+        },
+    };
+    // A column the permission fills in is not one the role is asked for.
+    // Offered, whatever was sent for it was dropped without a word, and a
+    // client that set `owner_id` was told the write went as written.
+    let preset = granted.and_then(|granted| match verb {
+        crate::role::Verb::Insert => granted.insert.as_ref().map(|p| &p.set),
+        crate::role::Verb::Update => granted.update.as_ref().map(|p| &p.set),
+        crate::role::Verb::Select | crate::role::Verb::Delete => None,
     });
     object
         .writable_fields
@@ -2318,8 +3120,27 @@ fn write_fields<'a>(
                 .get_column(column)
                 .is_some_and(|c| !c.always_generated)
                 && allowed.is_none_or(|set| set.allows(column))
+                && preset.is_none_or(|set| !set.contains_key(column))
+                // And by the database's grant for the same verb, where this
+                // schema is of a role that has one.
+                && names.database_allows(&object.table.schema, &object.table.name, verb, column)
         })
         .collect()
+}
+
+/// Whether the database lets a column be read by the statement that writes it,
+/// which `count = count + 1` does and `count = 1` does not.
+fn reads_what_it_writes(
+    names: &crate::names::NameOverrides,
+    table: &postrust_core::schema_cache::Table,
+    field: &crate::schema::object::GraphQLField,
+) -> bool {
+    names.database_allows(
+        &table.schema,
+        &table.name,
+        crate::role::Verb::Select,
+        table_column_for(names, table, &field.name),
+    )
 }
 
 /// Whether a type has an `_inc_input` and a set of document operator inputs.
@@ -2328,7 +3149,8 @@ fn update_inputs(
     names: &crate::names::NameOverrides,
     role: Option<&str>,
 ) -> (bool, bool) {
-    let fields = write_fields(object, names, role, crate::role::Verb::Update);
+    let mut fields = write_fields(object, names, role, crate::role::Verb::Update);
+    fields.retain(|field| reads_what_it_writes(names, &object.table, field));
     (
         fields
             .iter()
@@ -2539,8 +3361,10 @@ fn create_subscription_type(
     relationships: Arc<HashMap<String, Vec<RelationshipField>>>,
     names: Arc<crate::names::NameOverrides>,
     refresh: std::time::Duration,
+    // From extensions, already checked against the names below.
+    extra: Vec<(String, SubscriptionField)>,
 ) -> Subscription {
-    let mut roots: Vec<(String, SubscriptionField)> = Vec::new();
+    let mut roots: Vec<(String, SubscriptionField)> = extra;
 
     for field in &generated.query_fields {
         let spec_type_name = field.local_type_name.clone();
@@ -2587,13 +3411,65 @@ fn create_subscription_type(
             gql_field = gql_field.description(desc);
         }
         // No row type, no root that answers with one -- see the query root.
-        if field.rows {
+        // `subscription_root_fields` is this root's own list.
+        if field.rows && field.exposed.subscription {
             roots.push((field.name.clone(), gql_field));
         }
 
+        // The same rows as a stream: past a cursor, a batch at a time. Hasura's
+        // `<table>_stream`, with its arguments.
+        if let Some((columns, stream_name)) =
+            stream_columns(generated, field, names.as_ref()).zip(field.stream_name.clone())
+        {
+            let stream_spec = Arc::new(QueryFieldSpec {
+                schema_name: field.schema_name.clone(),
+                table_name: field.table_name.clone(),
+                type_name: field.type_name.clone(),
+                is_by_pk: false,
+                pk_columns: Vec::new(),
+                max_rows,
+                relationships: Arc::clone(&relationships),
+                names: Arc::clone(&names),
+                call: None,
+            });
+            let stream_watched = vec![crate::subscription::table_channel_name(
+                &field.schema_name,
+                &field.table_name,
+            )];
+            let stream_field = SubscriptionField::new(
+                &stream_name,
+                TypeRef::named_nn_list_nn(&field.type_name),
+                move |ctx| {
+                    let spec = Arc::clone(&stream_spec);
+                    let watched = stream_watched.clone();
+                    let columns = columns.clone();
+                    SubscriptionFieldFuture::new(async move {
+                        let cursor = StreamCursor::from_arguments(&ctx, &spec, &columns)?;
+                        let wake = wake_on(&ctx, &watched, refresh).await;
+                        Ok(live(ctx, LiveSource::Stream(spec, cursor), wake))
+                    })
+                },
+            )
+            .argument(InputValue::new("batch_size", TypeRef::named_nn("Int")))
+            .argument(InputValue::new(
+                "cursor",
+                TypeRef::named_list_nn(stream_cursor_input_name(&spec_type_name)),
+            ))
+            .argument(InputValue::new(
+                "where",
+                TypeRef::named(crate::input::bool_exp::bool_exp_type_name(&spec_type_name)),
+            ))
+            .description(format!(
+                "fetch data from the table in a streaming manner: \"{}\"",
+                field.table_name
+            ));
+            roots.push((stream_name, stream_field));
+        }
+
         // A live query mirrors the query root, so an aggregate the role may not
-        // ask for once is not one it may ask for continuously either.
-        if is_by_pk || !field.aggregates {
+        // ask for once is not one it may ask for continuously either. What is
+        // left out of one root's list alone is left out of that root alone.
+        if is_by_pk || !field.aggregates || !field.aggregate_exposed.subscription {
             continue;
         }
 
@@ -2640,6 +3516,91 @@ fn create_subscription_type(
         roots.push((agg_name, agg_field));
     }
 
+    // A function of the query root is one of this root too, as in Hasura:
+    // the rows it answers with, sent again when they change. What it is woken
+    // by is the table those rows are of -- a function may read anything, and
+    // the refresh beside the trigger is what catches the rest.
+    for function in &generated.function_fields {
+        if function.volatile || roots.iter().any(|(name, _)| name == &function.name) {
+            continue;
+        }
+        let watched = vec![crate::subscription::table_channel_name(
+            &function.returns_table.0,
+            &function.returns_table.1,
+        )];
+        let spec = Arc::new(QueryFieldSpec {
+            schema_name: function.returns_table.0.clone(),
+            table_name: function.returns_table.1.clone(),
+            type_name: function.returns.clone(),
+            is_by_pk: false,
+            pk_columns: Vec::new(),
+            max_rows,
+            relationships: Arc::clone(&relationships),
+            names: Arc::clone(&names),
+            call: Some(FunctionCall::of(function)),
+        });
+        let rows_watched = watched.clone();
+        let mut field = SubscriptionField::new(
+            &function.name,
+            match function.one {
+                true => TypeRef::named(&function.returns),
+                false => TypeRef::named_nn_list_nn(&function.returns),
+            },
+            move |ctx| {
+                let spec = Arc::clone(&spec);
+                let watched = rows_watched.clone();
+                SubscriptionFieldFuture::new(async move {
+                    let wake = wake_on(&ctx, &watched, refresh).await;
+                    Ok(live(ctx, LiveSource::Rows(spec), wake))
+                })
+            },
+        );
+        if !function.arguments.is_empty() {
+            field = field.argument(InputValue::new("args", function_args_type(function)));
+        }
+        field = with_row_arguments(field, &function.local_returns);
+        if let Some(description) = &function.description {
+            field = field.description(description);
+        }
+        roots.push((function.name.clone(), field));
+
+        let agg_name = format!("{}_aggregate", function.name);
+        if !function.aggregates || roots.iter().any(|(name, _)| name == &agg_name) {
+            continue;
+        }
+        let agg_spec = Arc::new(AggregateSpec {
+            schema_name: function.returns_table.0.clone(),
+            table_name: function.returns_table.1.clone(),
+            type_name: function.returns.clone(),
+            max_rows,
+            relationships: Arc::clone(&relationships),
+            names: Arc::clone(&names),
+            call: Some(FunctionCall::of(function)),
+        });
+        let mut aggregate = SubscriptionField::new(
+            agg_name.clone(),
+            TypeRef::named_nn(crate::schema::aggregate::aggregate_type_name(
+                &function.local_returns,
+            )),
+            move |ctx| {
+                let agg_spec = Arc::clone(&agg_spec);
+                let watched = watched.clone();
+                SubscriptionFieldFuture::new(async move {
+                    let wake = wake_on(&ctx, &watched, refresh).await;
+                    Ok(live(ctx, LiveSource::Aggregate(agg_spec), wake))
+                })
+            },
+        );
+        if !function.arguments.is_empty() {
+            aggregate = aggregate.argument(InputValue::new("args", function_args_type(function)));
+        }
+        aggregate = with_row_arguments(aggregate, &function.local_returns).description(format!(
+            "fetch aggregated fields from the table: \"{}\"",
+            function.returns_table.1
+        ));
+        roots.push((agg_name, aggregate));
+    }
+
     roots.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut subscription = Subscription::new(root_name);
     // A GraphQL object may not have no fields, and a schema that exposes no
@@ -2661,6 +3622,96 @@ fn create_subscription_type(
         subscription = subscription.field(field);
     }
     subscription
+}
+
+/// The name of a table's stream cursor input.
+fn stream_cursor_input_name(local_type_name: &str) -> String {
+    format!("{}_stream_cursor_input", local_type_name)
+}
+
+/// The columns a stream of this field may keep its cursor on, as the schema
+/// names them and as the table does -- or `None` where the field has no
+/// stream (see [`crate::schema::QueryField::stream_name`]) or the table no
+/// column to keep a cursor on.
+fn stream_columns(
+    generated: &GeneratedSchema,
+    field: &crate::schema::QueryField,
+    names: &crate::names::NameOverrides,
+) -> Option<Arc<Vec<(String, String)>>> {
+    field.stream_name.as_ref()?;
+    let object = generated.object_types.get(&field.type_name)?;
+    let mut columns: Vec<(String, String)> = object
+        .table
+        .columns
+        .keys()
+        .filter_map(|column| {
+            let exposed = names
+                .column(&field.schema_name, &field.table_name, column)
+                .unwrap_or(column);
+            object
+                .fields
+                .iter()
+                .any(|shown| shown.name == exposed && shown.arguments.is_empty())
+                .then(|| (exposed.to_string(), column.clone()))
+        })
+        .collect();
+    columns.sort();
+    (!columns.is_empty()).then(|| Arc::new(columns))
+}
+
+/// The input types the stream fields name: a cursor per table, the values it
+/// may start from, and the one enum saying which way it runs.
+fn stream_inputs(
+    generated: &GeneratedSchema,
+    names: &crate::names::NameOverrides,
+) -> (Vec<InputObject>, Option<Enum>) {
+    let mut inputs = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for field in &generated.query_fields {
+        let Some(columns) = stream_columns(generated, field, names) else {
+            continue;
+        };
+        if !seen.insert(field.local_type_name.clone()) {
+            continue;
+        }
+        let Some(object) = generated.object_types.get(&field.type_name) else {
+            continue;
+        };
+        let value_name = format!("{}_stream_cursor_value_input", field.local_type_name);
+        let mut value = InputObject::new(&value_name)
+            .description("Initial value of the column from where the streaming should start");
+        for (exposed, _) in columns.iter() {
+            if let Some(shown) = object.fields.iter().find(|shown| &shown.name == exposed) {
+                value = value.field(InputValue::new(
+                    exposed,
+                    write_type_ref(&shown.graphql_type),
+                ));
+            }
+        }
+        inputs.push(value);
+        inputs.push(
+            InputObject::new(stream_cursor_input_name(&field.local_type_name))
+                .description(format!(
+                    "Streaming cursor of the table \"{}\"",
+                    field.table_name
+                ))
+                .field(
+                    InputValue::new("initial_value", TypeRef::named_nn(&value_name))
+                        .description("Stream column input with initial value"),
+                )
+                .field(
+                    InputValue::new("ordering", TypeRef::named("cursor_ordering"))
+                        .description("cursor ordering"),
+                ),
+        );
+    }
+    let ordering = (!inputs.is_empty()).then(|| {
+        Enum::new("cursor_ordering")
+            .description("ordering argument of a cursor")
+            .item(EnumItem::new("ASC").description("ascending ordering of the cursor"))
+            .item(EnumItem::new("DESC").description("descending ordering of the cursor"))
+    });
+    (inputs, ordering)
 }
 
 /// What tells a live query its answer may have changed.
@@ -2718,6 +3769,8 @@ async fn wake_on(
 enum LiveSource {
     Rows(Arc<QueryFieldSpec>),
     Aggregate(Arc<AggregateSpec>),
+    /// Not a live query: see [`StreamCursor`].
+    Stream(Arc<QueryFieldSpec>, StreamCursor),
 }
 
 /// Read one answer, and the value to compare it against the last one by.
@@ -2730,13 +3783,20 @@ async fn read_live<'a>(
             let rows = query_rows(ctx, spec).await?;
             Ok((
                 serde_json::Value::Array(rows.clone()),
-                rows_as_field_value(rows, spec.is_by_pk),
+                rows_as_field_value(rows, spec.one_row()),
             ))
         }
         LiveSource::Aggregate(spec) => {
             let value = aggregate_value(ctx, spec).await?;
             let seen = serde_json::to_value(&value).unwrap_or_default();
             Ok((seen, Some(FieldValue::value(value))))
+        }
+        LiveSource::Stream(spec, cursor) => {
+            let rows = query_rows_joined(ctx, spec, None, Some(cursor)).await?.0;
+            Ok((
+                serde_json::Value::Array(rows.clone()),
+                rows_as_field_value(rows, false),
+            ))
         }
     }
 }
@@ -2763,6 +3823,9 @@ fn live<'a>(
         started: bool,
         /// An error has been sent, and the subscription ends after it.
         failed: bool,
+        /// A stream's last batch was full, so there may be more to read now
+        /// rather than at the next wake.
+        more: bool,
         /// Counts this subscription as open for as long as its stream lives.
         _active: crate::subscription::ActiveSubscription,
     }
@@ -2775,6 +3838,7 @@ fn live<'a>(
             sent: None,
             started: false,
             failed: false,
+            more: false,
             _active: crate::subscription::ActiveSubscription::open(),
         },
         |mut live: Live<'a>| async move {
@@ -2782,11 +3846,11 @@ fn live<'a>(
                 return None;
             }
             loop {
-                if live.started {
+                if live.started && !live.more {
                     live.wake.next().await?;
-                } else {
-                    live.started = true;
                 }
+                live.started = true;
+                live.more = false;
                 let read = read_live(&live.ctx, &live.source).await;
                 match read {
                     // An error ends the subscription: the client asked
@@ -2801,11 +3865,61 @@ fn live<'a>(
                         return Some((Err(e), live));
                     }
                     Ok((seen, value)) => {
+                        // A stream sends what is past its cursor and moves
+                        // the cursor there; with nothing past it, there is
+                        // nothing to send.
+                        if let LiveSource::Stream(spec, cursor) = &mut live.source {
+                            let rows = seen.as_array().map(Vec::as_slice).unwrap_or_default();
+                            let Some(last) = rows.last() else {
+                                continue;
+                            };
+                            // Full is what the read could answer with, which
+                            // a ceiling makes less than the batch asked for.
+                            let full = live
+                                .ctx
+                                .data::<GraphQLContext>()
+                                .ok()
+                                .and_then(|gql_ctx| spec.row_ceiling(gql_ctx))
+                                .map_or(cursor.batch, |ceiling| ceiling.min(cursor.batch));
+                            live.more = rows.len() as i64 >= full;
+                            match last.get(&cursor.field) {
+                                Some(value) if !value.is_null() => cursor.after = value.clone(),
+                                // A null sorts past every value: nothing can
+                                // come after it, and reading on from the same
+                                // place would send this batch again.
+                                _ => {
+                                    live.failed = true;
+                                }
+                            }
+                            let value = value.unwrap_or_else(|| FieldValue::value(Value::Null));
+                            return Some((Ok(value), live));
+                        }
                         if live.sent.as_ref() == Some(&seen) {
                             continue;
                         }
                         live.sent = Some(seen);
-                        let value = value.unwrap_or_else(|| FieldValue::value(Value::Null));
+                        // An absent row cannot be yielded as one: the
+                        // library resolves what a stream yields as a value
+                        // that is there, and a null resolved as a row is
+                        // "non-null types require a return value" at its
+                        // first non-null field -- an error, which also ends
+                        // the subscription. So the absence is noted where
+                        // [`AbsentRow`] finds it, and the answer that goes
+                        // out is the `{"task_by_pk": null}` it stands for.
+                        // The subscription goes on: the row may yet be there.
+                        let value = match value {
+                            Some(value) => value,
+                            None => {
+                                let field = live.ctx.field();
+                                let key = field.alias().unwrap_or_else(|| field.name());
+                                if let Ok(gql_ctx) = live.ctx.data::<GraphQLContext>() {
+                                    if let Ok(mut absent) = gql_ctx.absent_row.lock() {
+                                        *absent = Some(key.to_string());
+                                    }
+                                }
+                                FieldValue::value(Value::Null)
+                            }
+                        };
                         return Some((Ok(value), live));
                     }
                 }
@@ -2827,6 +3941,31 @@ struct QueryFieldSpec {
     /// Set where the rows come from a function rather than from the table
     /// itself. Everything else about reading them is the same.
     call: Option<Arc<FunctionCall>>,
+}
+
+impl QueryFieldSpec {
+    /// Whether the field is one row or null rather than a list: a row asked
+    /// for by its key, or what a function returning one row returns.
+    fn one_row(&self) -> bool {
+        self.is_by_pk || self.call.as_ref().is_some_and(|call| call.one)
+    }
+
+    /// The most rows one read answers with, whatever was asked for.
+    ///
+    /// The permission's ceiling is one more of the configured one's kind, so
+    /// the smaller wins, and a request naming no limit takes it as its own.
+    fn row_ceiling(&self, gql_ctx: &GraphQLContext) -> Option<i64> {
+        let granted = permission_limit(
+            &gql_ctx.caller(),
+            self.names.as_ref(),
+            &self.schema_name,
+            &self.table_name,
+        );
+        match (self.max_rows, granted) {
+            (Some(configured), Some(granted)) => Some(configured.min(granted)),
+            (only, None) | (None, only) => only,
+        }
+    }
 }
 
 /// Everything `_entities` needs to resolve a representation to a table row.
@@ -3158,8 +4297,10 @@ async fn resolve_entity_group(
         postrust_sql::escape_ident(READ_ROW)
     );
     let source_rows = format!(
-        "SELECT {}.* FROM {}{}",
-        postrust_sql::escape_ident(READ_ROW),
+        "SELECT {} FROM {}{}",
+        state
+            .names
+            .row_columns(&lookup.schema_name, &lookup.table_name, Some(READ_ROW)),
         source,
         where_sql
     );
@@ -3488,27 +4629,22 @@ fn add_function_fields(
             max_rows,
             relationships: Arc::clone(&relationships),
             names: Arc::clone(&names),
-            call: Some(Arc::new(FunctionCall {
-                schema: function.schema_name.clone(),
-                name: function.function_name.clone(),
-                arguments: function.arguments.clone(),
-                session_argument: function.session_argument.clone(),
-            })),
+            call: Some(FunctionCall::of(function)),
         });
 
         let mut field = Field::new(
             &function.name,
-            TypeRef::named_nn_list_nn(&function.returns),
+            match function.one {
+                true => TypeRef::named(&function.returns),
+                false => TypeRef::named_nn_list_nn(&function.returns),
+            },
             move |ctx| {
                 let spec = Arc::clone(&spec);
                 FieldFuture::new(async move { resolve_query(&ctx, &spec).await })
             },
         );
         if !function.arguments.is_empty() {
-            field = field.argument(InputValue::new(
-                "args",
-                TypeRef::named_nn(format!("{}_args", function.name)),
-            ));
+            field = field.argument(InputValue::new("args", function_args_type(function)));
         }
         field = field
             .argument(InputValue::new(
@@ -3536,6 +4672,12 @@ fn add_function_fields(
         }
         root = root.field(field);
 
+        // Whether the rows may be counted is the returned table's permission
+        // to say, and calling a function for them does not change it.
+        if !function.aggregates {
+            continue;
+        }
+
         // The same rows, with numbers about them. Every table root has one and
         // so does every function root: `search_tracks_aggregate(args: {…})`
         // counts what `search_tracks(args: {…})` would have answered with,
@@ -3547,12 +4689,7 @@ fn add_function_fields(
             max_rows,
             relationships: Arc::clone(&relationships),
             names: Arc::clone(&names),
-            call: Some(Arc::new(FunctionCall {
-                schema: function.schema_name.clone(),
-                name: function.function_name.clone(),
-                arguments: function.arguments.clone(),
-                session_argument: function.session_argument.clone(),
-            })),
+            call: Some(FunctionCall::of(function)),
         });
         let mut aggregate = Field::new(
             format!("{}_aggregate", function.name),
@@ -3565,10 +4702,7 @@ fn add_function_fields(
             },
         );
         if !function.arguments.is_empty() {
-            aggregate = aggregate.argument(InputValue::new(
-                "args",
-                TypeRef::named_nn(format!("{}_args", function.name)),
-            ));
+            aggregate = aggregate.argument(InputValue::new("args", function_args_type(function)));
         }
         aggregate = with_row_arguments(aggregate, &function.local_returns).description(format!(
             "fetch aggregated fields from the table: \"{}\"",
@@ -3577,6 +4711,19 @@ fn add_function_fields(
         root = root.field(aggregate);
     }
     root
+}
+
+/// The type of a function field's `args`.
+///
+/// Required only where the function requires something. One whose every
+/// parameter has a default can be called with none of them, and asking for
+/// `args: {}` to say so refused the call Hasura answers.
+fn function_args_type(function: &crate::schema::FunctionField) -> TypeRef {
+    let name = format!("{}_args", function.name);
+    match function.arguments.iter().any(|(_, _, required)| *required) {
+        true => TypeRef::named_nn(name),
+        false => TypeRef::named(name),
+    }
 }
 
 /// The FROM entry for a root field that calls a function.
@@ -3602,10 +4749,12 @@ fn function_source(
     for (name, _, required) in &call.arguments {
         match given.get(name) {
             None if *required => {
-                return Err(async_graphql::Error::new(format!(
-                    "{} needs the argument \"{}\"",
-                    call.name, name
-                )))
+                // Hasura's words and its code for it, which is not the one a
+                // missing argument of anything else gets.
+                return Err(at_path(
+                    coded_error("not-supported", "Non default arguments cannot be omitted"),
+                    &format!("$.selectionSet.{}.args.args", ctx.field().name()),
+                ));
             }
             // An argument left out is left out, so the function's own default
             // applies. Passing null instead would override it.
@@ -3659,6 +4808,28 @@ struct FunctionCall {
     /// The parameter filled from the caller's session rather than from the
     /// request. See [`crate::schema::FunctionField::session_argument`].
     session_argument: Option<String>,
+    /// Whether it answers with one row: see [`crate::schema::FunctionField::one`].
+    one: bool,
+}
+
+impl FunctionCall {
+    fn of(function: &crate::schema::FunctionField) -> Arc<Self> {
+        Arc::new(Self {
+            schema: function.schema_name.clone(),
+            name: function.function_name.clone(),
+            arguments: function.arguments.clone(),
+            session_argument: function.session_argument.clone(),
+            one: function.one,
+        })
+    }
+
+    /// The condition that leaves out the row of nulls a function returning
+    /// one row answers with where it has none to return. `SELECT * FROM f()`
+    /// is always a row for such a function, and one of nothing but nulls is
+    /// how PostgreSQL spells "no row" there.
+    fn has_a_row(&self, source_ref: &str) -> Option<String> {
+        self.one.then(|| format!("NOT ({} IS NULL)", source_ref))
+    }
 }
 
 /// Everything an aggregate field's resolver needs.
@@ -3696,6 +4867,21 @@ async fn aggregate_value(
     ctx: &ResolverContext<'_>,
     spec: &AggregateSpec,
 ) -> Result<Value, async_graphql::Error> {
+    aggregate_values(ctx, spec, None)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| async_graphql::Error::new("an aggregate came to nothing"))
+}
+
+/// [`aggregate_value`], once for each key of `joined` and in their order:
+/// the aggregate of the rows that key is joined to, by the lateral join
+/// [`Joined`] describes. Without `joined`, the one answer.
+async fn aggregate_values(
+    ctx: &ResolverContext<'_>,
+    spec: &AggregateSpec,
+    joined: Option<Joined<'_>>,
+) -> Result<Vec<Value>, async_graphql::Error> {
     use crate::schema::aggregate as agg;
 
     let pool = ctx.data::<PgPool>()?;
@@ -3715,18 +4901,49 @@ async fn aggregate_value(
     };
 
     let mut where_sql = String::new();
+    // The keys are the first parameter, as they are where rows are read: a
+    // joined field is of a table, so no function's arguments come before.
+    let join_sql = joined.as_ref().map(|joined| {
+        bound_values.push(serde_json::Value::String(
+            serde_json::Value::from(joined.keys.to_vec()).to_string(),
+        ));
+        let conditions: Vec<String> = joined
+            .on
+            .iter()
+            .enumerate()
+            .map(|(at, (column, castable))| {
+                format!(
+                    "{}.{} = ({}.v->>{})::{}",
+                    source,
+                    postrust_sql::escape_ident(column),
+                    JOINED_KEY,
+                    at,
+                    castable
+                )
+            })
+            .collect();
+        conditions.join(" AND ")
+    });
     {
         // Counting rows is reading them, so the permission applies here in the
         // same breath as the request's own filter -- otherwise `count` would
         // report a total the same role cannot list.
-        let requested = ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v));
+        // `where: null` on a read is a read with no `where`, as in Hasura.
+        // Only at the top and only of a read: a null *inside* an expression
+        // is refused, and a write's `where` may not be null at all.
+        let requested = ctx
+            .args
+            .try_get("where")
+            .ok()
+            .map(|v| accessor_to_json(&v))
+            .filter(|v| !v.is_null());
         let permission = permission_predicate(
             &gql_ctx.caller(),
             spec.names.as_ref(),
             &spec.schema_name,
             &spec.table_name,
         )?;
-        if let Some(predicate) = and_predicates(requested, permission) {
+        if let Some(predicate) = and_predicates(requested, permission)? {
             let guard = gql_ctx
                 .schema_cache
                 .get()
@@ -3768,6 +4985,65 @@ async fn aggregate_value(
             }
         }
     }
+    if let Some(has_a_row) = spec
+        .call
+        .as_ref()
+        .and_then(|call| call.has_a_row(&postrust_sql::escape_ident(&spec.table_name)))
+    {
+        where_sql = match where_sql.is_empty() {
+            true => format!(" WHERE {}", has_a_row),
+            false => format!("{} AND {}", where_sql, has_a_row),
+        };
+    }
+    // One more term of the conjunction: it can only narrow.
+    if let Some(join_sql) = &join_sql {
+        where_sql = match where_sql.is_empty() {
+            true => format!(" WHERE {join_sql}"),
+            false => format!(
+                " WHERE {join_sql} AND ({})",
+                where_sql.trim_start().trim_start_matches("WHERE ")
+            ),
+        };
+    }
+    // Each key's answer, as it comes.
+    let keys = joined.as_ref().map_or(1, |joined| joined.keys.len());
+    let mut results = vec![async_graphql::indexmap::IndexMap::new(); keys];
+    let keyed = |sql: String, alias: &str| match join_sql {
+        None => sql,
+        Some(_) => format!(
+            "SELECT json_build_object('k', {key}.at, 'r', {alias}.r) \
+             FROM json_array_elements($1::json) WITH ORDINALITY AS {key}(v, at) \
+             CROSS JOIN LATERAL ({sql}) {alias}",
+            key = JOINED_KEY,
+        ),
+    };
+    // Which key a row of a keyed statement is of, and the row.
+    let apart =
+        |row: serde_json::Value| -> Result<(usize, serde_json::Value), async_graphql::Error> {
+            if join_sql.is_none() {
+                return Ok((0, row));
+            }
+            let mut row = row;
+            let at = row
+                .get("k")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|at| usize::try_from(at).ok())
+                .and_then(|at| at.checked_sub(1))
+                .filter(|at| *at < keys)
+                .ok_or_else(|| async_graphql::Error::new("a joined row has no key"))?;
+            Ok((
+                at,
+                row.get_mut("r")
+                    .map(serde_json::Value::take)
+                    .unwrap_or_default(),
+            ))
+        };
+    // Below a mutation that has written, in its transaction; see
+    // `query_rows_joined`.
+    let mut shared = match joined.is_some() {
+        true => Some(gql_ctx.write.lock().await).filter(|write| write.is_some()),
+        false => None,
+    };
 
     let order_sql = build_order_by_clause(
         ctx,
@@ -3776,12 +5052,20 @@ async fn aggregate_value(
         &spec.table_name,
         &spec.type_name,
         spec.relationships.as_ref(),
-        &format!(
-            "{}.{}",
-            postrust_sql::escape_ident(&spec.schema_name),
-            postrust_sql::escape_ident(&spec.table_name)
-        ),
+        // A function's rows are read under the table's name as an alias, as
+        // the predicate above knows; ordered by the table's qualified name
+        // they were an "invalid reference to FROM-clause entry".
+        &match &spec.call {
+            None => format!(
+                "{}.{}",
+                postrust_sql::escape_ident(&spec.schema_name),
+                postrust_sql::escape_ident(&spec.table_name)
+            ),
+            Some(_) => postrust_sql::escape_ident(&spec.table_name),
+        },
         spec.names.as_ref(),
+        gql_ctx.caller(),
+        &mut bound_values,
     )
     .await?;
 
@@ -3805,7 +5089,39 @@ async fn aggregate_value(
         (None, ceiling) => ceiling,
     };
 
-    let rows = format!("SELECT * FROM {}{}{}", source, where_sql, order_sql);
+    let columns = match &spec.call {
+        None => spec
+            .names
+            .row_columns(&spec.schema_name, &spec.table_name, None),
+        // A function's rows are its answer, not a table read by this role.
+        Some(_) => "*".to_string(),
+    };
+    // `distinct_on` is an argument of this field as of the rows': it was
+    // offered and not read, so `project_aggregate(distinct_on: status)`
+    // counted every project where it was asked how many statuses there are.
+    let distinct_on = build_distinct_on(
+        ctx,
+        &gql_ctx.schema_cache,
+        &spec.schema_name,
+        &spec.table_name,
+        spec.names.as_ref(),
+    )
+    .await?;
+    let (distinct_sql, order_sql) = {
+        let (prefix, order) =
+            distinct_on_clause(&distinct_on, order_sql.strip_prefix(" ORDER BY "))?;
+        (
+            prefix,
+            match order {
+                Some(order) => format!(" ORDER BY {}", order),
+                None => String::new(),
+            },
+        )
+    };
+    let rows = format!(
+        "SELECT {}{} FROM {}{}{}",
+        distinct_sql, columns, source, where_sql, order_sql
+    );
 
     // What `nodes` reads: the page, bounded by whichever ceiling is lowest.
     let mut inner = rows.clone();
@@ -3884,8 +5200,6 @@ async fn aggregate_value(
         }
     }
 
-    let mut result = async_graphql::indexmap::IndexMap::new();
-
     // Whatever `aggregate` names -- even if that is only `__typename` -- it is
     // an object, so it is answered rather than left null.
     if wants_aggregate {
@@ -3937,16 +5251,26 @@ async fn aggregate_value(
             ));
         }
 
-        let sql = format!(
-            "SELECT json_build_object({}) FROM ({}) AS pgrst_agg",
-            parts.join(", "),
-            counted
+        let sql = keyed(
+            format!(
+                "SELECT json_build_object({}) AS r FROM ({}) AS pgrst_agg",
+                parts.join(", "),
+                counted
+            ),
+            "pgrst_each",
         );
-        let mut conn = begin_with_session(pool, gql_ctx).await?;
-        let rows = execute_query_on(&mut conn, &sql, &bound_values).await?;
-        conn.commit().await?;
-        if let Some(first) = rows.into_iter().next() {
-            if let Value::Object(map) = json_to_value(first) {
+        let rows = match shared.as_deref_mut() {
+            Some(Some(write)) => execute_query_on(write, &sql, &bound_values).await?,
+            _ => {
+                let mut conn = begin_with_session(pool, gql_ctx).await?;
+                let rows = execute_query_on(&mut conn, &sql, &bound_values).await?;
+                conn.commit().await?;
+                rows
+            }
+        };
+        for row in rows {
+            let (at, row) = apart(row)?;
+            if let (Some(result), Value::Object(map)) = (results.get_mut(at), json_to_value(row)) {
                 result.insert(async_graphql::Name::new("aggregate"), Value::Object(map));
             }
         }
@@ -4032,23 +5356,38 @@ async fn aggregate_value(
             )
         };
 
-        let sql = format!(
-            "SELECT {} FROM (SELECT {} FROM ({}) AS src) AS pgrst_nodes",
-            row_json("pgrst_nodes", &row_column_types),
-            projection,
-            inner
+        let sql = keyed(
+            format!(
+                "SELECT {} AS r FROM (SELECT {} FROM ({}) AS src) AS pgrst_nodes",
+                row_json("pgrst_nodes", &row_column_types),
+                projection,
+                inner
+            ),
+            "pgrst_each",
         );
-        let mut conn = begin_with_session(pool, gql_ctx).await?;
-        let rows = execute_query_on(&mut conn, &sql, &node_values).await?;
-        conn.commit().await?;
-        result.insert(
-            async_graphql::Name::new("nodes"),
-            Value::List(rows.into_iter().map(json_to_value).collect()),
-        );
+        let rows = match shared.as_deref_mut() {
+            Some(Some(write)) => execute_query_on(write, &sql, &node_values).await?,
+            _ => {
+                let mut conn = begin_with_session(pool, gql_ctx).await?;
+                let rows = execute_query_on(&mut conn, &sql, &node_values).await?;
+                conn.commit().await?;
+                rows
+            }
+        };
+        let mut nodes = vec![Vec::new(); keys];
+        for row in rows {
+            let (at, row) = apart(row)?;
+            if let Some(nodes) = nodes.get_mut(at) {
+                nodes.push(json_to_value(row));
+            }
+        }
+        for (result, nodes) in results.iter_mut().zip(nodes) {
+            result.insert(async_graphql::Name::new("nodes"), Value::List(nodes));
+        }
     }
 
     let _ = &spec.type_name;
-    Ok(Value::Object(result))
+    Ok(results.into_iter().map(Value::Object).collect())
 }
 
 /// Resolve a query field.
@@ -4058,7 +5397,7 @@ async fn resolve_query<'a>(
 ) -> Result<Option<FieldValue<'a>>, async_graphql::Error> {
     Ok(rows_as_field_value(
         query_rows(ctx, spec).await?,
-        spec.is_by_pk,
+        spec.one_row(),
     ))
 }
 
@@ -4071,21 +5410,152 @@ async fn query_rows(
     ctx: &ResolverContext<'_>,
     spec: &QueryFieldSpec,
 ) -> Result<Vec<serde_json::Value>, async_graphql::Error> {
+    Ok(query_rows_joined(ctx, spec, None, None).await?.0)
+}
+
+/// Where a `_stream` subscription has read to, and how it reads on.
+///
+/// A stream is not a live query: it answers with the rows past a cursor, a
+/// batch at a time, and each batch moves the cursor to its last row. What has
+/// been sent is never sent again, and a row changed behind the cursor is not
+/// news.
+#[derive(Clone)]
+struct StreamCursor {
+    /// The column, as the schema names it and as the table does.
+    field: String,
+    column: String,
+    descending: bool,
+    /// The value the next batch comes after.
+    after: serde_json::Value,
+    batch: i64,
+}
+
+impl StreamCursor {
+    /// Read from a stream field's arguments.
+    fn from_arguments(
+        ctx: &ResolverContext<'_>,
+        spec: &QueryFieldSpec,
+        columns: &[(String, String)],
+    ) -> Result<Self, async_graphql::Error> {
+        let batch = ctx
+            .args
+            .try_get("batch_size")
+            .ok()
+            .and_then(|v| v.i64().ok())
+            .filter(|batch| *batch > 0)
+            .ok_or_else(|| validation_error("batch_size takes a number above zero"))?;
+        let cursor = ctx
+            .args
+            .try_get("cursor")
+            .ok()
+            .map(|v| accessor_to_json(&v))
+            .unwrap_or_default();
+        // A list, of which one object is one item; and nulls in it are none.
+        let cursors: Vec<&serde_json::Value> = match &cursor {
+            serde_json::Value::Array(items) => items.iter().filter(|c| !c.is_null()).collect(),
+            serde_json::Value::Null => Vec::new(),
+            one => vec![one],
+        };
+        let [cursor] = cursors.as_slice() else {
+            return Err(validation_error(match cursors.len() {
+                0 => "a stream needs a cursor to start from",
+                _ => "multiple column cursors are not supported yet",
+            }));
+        };
+        let initial: Vec<(&String, &serde_json::Value)> = cursor
+            .get("initial_value")
+            .and_then(serde_json::Value::as_object)
+            .map(|initial| initial.iter().filter(|(_, v)| !v.is_null()).collect())
+            .unwrap_or_default();
+        let [(field, after)] = initial.as_slice() else {
+            return Err(validation_error(match initial.len() {
+                0 => "a cursor's initial_value names the column to start from, and its value",
+                _ => "multiple column cursors are not supported yet",
+            }));
+        };
+        let column = columns
+            .iter()
+            .find(|(exposed, _)| exposed == *field)
+            .map(|(_, column)| column.clone())
+            .ok_or_else(|| {
+                validation_error(format!(
+                    "\"{}\" is not a column of \"{}\" a cursor can be on",
+                    field, spec.table_name
+                ))
+            })?;
+        Ok(Self {
+            field: (*field).clone(),
+            column,
+            descending: cursor.get("ordering").and_then(serde_json::Value::as_str) == Some("DESC"),
+            after: (*after).clone(),
+            batch,
+        })
+    }
+
+    /// The condition that is "past the cursor", as a client would write it.
+    fn past(&self) -> serde_json::Value {
+        let comparison = if self.descending { "_lt" } else { "_gt" };
+        serde_json::json!({ self.field.as_str(): { comparison: self.after } })
+    }
+}
+
+/// How many keys one statement reads the rows of.
+const JOINED_AT_ONCE: usize = 1000;
+
+/// What the keys of a join are called in its statement.
+const JOINED_KEY: &str = "pgrst_key";
+
+/// A condition a field puts on the rows it reads, beside what the request
+/// asked for and what the role is allowed: the join of an extension's
+/// [`rows_field`](crate::extension::SchemaExtender::rows_field).
+///
+/// The rows of many keys are read in one statement: the query a list field
+/// makes, run once for each key by a lateral join, with the key's columns
+/// equal to it as one more condition. So what the request asked for -- its
+/// `where`, its order, its `limit` -- and what the role is allowed hold for
+/// each key as they would alone, and it is PostgreSQL that says which rows
+/// are whose: a value is compared as the column's type compares.
+struct Joined<'j> {
+    /// The columns, each with a type its value can be cast to.
+    on: &'j [(String, String)],
+    /// A value for each column, for every object. None is null, a list or
+    /// an object.
+    keys: &'j [Vec<serde_json::Value>],
+    /// Whether at most one row is wanted for each.
+    one: bool,
+}
+
+/// [`query_rows`], with `joined` narrowing what is read. It can only narrow:
+/// it is one more term of the conjunction the permission is a term of.
+///
+/// With `joined`, the second of the pair is the rows of each key, in the
+/// keys' order, and the first is empty.
+async fn query_rows_joined(
+    ctx: &ResolverContext<'_>,
+    spec: &QueryFieldSpec,
+    joined: Option<Joined<'_>>,
+    stream: Option<&StreamCursor>,
+) -> Result<(Vec<serde_json::Value>, Vec<Vec<serde_json::Value>>), async_graphql::Error> {
     let schema_name = spec.schema_name.as_str();
     let table_name = spec.table_name.as_str();
     let type_name = spec.type_name.as_str();
     let is_by_pk = spec.is_by_pk;
     let pk_columns = spec.pk_columns.as_slice();
-    let max_rows = spec.max_rows;
     let relationships = spec.relationships.as_ref();
 
     let pool = ctx.data::<PgPool>()?;
     let gql_ctx = ctx.data::<GraphQLContext>()?;
+    let is_joined = joined.is_some();
 
     debug!("Resolving query for table: {}", table_name);
 
     // Extract pagination arguments
-    let requested_limit: Option<i64> = ctx.args.try_get("limit").ok().and_then(|v| v.i64().ok());
+    // A stream's batch is its limit: what is asked for, under the same
+    // ceilings.
+    let requested_limit: Option<i64> = match stream {
+        Some(stream) => Some(stream.batch),
+        None => ctx.args.try_get("limit").ok().and_then(|v| v.i64().ok()),
+    };
 
     let offset: Option<i64> = ctx.args.try_get("offset").ok().and_then(|v| v.i64().ok());
 
@@ -4093,25 +5563,10 @@ async fn query_rows(
     // the configured ceiling is applied as the limit in that case, and as an
     // upper bound when the query asks for more than it. A by-PK query resolves
     // to at most one row.
-    let limit: Option<i64> = if is_by_pk {
+    let limit: Option<i64> = if is_by_pk || joined.as_ref().is_some_and(|joined| joined.one) {
         Some(1)
     } else {
-        // The permission's ceiling is one more of the same kind, so it folds
-        // in the same way: whichever of the three is smallest wins, and a
-        // request naming none takes the lowest that was named.
-        let ceiling = match (
-            max_rows,
-            permission_limit(
-                &gql_ctx.caller(),
-                spec.names.as_ref(),
-                schema_name,
-                table_name,
-            ),
-        ) {
-            (Some(configured), Some(granted)) => Some(configured.min(granted)),
-            (only, None) | (None, only) => only,
-        };
-        match (requested_limit, ceiling) {
+        match (requested_limit, spec.row_ceiling(gql_ctx)) {
             (Some(requested), Some(ceiling)) => Some(requested.min(ceiling)),
             (Some(requested), None) => Some(requested),
             (None, ceiling) => ceiling,
@@ -4153,6 +5608,31 @@ async fn query_rows(
         Some(_) => postrust_sql::escape_ident(table_name),
     };
 
+    if let Some(joined) = &joined {
+        // The keys as one parameter, of JSON: `->>` gives each value as text,
+        // whatever it was written as, and the cast makes of it what the
+        // column is.
+        bound_values.push(serde_json::Value::String(
+            serde_json::Value::from(joined.keys.to_vec()).to_string(),
+        ));
+        let conditions: Vec<String> = joined
+            .on
+            .iter()
+            .enumerate()
+            .map(|(at, (column, castable))| {
+                format!(
+                    "{}.{} = ({}.v->>{})::{}",
+                    source_ref,
+                    postrust_sql::escape_ident(column),
+                    JOINED_KEY,
+                    at,
+                    castable
+                )
+            })
+            .collect();
+        where_sql = format!(" WHERE {}", conditions.join(" AND "));
+    }
+
     if is_by_pk {
         if pk_columns.is_empty() {
             return Err(async_graphql::Error::new(format!(
@@ -4192,7 +5672,21 @@ async fn query_rows(
     {
         let requested = match is_by_pk {
             true => None,
-            false => ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v)),
+            // `where: null` is no `where`: see the aggregate's reading of it.
+            false => ctx
+                .args
+                .try_get("where")
+                .ok()
+                .map(|v| accessor_to_json(&v))
+                .filter(|v| !v.is_null()),
+        };
+        // Past the cursor, and whatever else was asked.
+        let requested = match (stream, requested) {
+            (None, requested) => requested,
+            (Some(stream), None) => Some(stream.past()),
+            (Some(stream), Some(requested)) => {
+                Some(serde_json::json!({"_and": [requested, stream.past()]}))
+            }
         };
         let permission = permission_predicate(
             &gql_ctx.caller(),
@@ -4201,7 +5695,7 @@ async fn query_rows(
             table_name,
         )?;
 
-        if let Some(predicate) = and_predicates(requested, permission) {
+        if let Some(predicate) = and_predicates(requested, permission)? {
             let guard = gql_ctx
                 .schema_cache
                 .get()
@@ -4246,10 +5740,33 @@ async fn query_rows(
         }
     }
 
+    if let Some(has_a_row) = spec
+        .call
+        .as_ref()
+        .and_then(|call| call.has_a_row(&source_ref))
+    {
+        where_sql = match where_sql.is_empty() {
+            true => format!(" WHERE {}", has_a_row),
+            false => format!("{} AND {}", where_sql, has_a_row),
+        };
+    }
+
     // A by-key query resolves to one row, so neither ordering nor distinct
     // has anything to do.
     let (order_sql, distinct_on) = if is_by_pk {
         (String::new(), Vec::new())
+    } else if let Some(stream) = stream {
+        // In the cursor's order and no other: the last row of a batch is
+        // where the next one starts.
+        (
+            format!(
+                " ORDER BY {}.{} {}",
+                source_ref,
+                postrust_sql::escape_ident(&stream.column),
+                if stream.descending { "DESC" } else { "ASC" }
+            ),
+            Vec::new(),
+        )
     } else {
         (
             build_order_by_clause(
@@ -4261,6 +5778,8 @@ async fn query_rows(
                 relationships,
                 &source_ref,
                 spec.names.as_ref(),
+                gql_ctx.caller(),
+                &mut bound_values,
             )
             .await?,
             build_distinct_on(
@@ -4340,9 +5859,14 @@ async fn query_rows(
     // ORDER BY, LIMIT and OFFSET belong inside the subquery: applying them to
     // the outer `row_to_json` projection would leave the ordering of the rows
     // that survive the limit unspecified.
+    let columns = match &spec.call {
+        None => spec.names.row_columns(schema_name, table_name, None),
+        // A function's rows are its answer, not a table read by this role.
+        Some(_) => "*".to_string(),
+    };
     let mut inner = format!(
-        "SELECT {}* FROM {}{}{}",
-        distinct_sql, source, where_sql, order_sql
+        "SELECT {}{} FROM {}{}{}",
+        distinct_sql, columns, source, where_sql, order_sql
     );
 
     if let Some(limit) = limit {
@@ -4375,7 +5899,7 @@ async fn query_rows(
                     type_name,
                     "src",
                     ctx.field().selection_set(),
-                    max_rows,
+                    spec.max_rows,
                     &mut 0,
                     &mut param_idx,
                     &mut bound_values,
@@ -4426,19 +5950,62 @@ async fn query_rows(
         format!("SELECT {} FROM ({}) AS src", projection, inner)
     };
 
-    let sql = format!(
-        "SELECT {} FROM ({}) t",
-        row_json("t", &row_column_types),
-        inner
-    );
+    let sql = match is_joined {
+        false => format!(
+            "SELECT {} FROM ({}) t",
+            row_json("t", &row_column_types),
+            inner
+        ),
+        // Each row with the place of its key. The keys are the first
+        // parameter that was bound. Not sorted by key: a sort need not keep
+        // the order the rows of one key were asked for in, and they are put
+        // with their key by its place, wherever they come.
+        true => format!(
+            "SELECT json_build_object('k', {key}.at, 'r', pgrst_rows.r) \
+             FROM json_array_elements($1::json) WITH ORDINALITY AS {key}(v, at) \
+             CROSS JOIN LATERAL (SELECT {} AS r FROM ({}) t) pgrst_rows",
+            row_json("t", &row_column_types),
+            inner,
+            key = JOINED_KEY,
+        ),
+    };
 
     // One transaction for the query and any embeds hanging off it, so the role
     // applies to all of them and the parent and child rows come from a single
     // snapshot.
-    let mut tx = begin_with_session(pool, gql_ctx).await?;
+    //
+    // A joined field under a mutation reads in the mutation's transaction
+    // instead: what it is joined to may be what was just written, and a
+    // second connection taken while the first is held is one a small pool
+    // may not have. Only a joined field can be below a mutation's answer and
+    // still come here, and it does so after the write let go of the lock.
+    let mut shared = match is_joined {
+        true => Some(gql_ctx.write.lock().await).filter(|write| write.is_some()),
+        false => None,
+    };
+    let mut own = match shared {
+        Some(_) => None,
+        None => Some(begin_with_session(pool, gql_ctx).await?),
+    };
+    let tx: &mut sqlx::PgConnection = match (shared.as_deref_mut(), own.as_mut()) {
+        (Some(Some(write)), _) => write,
+        (_, Some(own)) => own,
+        _ => return Err(async_graphql::Error::new("no transaction to read in")),
+    };
 
     // Execute query - returns Vec<serde_json::Value>
-    let mut result = execute_query_on(&mut tx, &sql, &bound_values).await?;
+    let mut result = execute_query_on(tx, &sql, &bound_values).await?;
+    // Apart again, for what is done to the rows below.
+    let mut whose = Vec::new();
+    if is_joined {
+        for row in &mut result {
+            whose.push(row.get("k").and_then(serde_json::Value::as_u64));
+            *row = row
+                .get_mut("r")
+                .map(serde_json::Value::take)
+                .unwrap_or_default();
+        }
+    }
 
     // Anything the single-query form did not cover.
     if embed_expressions.is_empty() {
@@ -4454,15 +6021,34 @@ async fn query_rows(
         let embed_ctx = EmbedContext {
             schema_cache: cache,
             relationships,
-            max_rows,
+            max_rows: spec.max_rows,
+            names: spec.names.as_ref(),
         };
 
-        embed_relationships(&mut tx, &embed_ctx, type_name, ctx.field(), &mut result).await?;
+        embed_relationships(tx, &embed_ctx, type_name, ctx.field(), &mut result).await?;
     }
 
-    tx.commit().await?;
+    // The mutation's is settled by whoever answers the request.
+    if let Some(own) = own {
+        own.commit().await?;
+    }
 
-    Ok(result)
+    let Some(joined) = joined else {
+        return Ok((result, Vec::new()));
+    };
+    let mut of_each = vec![Vec::new(); joined.keys.len()];
+    for (row, at) in result.into_iter().zip(whose) {
+        // Counted from one, as `WITH ORDINALITY` counts.
+        let place = at
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| at.checked_sub(1))
+            .and_then(|at| of_each.get_mut(at));
+        match place {
+            Some(rows) => rows.push(row),
+            None => return Err(async_graphql::Error::new("a joined row has no key")),
+        }
+    }
+    Ok((Vec::new(), of_each))
 }
 
 /// The rows a field answers with, in the shape its type says.
@@ -4541,6 +6127,17 @@ async fn resolve_mutation<'a>(
                 "\"updates\" takes a list of {where, _set, …} objects",
             ));
         };
+        // Every update is put to the permission's webhook before the first
+        // is made, as the `updates` argument the client wrote.
+        crate::validate::check(
+            gql_ctx,
+            names.as_ref(),
+            schema_name,
+            table_name,
+            crate::role::Verb::Update,
+            || entries.clone(),
+        )
+        .await?;
         let column_types = column_types_of(&gql_ctx.schema_cache, schema_name, table_name).await;
         let mut answers: Vec<FieldValue<'_>> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -4562,7 +6159,19 @@ async fn resolve_mutation<'a>(
                 &type_name,
                 operators,
                 column_types.clone(),
-                entry.get("where").cloned(),
+                // Narrowed to the rows this role may change, as every other
+                // update is: `update_x_many` is several updates, not a way
+                // around the permission on one.
+                and_predicates(
+                    entry.get("where").cloned(),
+                    permission_filter(
+                        &gql_ctx.caller(),
+                        names.as_ref(),
+                        schema_name,
+                        table_name,
+                        crate::role::Verb::Update,
+                    )?,
+                )?,
                 relationships.as_ref(),
                 names.as_ref(),
             )
@@ -4648,6 +6257,22 @@ async fn resolve_mutation<'a>(
                 conflict: format!("{}.args.on_conflict", here),
             };
 
+            // The rows, and the rows nested in them, each put to its own
+            // table's webhook before any of them is written.
+            for ((schema, table), rows) in
+                rows_by_table(schema_name, table_name, &objects, &context)
+            {
+                crate::validate::check(
+                    gql_ctx,
+                    names.as_ref(),
+                    &schema,
+                    &table,
+                    crate::role::Verb::Insert,
+                    || rows,
+                )
+                .await?;
+            }
+
             execute_insert(
                 pool,
                 gql_ctx,
@@ -4687,6 +6312,27 @@ async fn resolve_mutation<'a>(
             } else {
                 ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v))
             };
+            // The arguments as the client wrote them, which is what Hasura
+            // sends: the operators, and the rows they were aimed at.
+            crate::validate::check(
+                gql_ctx,
+                names.as_ref(),
+                schema_name,
+                table_name,
+                crate::role::Verb::Update,
+                || {
+                    let mut written: serde_json::Map<String, serde_json::Value> = operators
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.clone()))
+                        .collect();
+                    written.extend(aimed_at(
+                        mutation_type == MutationType::UpdateByPk,
+                        where_clause.as_ref(),
+                    ));
+                    vec![serde_json::Value::Object(written)]
+                },
+            )
+            .await?;
             // Which rows this role may change, beside which rows the request
             // asked to change. A by-key update is narrowed too: naming the key
             // of a row the permission withholds must not be a way to reach it.
@@ -4699,7 +6345,7 @@ async fn resolve_mutation<'a>(
                     table_name,
                     crate::role::Verb::Update,
                 )?,
-            );
+            )?;
 
             execute_update(
                 pool,
@@ -4731,6 +6377,20 @@ async fn resolve_mutation<'a>(
             } else {
                 ctx.args.try_get("where").ok().map(|v| accessor_to_json(&v))
             };
+            crate::validate::check(
+                gql_ctx,
+                names.as_ref(),
+                schema_name,
+                table_name,
+                crate::role::Verb::Delete,
+                || {
+                    vec![serde_json::Value::Object(aimed_at(
+                        mutation_type == MutationType::DeleteByPk,
+                        where_clause.as_ref(),
+                    ))]
+                },
+            )
+            .await?;
             let where_clause = and_predicates(
                 where_clause,
                 permission_filter(
@@ -4740,7 +6400,7 @@ async fn resolve_mutation<'a>(
                     table_name,
                     crate::role::Verb::Delete,
                 )?,
-            );
+            )?;
 
             execute_delete(
                 pool,
@@ -4786,6 +6446,113 @@ async fn resolve_mutation<'a>(
     };
 
     Ok(mutation_result(result, affected, by_key))
+}
+
+/// Which rows a write was aimed at, as an input check is told it: `where` as
+/// the client wrote it, or `pk_columns` for a write by key.
+///
+/// A key arrives here already turned into a predicate, `{id: {_eq: 1}}`, and
+/// Hasura sends the key itself, `{id: 1}`.
+fn aimed_at(
+    by_key: bool,
+    predicate: Option<&serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut aimed = serde_json::Map::new();
+    match (by_key, predicate) {
+        (true, Some(serde_json::Value::Object(key))) => {
+            let columns: serde_json::Map<String, serde_json::Value> = key
+                .iter()
+                .map(|(column, test)| {
+                    let value = test.get("_eq").cloned().unwrap_or_else(|| test.clone());
+                    (column.clone(), value)
+                })
+                .collect();
+            aimed.insert("pk_columns".to_string(), columns.into());
+        }
+        (_, Some(predicate)) if !predicate.is_null() => {
+            aimed.insert("where".to_string(), predicate.clone());
+        }
+        _ => {}
+    }
+    aimed
+}
+
+/// The rows an insert writes, by the table each goes to: the rows given, and
+/// every row nested in them under a relationship.
+///
+/// Each row is as the client wrote it, nested rows included, which is what
+/// Hasura sends a table's webhook. The table asked for comes first and the
+/// rest follow in the order they are met. A value that is not the shape an
+/// insert takes is left out here and refused where it is written.
+fn rows_by_table(
+    schema_name: &str,
+    table_name: &str,
+    objects: &serde_json::Value,
+    context: &InsertContext<'_>,
+) -> Vec<((String, String), Vec<serde_json::Value>)> {
+    fn walk(
+        schema_name: &str,
+        table_name: &str,
+        rows: &[serde_json::Value],
+        context: &InsertContext<'_>,
+        found: &mut Vec<((String, String), Vec<serde_json::Value>)>,
+        depth: usize,
+    ) {
+        // Deeper than any insert this server would carry out.
+        if rows.is_empty() || depth > 32 {
+            return;
+        }
+        let key = (schema_name.to_string(), table_name.to_string());
+        match found.iter_mut().find(|(table, _)| *table == key) {
+            Some((_, all)) => all.extend(rows.iter().cloned()),
+            None => found.push((key.clone(), rows.to_vec())),
+        }
+        let relationships: &[RelationshipField] = context
+            .type_names
+            .get(&key)
+            .and_then(|name| context.relationships.get(name))
+            .map_or(&[], |all| all.as_slice());
+        for row in rows {
+            let Some(row) = row.as_object() else { continue };
+            for (field, value) in row {
+                let Some(relationship) = relationships.iter().find(|r| r.name == *field) else {
+                    continue;
+                };
+                if value.is_null() {
+                    continue;
+                }
+                let Ok(plan) = postrust_core::embed::EmbedPlan::resolve(
+                    &relationship.relationship,
+                    context.cache,
+                ) else {
+                    continue;
+                };
+                let data = value.get("data").unwrap_or(value);
+                let nested: Vec<serde_json::Value> = match data {
+                    serde_json::Value::Array(all) => all.clone(),
+                    serde_json::Value::Object(_) => vec![data.clone()],
+                    _ => continue,
+                };
+                walk(
+                    &plan.foreign_schema,
+                    &plan.foreign_table,
+                    &nested,
+                    context,
+                    found,
+                    depth + 1,
+                );
+            }
+        }
+    }
+
+    let rows: Vec<serde_json::Value> = match objects {
+        serde_json::Value::Array(all) => all.clone(),
+        serde_json::Value::Object(_) => vec![objects.clone()],
+        _ => Vec::new(),
+    };
+    let mut found = Vec::new();
+    walk(schema_name, table_name, &rows, context, &mut found, 0);
+    found
 }
 
 /// The transaction this operation's writes share, opening it if this is the
@@ -4889,10 +6656,7 @@ async fn execute_query_on(
     trace!("Executing SQL: {}", sql);
 
     // Execute query
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-    for param in params {
-        query = bind_json_value(query, param);
-    }
+    let query = statement(sql, params);
     let rows = query.fetch_all(&mut *conn).await.map_err(database_error)?;
 
     // Return raw JSON values - don't convert to async_graphql::Value
@@ -5107,8 +6871,53 @@ fn write_operand(
             serde_json::Value::Array(_) => serde_json::Value::String(array_literal(value)),
             other => other.clone(),
         },
+        // Its text is every digit that was written, the zeros at the end that
+        // give a `numeric` its scale included.
+        Some(pg_type) if is_exact_number(pg_type) => match value {
+            serde_json::Value::Number(number) if number.as_i64().is_none() => {
+                serde_json::Value::String(number.to_string())
+            }
+            other => other.clone(),
+        },
         _ => value.clone(),
     }
+}
+
+/// Whether a PostgreSQL type keeps every digit it is given.
+fn is_exact_number(pg_type: &str) -> bool {
+    let name = pg_type.split('(').next().unwrap_or(pg_type).trim();
+    matches!(name, "numeric" | "decimal")
+}
+
+/// A null written to a column that takes none, refused in Hasura's words.
+///
+/// PostgreSQL refuses it too, as a constraint the row broke. Hasura refuses
+/// it before there is a row: the column's type has no null in it, so the
+/// value is not one the request could have meant.
+fn null_refused(column: &postrust_core::schema_cache::Column, path: &str) -> async_graphql::Error {
+    let scalar = leaf_scalar_name(&crate::types::pg_type_to_graphql(&column.nominal_type));
+    at_path(
+        validation_error(format!("unexpected null value for type '{}'", scalar)),
+        path,
+    )
+}
+
+/// The column, if it is one that takes no null.
+async fn column_without_null(
+    schema_cache: &postrust_core::schema_cache::SchemaCacheRef,
+    schema_name: &str,
+    table_name: &str,
+    column: &str,
+) -> Option<postrust_core::schema_cache::Column> {
+    let guard = schema_cache.get().await.ok()?;
+    let cache = guard.as_ref()?;
+    let qi = postrust_core::api_request::QualifiedIdentifier::new(schema_name, table_name);
+    cache
+        .get_table(&qi)?
+        .columns
+        .values()
+        .find(|found| found.name == column && !found.nullable)
+        .cloned()
 }
 
 /// Whether a PostgreSQL type name is an array.
@@ -5269,10 +7078,14 @@ fn insert_row<'life>(
                 None => {
                     // A written value is keyed by the field it was sent under;
                     // the statement is written in the table's own columns.
-                    columns.insert(
-                        table_column_for(context.names, table, &key).to_string(),
-                        value,
-                    );
+                    let column = table_column_for(context.names, table, &key).to_string();
+                    if value.is_null() {
+                        let found = table.columns.values().find(|found| found.name == column);
+                        if let Some(found) = found.filter(|found| !found.nullable) {
+                            return Err(null_refused(found, &format!("{}.{}", context.row, key)));
+                        }
+                    }
+                    columns.insert(column, value);
                 }
                 Some(_) if value.is_null() => {
                     // `author: null` is a row with no author, not a row whose
@@ -5394,7 +7207,7 @@ fn insert_row<'life>(
             table_name,
             crate::role::Verb::Insert,
         )
-        .map_err(|fault| coded_error(fault.code(), fault.to_string()))?
+        .map_err(|fault| refused(&fault, crate::role::Verb::Insert))?
         {
             columns.insert(column, value);
         }
@@ -5406,6 +7219,10 @@ fn insert_row<'life>(
         // clause so a predicate on it can number its parameters after theirs.
         let column_names: Vec<&str> = columns.keys().map(|k| k.as_str()).collect();
         let mut conflict_values: Vec<serde_json::Value> = Vec::new();
+        // Whether the statement may overwrite a row rather than add one, and
+        // the value it leaves in `OVERWRITE_SETTING` when it does.
+        let mut overwrites = false;
+        let mut overwrite_mark: Option<String> = None;
         let conflict_sql = match &context.on_conflict {
             Some(serde_json::Value::Object(spec)) => {
                 let constraint = spec.get("constraint").and_then(|v| v.as_str());
@@ -5445,6 +7262,7 @@ fn insert_row<'life>(
                         postrust_sql::escape_ident(constraint)
                     )
                 } else {
+                    overwrites = true;
                     // An `ON CONFLICT DO UPDATE` is an update, so the update
                     // permission's presets are written here too -- and a
                     // column a preset writes does not also take its value from
@@ -5457,7 +7275,7 @@ fn insert_row<'life>(
                         table_name,
                         crate::role::Verb::Update,
                     )
-                    .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+                    .map_err(|fault| refused(&fault, crate::role::Verb::Update))?;
 
                     // Numbered after the row's own values and before the
                     // predicate below, because `SET` is written before `WHERE`
@@ -5510,7 +7328,7 @@ fn insert_row<'life>(
                         crate::role::Verb::Update,
                     )?;
                     let requested = spec.get("where").filter(|f| !f.is_null()).cloned();
-                    let condition = match and_predicates(requested, granted) {
+                    let condition = match and_predicates(requested, granted)? {
                         Some(filter) => {
                             let filter = &filter;
                             let type_name = context
@@ -5525,7 +7343,11 @@ fn insert_row<'life>(
                                 context.names,
                             )
                             .under_alias(WRITTEN_ROW)
-                            .with_resolution(context.cache, context.relationships);
+                            .with_resolution(context.cache, context.relationships)
+                            // The request's half follows relationships as the
+                            // caller; the permission's half is marked, and is
+                            // compiled as the server.
+                            .for_caller(context.caller);
                             let mut alias_counter = 0usize;
                             build_condition(
                                 filter,
@@ -5534,10 +7356,39 @@ fn insert_row<'life>(
                                 &mut conflict_values,
                                 &mut alias_counter,
                             )?
-                            .map(|sql| format!(" WHERE {}", sql))
-                            .unwrap_or_default()
                         }
-                        None => String::new(),
+                        None => None,
+                    };
+                    // Where the update permission has a check, the statement
+                    // says which write it turned out to be. This is evaluated
+                    // only for a row that is already there, and what it sets
+                    // is read back in `RETURNING` -- see the check below.
+                    let checked = crate::role::write_check(
+                        &context.caller,
+                        context.names,
+                        schema_name,
+                        table_name,
+                        crate::role::Verb::Update,
+                    )
+                    .map_err(|fault| refused(&fault, crate::role::Verb::Update))?
+                    .is_some();
+                    let marked = checked.then(|| {
+                        let mark = OVERWRITE_MARK
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .to_string();
+                        conflict_values.push(serde_json::Value::String(mark.clone()));
+                        overwrite_mark = Some(mark);
+                        format!(
+                            "set_config('{}', ${}::text, true) IS NOT NULL",
+                            OVERWRITE_SETTING, param_idx
+                        )
+                    });
+                    let condition = match (marked, condition) {
+                        (None, None) => String::new(),
+                        (Some(only), None) | (None, Some(only)) => format!(" WHERE {}", only),
+                        (Some(marked), Some(condition)) => {
+                            format!(" WHERE {} AND ({})", marked, condition)
+                        }
                     };
                     format!(
                         " ON CONFLICT ON CONSTRAINT {} DO UPDATE SET {}{}",
@@ -5575,38 +7426,71 @@ fn insert_row<'life>(
             context.names,
         );
         let (check_sql, check_values) = {
-            let check = crate::role::write_check(
-                &context.caller,
-                context.names,
-                schema_name,
-                table_name,
-                crate::role::Verb::Insert,
-            )
-            .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
-            match check {
-                None => (String::new(), Vec::new()),
-                Some(check) => {
-                    let mut values = Vec::new();
-                    let mut param_idx = column_names.len() + conflict_values.len() + 1;
-                    let mut alias_counter = 0usize;
-                    match build_condition(
+            let mut values = Vec::new();
+            let mut param_idx = column_names.len() + conflict_values.len() + 1;
+            let mut alias_counter = 0usize;
+            let mut compile = |verb| -> Result<Option<String>, async_graphql::Error> {
+                let check = crate::role::write_check(
+                    &context.caller,
+                    context.names,
+                    schema_name,
+                    table_name,
+                    verb,
+                )
+                .map_err(|fault| refused(&fault, verb))?;
+                match check {
+                    None => Ok(None),
+                    Some(check) => build_condition(
                         &check,
                         &check_scope,
                         &mut param_idx,
                         &mut values,
                         &mut alias_counter,
-                    )? {
-                        None => (String::new(), Vec::new()),
-                        Some(sql) => (
-                            format!(
-                                ", ({}) AS {}",
-                                sql,
-                                postrust_sql::escape_ident(CHECK_COLUMN)
-                            ),
-                            values,
-                        ),
-                    }
+                    ),
                 }
+            };
+            let inserted = compile(crate::role::Verb::Insert)?;
+            // `ON CONFLICT DO UPDATE` writes one of two rows, and which one is
+            // known only once it is written: a new row answers to the insert
+            // permission's check and an overwritten one to the update
+            // permission's. The conflict clause's `WHERE` is evaluated only
+            // for a row that is already there, and leaves this statement's
+            // own mark in a transaction-local setting when it is; a row the
+            // statement inserted never sets it, and a mark left by an earlier
+            // statement of the transaction is not this one's. Not `xmax = 0`,
+            // which is how Hasura tells them apart: PostgreSQL 12 and later
+            // refuse a system column in the `RETURNING` of an insert through
+            // a partitioned table. An update permission with no check leaves
+            // the insert check deciding both, which is Hasura's rule; one
+            // whose check is `{}` is read the same way, which is stricter.
+            let updated = match overwrites {
+                true => compile(crate::role::Verb::Update)?,
+                false => None,
+            };
+            let check = match (inserted, updated, &overwrite_mark) {
+                (inserted, Some(updated), Some(mark)) => {
+                    values.push(serde_json::Value::String(mark.clone()));
+                    Some(format!(
+                        "CASE WHEN current_setting('{}', true) = ${}::text \
+                         THEN ({}) ELSE ({}) END",
+                        OVERWRITE_SETTING,
+                        param_idx,
+                        updated,
+                        inserted.as_deref().unwrap_or("true")
+                    ))
+                }
+                (inserted, _, _) => inserted,
+            };
+            match check {
+                None => (String::new(), Vec::new()),
+                Some(sql) => (
+                    format!(
+                        ", ({}) AS {}",
+                        sql,
+                        postrust_sql::escape_ident(CHECK_COLUMN)
+                    ),
+                    values,
+                ),
             }
         };
 
@@ -5620,17 +7504,16 @@ fn insert_row<'life>(
                 postrust_sql::escape_ident(table_name),
                 qualified_table,
                 conflict_sql,
-                row_json(&qualified_table, &column_types),
+                written_row_json(
+                    context.names,
+                    schema_name,
+                    table_name,
+                    &qualified_table,
+                    &column_types
+                ),
                 check_sql
             );
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for value in &conflict_values {
-                query = bind_json_value(query, value);
-            }
-            for value in &check_values {
-                query = bind_json_value(query, value);
-            }
-            query
+            statement(sql, conflict_values.iter().chain(&check_values))
                 .fetch_optional(&mut *conn)
                 .await
                 // A constraint the write violated is reported against the rows
@@ -5660,28 +7543,32 @@ fn insert_row<'life>(
                     .join(", "),
                 placeholders.join(", "),
                 conflict_sql,
-                row_json(&qualified_table, &column_types),
+                written_row_json(
+                    context.names,
+                    schema_name,
+                    table_name,
+                    &qualified_table,
+                    &column_types
+                ),
                 check_sql
             );
             trace!("Executing INSERT SQL: {}", sql);
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for column in &names {
-                if let Some(value) = columns.get(*column) {
-                    query = bind_json_value(query, &write_operand(&column_types, column, value));
-                }
-            }
-            for value in &conflict_values {
-                query = bind_json_value(query, value);
-            }
-            for value in &check_values {
-                query = bind_json_value(query, value);
-            }
-            query
-                .fetch_optional(&mut *conn)
-                .await
-                // A constraint the write violated is reported against the rows
-                // the statement was given, which is where Hasura reports it.
-                .map_err(|error| at_path(database_error(error), &context.objects))?
+            let written: Vec<serde_json::Value> = names
+                .iter()
+                .filter_map(|column| {
+                    let value = columns.get(*column)?;
+                    Some(write_operand(&column_types, column, value))
+                })
+                .collect();
+            statement(
+                sql,
+                written.iter().chain(&conflict_values).chain(&check_values),
+            )
+            .fetch_optional(&mut *conn)
+            .await
+            // A constraint the write violated is reported against the rows
+            // the statement was given, which is where Hasura reports it.
+            .map_err(|error| at_path(database_error(error), &context.objects))?
         };
 
         // `DO NOTHING` writes nothing and returns nothing, which is the answer
@@ -5813,6 +7700,34 @@ struct InsertContext<'a> {
     conflict: String,
 }
 
+/// Written rows under the names their columns are exposed by, for those that
+/// cannot be read again under them.
+fn exposed_rows(
+    rows: Vec<Value>,
+    table: &postrust_core::schema_cache::Table,
+    names: &crate::names::NameOverrides,
+) -> Vec<Value> {
+    if !names.renames_columns(&table.schema, &table.name) {
+        return rows;
+    }
+    rows.into_iter()
+        .map(|row| match row {
+            Value::Object(columns) => Value::Object(
+                columns
+                    .into_iter()
+                    .map(|(column, value)| {
+                        let exposed = names
+                            .column(&table.schema, &table.name, &column)
+                            .map(async_graphql::Name::new);
+                        (exposed.unwrap_or(column), value)
+                    })
+                    .collect(),
+            ),
+            other => other,
+        })
+        .collect()
+}
+
 /// Re-read written rows so that a mutation's `returning` can carry
 /// relationships and computed fields.
 ///
@@ -5850,9 +7765,16 @@ async fn reread_returning(
     let Some(table) = cache.get_table(&qi) else {
         return Ok(rows);
     };
-    if table.pk_cols.is_empty() {
-        // Nothing to identify the rows by. The columns are still right.
-        return Ok(rows);
+    if table.pk_cols.is_empty()
+        || names
+            .listed_columns(schema_name, table_name)
+            .is_some_and(|listed| !table.pk_cols.iter().all(|key| listed.contains(key)))
+    {
+        // Nothing to identify the rows by, or nothing this role may: the key
+        // is in neither what came back nor what it could look for. The
+        // columns are still right, once they are called what they are exposed
+        // as.
+        return Ok(exposed_rows(rows, table, names));
     }
 
     let mut param_idx = 1usize;
@@ -5899,10 +7821,22 @@ async fn reread_returning(
             let Some(value) = map.get(&async_graphql::Name::new(column)) else {
                 return Ok(rows);
             };
+            // Cast to the key's own type: a `uuid` key comes back as text,
+            // and `uuid = text` is not a comparison PostgreSQL has -- the
+            // write failed, and was rolled back, for wanting its own row.
+            // Only a key that came back as text, as a comparison is cast
+            // anywhere else here.
+            let cast = match table.columns.get(column) {
+                Some(key) if value_to_json(value).is_string() => {
+                    format!("::{}", key.nominal_type)
+                }
+                _ => String::new(),
+            };
             parts.push(format!(
-                "{} = ${}",
+                "{} = ${}{}",
                 postrust_sql::escape_ident(column),
-                param_idx
+                param_idx,
+                cast
             ));
             values.push(value_to_json(value));
             param_idx += 1;
@@ -5927,9 +7861,10 @@ async fn reread_returning(
     }
 
     let sql = format!(
-        "SELECT {} FROM (SELECT {} FROM (SELECT * FROM {}.{} WHERE {}) AS src) AS pgrst_r",
+        "SELECT {} FROM (SELECT {} FROM (SELECT {} FROM {}.{} WHERE {}) AS src) AS pgrst_r",
         row_json("pgrst_r", &exposed_column_types(table, names)),
         projection,
+        names.row_columns(schema_name, table_name, None),
         postrust_sql::escape_ident(schema_name),
         postrust_sql::escape_ident(table_name),
         conditions.join(" OR ")
@@ -5974,8 +7909,11 @@ async fn execute_insert(
         }
     };
 
+    // `insert_x(objects: [])` writes nothing and says so. A client that
+    // builds the list from what it has to save sends an empty one when it has
+    // nothing, and Hasura answers `affected_rows: 0` rather than an error.
     if objects_array.is_empty() {
-        return Err(async_graphql::Error::new("objects cannot be empty"));
+        return Ok((Vec::new(), 0));
     }
 
     let mut guard = write_tx(gql_ctx, pool).await?;
@@ -6046,6 +7984,84 @@ fn mutation_result<'a>(rows: Vec<Value>, affected: usize, by_key: bool) -> Optio
 /// or from this module, never from the request: identifiers, each quoted with
 /// `postrust_sql::escape_ident` first, the catalog's type names, and SQL
 /// written here.
+/// `sql` with `values` bound, each as the type its JSON has.
+///
+/// sqlx keeps each statement it prepares, on the connection, under its text
+/// alone, and a prepared statement has the parameter types it was prepared
+/// with. `total: 5` and then `total: 5.5` are the same text with an `int8`
+/// and then a `float8` behind the same `$1`; the second was sent to the
+/// statement prepared for the first, and PostgreSQL read its bytes as the
+/// other type: 5.5 stored as 4617878467915022336. So the text says which
+/// types it was prepared with, where they are not all text, and a statement
+/// is only ever sent the types it has.
+fn statement<'v>(
+    sql: impl AsRef<str>,
+    values: impl IntoIterator<Item = &'v serde_json::Value>,
+) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    let values: Vec<&serde_json::Value> = values.into_iter().collect();
+    let types: String = values.iter().map(|value| bound_as(value)).collect();
+    let sql = sql.as_ref();
+    let mut query = match types.chars().any(|ty| ty != 't') {
+        true => sqlx::query(AssertSqlSafe(format!("{sql}\n/* {types} */"))),
+        false => sqlx::query(AssertSqlSafe(sql.to_string())),
+    };
+    for value in values {
+        query = bind_json_value(query, value);
+    }
+    query
+}
+
+/// The type [`bind_json_value`] binds a value as, as one letter. The two
+/// change together.
+fn bound_as(value: &serde_json::Value) -> char {
+    match value {
+        serde_json::Value::Bool(_) => 'b',
+        serde_json::Value::Number(n) if n.as_i64().is_some() => 'i',
+        serde_json::Value::Number(n) => match exact_number(n) {
+            Some(exact) if exact == 0 => 'f',
+            Some(_) => 'n',
+            None => 't',
+        },
+        // A null is an absent string, and everything else is written out.
+        _ => 't',
+    }
+}
+
+/// A number that is no `int8`, as a `numeric` with every digit it was given.
+///
+/// Never as a double. PostgreSQL compares a `numeric` column with a double by
+/// making a double of the column, so `{_eq: 20000000000000000002}` was true of
+/// every amount near it, and an update or a delete meant for one row reached
+/// them all. A `numeric` parameter is exact, and beside a `float8` column
+/// PostgreSQL makes of it the double that was written.
+///
+/// None for one with more digits or a larger exponent than is worth expanding
+/// here. That is sent as text, which is exact as well: see [`sent_as_text`].
+fn exact_number(number: &serde_json::Number) -> Option<sqlx::types::BigDecimal> {
+    /// Beyond any double, and far within what a `numeric` holds.
+    const LONGEST: usize = 1000;
+
+    let text = number.to_string();
+    let exponent = match text.split_once(['e', 'E']) {
+        Some((_, exponent)) => exponent.parse::<i32>().ok()?,
+        None => 0,
+    };
+    if text.len() > LONGEST || exponent.unsigned_abs() as usize > LONGEST {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Whether a scalar reaches PostgreSQL as text, and so has to be told what it
+/// is compared with.
+fn sent_as_text(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::String(_) => true,
+        serde_json::Value::Number(_) => bound_as(value) == 't',
+        _ => false,
+    }
+}
+
 fn bind_json_value<'q>(
     query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     value: &serde_json::Value,
@@ -6056,10 +8072,13 @@ fn bind_json_value<'q>(
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 query.bind(i)
-            } else if let Some(f) = n.as_f64() {
-                query.bind(f)
             } else {
-                query.bind(n.to_string())
+                match exact_number(n) {
+                    // A zero is exact as a double too, and keeps its sign.
+                    Some(exact) if exact == 0 => query.bind(n.as_f64().unwrap_or_default()),
+                    Some(exact) => query.bind(exact),
+                    None => query.bind(n.to_string()),
+                }
             }
         }
         serde_json::Value::String(s) => query.bind(s.clone()),
@@ -6110,7 +8129,7 @@ async fn execute_update(
         table_name,
         crate::role::Verb::Update,
     )
-    .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+    .map_err(|fault| refused(&fault, crate::role::Verb::Update))?;
     let preset_columns: HashSet<&str> = preset.iter().map(|(name, _)| name.as_str()).collect();
     for (column, value) in &preset {
         let placeholder =
@@ -6147,6 +8166,13 @@ async fn execute_update(
                      changed by one operator at a time",
                     column
                 )));
+            }
+            if *operator == "_set" && value.is_null() {
+                let found =
+                    column_without_null(&gql_ctx.schema_cache, schema_name, table_name, column);
+                if let Some(found) = found.await {
+                    return Err(null_refused(&found, "$"));
+                }
             }
             let quoted = postrust_sql::escape_ident(column);
             // `_set` writes the column and `_inc` adds to it, so both take a
@@ -6231,9 +8257,14 @@ async fn execute_update(
     let cache = guard
         .as_ref()
         .ok_or_else(|| async_graphql::Error::new("schema cache is not loaded"))?;
+    //
+    // As the caller, so that a relationship it follows reaches only the rows
+    // the caller may read: which rows an update matched is an answer about
+    // the rows it was matched through.
     let scope = WhereScope::table(schema_name, table_name, type_name, names)
         .under_alias(WRITTEN_ROW)
-        .with_resolution(cache, relationships);
+        .with_resolution(cache, relationships)
+        .for_caller(gql_ctx.caller());
     let (where_sql, where_values) = build_where_clause(where_clause.as_ref(), param_idx, &scope)?;
 
     // An absent or unrecognised `where` argument yields an empty clause, which
@@ -6256,7 +8287,8 @@ async fn execute_update(
         schema_name,
         table_name,
         crate::role::Verb::Update,
-        &scope,
+        // The server's own predicate, so not evaluated as the caller.
+        &scope.as_system(),
         param_idx + where_values.len(),
     )?;
 
@@ -6267,29 +8299,24 @@ async fn execute_update(
         postrust_sql::escape_ident(WRITTEN_ROW),
         set_parts.join(", "),
         where_sql,
-        row_json(&postrust_sql::escape_ident(WRITTEN_ROW), &column_types),
+        written_row_json(
+            names,
+            schema_name,
+            table_name,
+            &postrust_sql::escape_ident(WRITTEN_ROW),
+            &column_types
+        ),
         check_sql
     );
 
     trace!("Executing UPDATE SQL: {}", sql);
 
-    // Build query with parameters
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-
-    // Bind SET values
-    for val in &set_values {
-        query = bind_json_value(query, val);
-    }
-
-    // Bind WHERE values
-    for val in &where_values {
-        query = bind_json_value(query, val);
-    }
-
-    // And the check's, last, because `RETURNING` is.
-    for val in &check_values {
-        query = bind_json_value(query, val);
-    }
+    // What is set, then what narrows it, and the check's last, because
+    // `RETURNING` is.
+    let query = statement(
+        sql,
+        set_values.iter().chain(&where_values).chain(&check_values),
+    );
 
     let mut guard = write_tx(gql_ctx, pool).await?;
     let conn = guard.as_mut().expect("write_tx opens one");
@@ -6322,7 +8349,7 @@ fn permission_check_sql(
     start_param_idx: usize,
 ) -> Result<(String, Vec<serde_json::Value>), async_graphql::Error> {
     let check = crate::role::write_check(&gql_ctx.caller(), names, schema_name, table_name, verb)
-        .map_err(|fault| coded_error(fault.code(), fault.to_string()))?;
+        .map_err(|fault| refused(&fault, verb))?;
     let Some(check) = check else {
         return Ok((String::new(), Vec::new()));
     };
@@ -6354,6 +8381,14 @@ fn permission_check_sql(
 
 /// The column a permission's check is returned in.
 const CHECK_COLUMN: &str = "pgrst_permission_check";
+
+/// The transaction-local setting an upsert leaves its mark in when it
+/// overwrites a row, so that `RETURNING` can tell which check applies.
+const OVERWRITE_SETTING: &str = "pgrst.upsert_overwrote";
+
+/// The next mark. One per statement, so that a row one upsert overwrote does
+/// not make the next upsert of the same transaction look like an overwrite.
+static OVERWRITE_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Refuse the whole write if any row it produced fails the permission's check.
 ///
@@ -6412,11 +8447,13 @@ async fn execute_delete(
 
     // Build WHERE clause. It can follow a relationship -- `delete_article(where:
     // {author: {id: {_eq: 2}}})` is the article-by-author delete anyone writes
-    // -- so the scope is given the schema to resolve one with.
+    // -- so the scope is given the schema to resolve one with, and the caller
+    // whose permissions decide which related rows it may be matched through.
     let scope = WhereScope::table(schema_name, table_name, type_name, names)
         .under_alias(WRITTEN_ROW)
-        .with_resolution(cache, relationships);
-    let (where_sql, mut values) = build_where_clause(where_clause.as_ref(), 1, &scope)?;
+        .with_resolution(cache, relationships)
+        .for_caller(gql_ctx.caller());
+    let (where_sql, values) = build_where_clause(where_clause.as_ref(), 1, &scope)?;
 
     // An absent or unrecognised `where` argument yields an empty clause, which
     // would delete every row in the table. Refuse instead.
@@ -6429,16 +8466,21 @@ async fn execute_delete(
     }
 
     // A relationship or computed field asked for in `returning` cannot be read
-    // afterwards -- the rows are gone by then, which is why this used to answer
-    // the plain columns and then fail on a non-null list. Inside one statement
-    // the deleted rows are still a table: the delete goes in a CTE and the
-    // projection reads from it, while the rows it points at are still there.
+    // from the table afterwards -- the rows are gone by then. Nor may it be
+    // read in the statement that deletes them, which is what this did: one
+    // statement sees the database as it was before it ran, so the rows the
+    // delete cascaded to were still listed under the row that took them with
+    // it. So the delete answers its rows first, and what hangs off them is
+    // then read with those rows as the table, in the same transaction: what
+    // is gone is gone, and what a trigger changed has changed. It is what an
+    // update's `returning` shows too, read again after the write.
     let mut projection = String::new();
+    let mut read_values: Vec<serde_json::Value> = Vec::new();
     let renamed = cache
         .get_table(&qi)
         .and_then(|table| rename_projection(table, "src", names));
     if let Some(returning) = returning {
-        let mut param_idx = values.len() + 1;
+        let mut param_idx = 1usize;
         let mut alias_counter = 0usize;
         let embeds = build_embed_expressions(
             &gql_ctx.caller(),
@@ -6450,7 +8492,7 @@ async fn execute_delete(
             max_rows,
             &mut alias_counter,
             &mut param_idx,
-            &mut values,
+            &mut read_values,
             names,
         )?;
         let computed = match cache.get_table(&qi) {
@@ -6461,7 +8503,7 @@ async fn execute_delete(
                 names,
                 cache,
                 &mut param_idx,
-                &mut values,
+                &mut read_values,
             )?,
             None => Vec::new(),
         };
@@ -6478,48 +8520,84 @@ async fn execute_delete(
     }
 
     let written = postrust_sql::escape_ident(WRITTEN_ROW);
-    let sql = if projection.is_empty() && renamed.is_none() {
-        format!(
-            "DELETE FROM {}.{} AS {} {} RETURNING {}",
-            postrust_sql::escape_ident(schema_name),
-            postrust_sql::escape_ident(table_name),
-            written,
-            where_sql,
-            row_json(&written, &column_types)
-        )
-    } else {
-        format!(
-            "WITH pgrst_deleted AS (DELETE FROM {}.{} AS {} {} RETURNING {}.*) \
-             SELECT {} FROM (SELECT {}{} FROM pgrst_deleted AS src) AS pgrst_r",
-            postrust_sql::escape_ident(schema_name),
-            postrust_sql::escape_ident(table_name),
-            written,
-            where_sql,
-            written,
-            row_json("pgrst_r", &column_types),
-            renamed.unwrap_or_else(|| "src.*".to_string()),
-            projection
-        )
-    };
-
-    trace!("Executing DELETE SQL: {}", sql);
-
-    let mut query = sqlx::query(AssertSqlSafe(sql));
-    for val in &values {
-        query = bind_json_value(query, val);
-    }
-
+    let table_sql = format!(
+        "{}.{}",
+        postrust_sql::escape_ident(schema_name),
+        postrust_sql::escape_ident(table_name)
+    );
     let mut guard = write_tx(gql_ctx, pool).await?;
     let conn = guard.as_mut().expect("write_tx opens one");
-    let rows = query.fetch_all(&mut **conn).await.map_err(database_error)?;
 
-    let deleted: Vec<Value> = rows
-        .iter()
-        .filter_map(|row| row.try_get::<serde_json::Value, _>(0).ok())
-        .map(json_to_value)
-        .collect();
+    if projection.is_empty() {
+        let sql = match &renamed {
+            None => format!(
+                "DELETE FROM {} AS {} {} RETURNING {}",
+                table_sql,
+                written,
+                where_sql,
+                written_row_json(names, schema_name, table_name, &written, &column_types)
+            ),
+            Some(renamed) => format!(
+                "WITH pgrst_deleted AS (DELETE FROM {} AS {} {} RETURNING {}) \
+                 SELECT {} FROM (SELECT {} FROM pgrst_deleted AS src) AS pgrst_r",
+                table_sql,
+                written,
+                where_sql,
+                names.row_columns(schema_name, table_name, Some(WRITTEN_ROW)),
+                row_json("pgrst_r", &column_types),
+                renamed
+            ),
+        };
+        trace!("Executing DELETE SQL: {}", sql);
+        let rows = statement(sql, &values)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(database_error)?;
+        return Ok(rows
+            .iter()
+            .filter_map(|row| row.try_get::<serde_json::Value, _>(0).ok())
+            .map(json_to_value)
+            .collect());
+    }
 
-    Ok(deleted)
+    // The rows as one document, in the order they were deleted.
+    let sql = format!(
+        "WITH pgrst_deleted AS (DELETE FROM {} AS {} {} RETURNING {}) \
+         SELECT coalesce(json_agg(row_to_json(pgrst_deleted)), '[]'::json) FROM pgrst_deleted",
+        table_sql,
+        written,
+        where_sql,
+        names.row_columns(schema_name, table_name, Some(WRITTEN_ROW)),
+    );
+    trace!("Executing DELETE SQL: {}", sql);
+    let gone = statement(sql, &values)
+        .fetch_one(&mut **conn)
+        .await
+        .map_err(database_error)?
+        .try_get::<serde_json::Value, _>(0)
+        .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+    if gone.as_array().is_none_or(|rows| rows.is_empty()) {
+        return Ok(Vec::new());
+    }
+
+    // And read as the table they were rows of: a column the document does not
+    // have -- one this role may not read -- is null and is not selected.
+    read_values.push(gone);
+    let sql = format!(
+        "SELECT {} FROM (SELECT {}{} FROM (SELECT {} FROM \
+         json_populate_recordset(NULL::{}, ${}::json)) AS src) AS pgrst_r",
+        row_json("pgrst_r", &column_types),
+        renamed.unwrap_or_else(|| "src.*".to_string()),
+        projection,
+        names.row_columns(schema_name, table_name, None),
+        table_sql,
+        read_values.len(),
+    );
+    trace!("Reading what was deleted: {}", sql);
+    let deleted = execute_query_on(conn, &sql, &read_values).await?;
+    drop(guard);
+
+    Ok(deleted.into_iter().map(json_to_value).collect())
 }
 
 /// The predicate a role's permission adds to every read of one table.
@@ -6548,7 +8626,7 @@ fn permission_filter(
 ) -> Result<Option<serde_json::Value>, async_graphql::Error> {
     crate::role::row_filter(caller, names, schema, table, verb)
         .map(|filter| filter.map(|predicate| serde_json::json!({ PERMISSION: predicate })))
-        .map_err(|fault| coded_error(fault.code(), fault.to_string()))
+        .map_err(|fault| refused(&fault, verb))
 }
 
 /// The key a permission's own predicate is wrapped in on its way to the
@@ -6593,17 +8671,76 @@ fn permission_limit(
 /// downstream -- parameter numbering, relationship resolution, the `EXISTS`
 /// that a relationship predicate becomes -- happens once, in one place, for
 /// both halves.
+///
+/// And where the request's half is checked for what only a request can get
+/// wrong: see [`no_null_compared`]. Here because this is the last place the
+/// two are apart -- a permission is written by whoever runs the server, and is
+/// read as it always was.
 fn and_predicates(
     request: Option<serde_json::Value>,
     permission: Option<serde_json::Value>,
-) -> Option<serde_json::Value> {
-    match (request, permission) {
+) -> Result<Option<serde_json::Value>, async_graphql::Error> {
+    if let Some(request) = &request {
+        no_null_compared(request)?;
+    }
+    Ok(match (request, permission) {
         (None, None) => None,
         (Some(only), None) | (None, Some(only)) => Some(only),
         (Some(request), Some(permission)) => {
             Some(serde_json::json!({ "_and": [request, permission] }))
         }
+    })
+}
+
+/// Refuse a null where a comparison, or what it compares with, belongs.
+///
+/// `where: {id: {_eq: $id}}` with `$id` never set is a comparison with null,
+/// which is true of no row: the query answered nothing and the delete removed
+/// nothing, and neither said why. Hasura refuses both -- "unexpected null
+/// value" -- and so does this, since a client that forgot a variable is
+/// better told than answered. `{title: null}` is the same mistake one level
+/// up. `_is_null` is how null is asked about.
+///
+/// What is walked is a `<table>_bool_exp` as a client wrote it: a column over
+/// its comparisons, a relationship over another expression, an aggregate over
+/// its predicate. An object with an operator in it is a comparison and
+/// anything else is walked into, which reaches all three without knowing
+/// which is which.
+fn no_null_compared(expression: &serde_json::Value) -> Result<(), async_graphql::Error> {
+    let serde_json::Value::Object(fields) = expression else {
+        return Ok(());
+    };
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("_and" | "_or", serde_json::Value::Array(members)) => {
+                members.iter().try_for_each(no_null_compared)?
+            }
+            ("_and" | "_or" | "_not", _) => no_null_compared(value)?,
+            (_, serde_json::Value::Null) => {
+                return Err(validation_error(format!(
+                    "expected an object for the comparison on \"{}\", but found null",
+                    key
+                )))
+            }
+            (_, serde_json::Value::Object(inner)) => {
+                let compares = inner
+                    .keys()
+                    .any(|k| k.starts_with('_') && !matches!(k.as_str(), "_and" | "_or" | "_not"));
+                if !compares {
+                    no_null_compared(value)?;
+                    continue;
+                }
+                if let Some((operator, _)) = inner.iter().find(|(_, operand)| operand.is_null()) {
+                    return Err(validation_error(format!(
+                        "unexpected null value for \"{}\" on \"{}\"",
+                        operator, key
+                    )));
+                }
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// Build a WHERE clause from a boolean expression.
@@ -6683,6 +8820,10 @@ pub struct WhereScope<'a> {
     /// every path that has no caller to hand -- the mutation ones -- behaving
     /// as it did.
     caller: Option<crate::role::Caller<'a>>,
+    /// Whether what is written here is under an odd number of `_not`s, where
+    /// matching more rows lets fewer through. See the `_or` of
+    /// [`build_condition`].
+    negated: bool,
 }
 
 /// What a scope needs to follow a relationship.
@@ -6717,6 +8858,7 @@ impl<'a> WhereScope<'a> {
             names,
             resolution: None,
             caller: None,
+            negated: false,
         }
     }
 
@@ -6775,6 +8917,7 @@ impl<'a> WhereScope<'a> {
                 relationships,
             }),
             caller: None,
+            negated: false,
         }
     }
 
@@ -6809,6 +8952,7 @@ impl<'a> WhereScope<'a> {
             // the way into an EXISTS, and the far side has its own permission
             // to be narrowed by.
             caller: from.caller,
+            negated: from.negated,
         }
     }
 
@@ -6840,6 +8984,26 @@ impl<'a> WhereScope<'a> {
                 relationships: r.relationships,
             }),
             caller: None,
+            negated: self.negated,
+        }
+    }
+
+    /// The same scope on the other side of a `_not`.
+    fn negation(&self) -> WhereScope<'a> {
+        WhereScope {
+            qualified: self.qualified.clone(),
+            sql_ref: self.sql_ref.clone(),
+            row_ref: self.row_ref.clone(),
+            type_name: self.type_name.clone(),
+            root_ref: self.root_ref.clone(),
+            root_qualified: self.root_qualified.clone(),
+            names: self.names,
+            resolution: self.resolution.as_ref().map(|r| WhereResolution {
+                cache: r.cache,
+                relationships: r.relationships,
+            }),
+            caller: self.caller,
+            negated: !self.negated,
         }
     }
 
@@ -7063,6 +9227,27 @@ fn column_comparison(op: &str) -> Option<&'static str> {
 }
 
 /// One boolean expression, as SQL. `None` where it constrains nothing.
+/// Refuse what is not an expression where one belongs.
+///
+/// A null there -- written, or a variable nobody set -- was read as no
+/// condition at all, and no condition is every row: `delete_project(where:
+/// {owner: null})` deleted every project the role could. Hasura refuses it
+/// ("expected an object ... but found null"), and a filter that is not there
+/// is not one to guess at.
+fn expression(value: &serde_json::Value, under: &str) -> Result<(), async_graphql::Error> {
+    match value {
+        serde_json::Value::Object(_) => Ok(()),
+        other => Err(validation_error(format!(
+            "expected an object for the expression under \"{}\", but found {}",
+            under,
+            match other {
+                serde_json::Value::Null => "null".to_string(),
+                other => other.to_string(),
+            }
+        ))),
+    }
+}
+
 fn build_condition(
     value: &serde_json::Value,
     scope: &WhereScope<'_>,
@@ -7081,17 +9266,43 @@ fn build_condition(
             // An empty `_and` is true and an empty `_or` is false, which is
             // what SQL's own identities give: nothing to AND constrains
             // nothing, nothing to OR matches nothing.
+            //
+            // A member that constrains nothing, `{}`, is true of every row,
+            // and so is an `_or` it is in: that is how Hasura reads it. Here
+            // it is left out of an `_or`, which lets fewer rows through --
+            // except under a `_not`, where the fewer the `_or` matches the
+            // more get through: `_not: {_or: [{}]}` was every row, and is no
+            // row in Hasura. So there it is read as Hasura reads it, and
+            // either way no more rows match than Hasura would give.
             "_and" | "_or" => {
-                let members = val.as_array().ok_or_else(|| {
-                    async_graphql::Error::new(format!("\"{}\" takes a list of expressions", key))
-                })?;
-                let mut parts = Vec::new();
-                for member in members {
-                    if let Some(sql) =
-                        build_condition(member, scope, param_idx, values, alias_counter)?
-                    {
-                        parts.push(sql);
+                // One expression where a list belongs is a list of one: the
+                // coercion GraphQL gives every list input, and Hasura with it.
+                let one;
+                let members = match val {
+                    serde_json::Value::Array(members) => members,
+                    serde_json::Value::Object(_) => {
+                        one = vec![val.clone()];
+                        &one
                     }
+                    _ => {
+                        return Err(async_graphql::Error::new(format!(
+                            "\"{}\" takes a list of expressions",
+                            key
+                        )))
+                    }
+                };
+                let mut parts = Vec::new();
+                let mut unconstrained = false;
+                for member in members {
+                    expression(member, key)?;
+                    match build_condition(member, scope, param_idx, values, alias_counter)? {
+                        Some(sql) => parts.push(sql),
+                        None => unconstrained = true,
+                    }
+                }
+                if key == "_or" && unconstrained && scope.negated {
+                    conditions.push("true".to_string());
+                    continue;
                 }
                 if parts.is_empty() {
                     if key == "_or" {
@@ -7103,8 +9314,15 @@ fn build_condition(
                 conditions.push(format!("({})", parts.join(joiner)));
             }
             "_not" => {
-                if let Some(sql) = build_condition(val, scope, param_idx, values, alias_counter)? {
-                    conditions.push(format!("NOT ({})", sql));
+                expression(val, key)?;
+                match build_condition(val, &scope.negation(), param_idx, values, alias_counter)? {
+                    Some(sql) => conditions.push(format!("NOT ({})", sql)),
+                    // An expression that constrains nothing is true of every
+                    // row, and its negation is true of none. Leaving it out,
+                    // as for the others, would read `{"_not": {}}` as every
+                    // row where Hasura reads it as no row -- and in a
+                    // permission's filter that is the whole table.
+                    None => conditions.push("false".to_string()),
                 }
             }
             // A permission's own predicate, which is the server's rather
@@ -7134,6 +9352,7 @@ fn build_condition(
             // parent row, which is also what it means for a to-one
             // relationship, where the subquery simply cannot match twice.
             name if scope.relationship(name).is_some() => {
+                expression(val, key)?;
                 let relationship = scope.relationship(name).expect("just checked");
                 conditions.push(exists_sql(
                     &relationship,
@@ -7158,6 +9377,7 @@ fn build_condition(
                     .strip_suffix("_aggregate")
                     .and_then(|rel| scope.relationship(rel))
                     .expect("just checked");
+                expression(val, key)?;
                 conditions.push(aggregate_predicate_sql(
                     &relationship,
                     val,
@@ -7266,12 +9486,7 @@ fn exists_sql(
     // the parent row -- where a key relationship is correlated by columns.
     let (source, mut correlation) = match &plan.function {
         Some(function) => (
-            format!(
-                "{}.{}({})",
-                postrust_sql::escape_ident(&function.schema),
-                postrust_sql::escape_ident(&function.name),
-                scope.row_ref
-            ),
+            computed_relationship_call(cache, &plan, function, &scope.row_ref),
             Vec::new(),
         ),
         None => {
@@ -7309,26 +9524,8 @@ fn exists_sql(
     // asks whether a related row exists, and a row this caller may not read is
     // one it may not learn the existence of either -- so the child's filter
     // narrows the EXISTS exactly as it narrows a read of the same table.
-    if let Some(caller) = &child_scope.caller {
-        // Through `permission_predicate` rather than `role::read_predicate`,
-        // so the far side's filter is marked as the server's own -- see
-        // `PERMISSION`. Without the mark it was compiled as the caller, and a
-        // filter that follows a relationship of its own then needed a
-        // permission on *that* table: `dml_rbp_tasks` is filtered through
-        // `grants`, which the role reading tasks may not read.
-        let permission = permission_predicate(
-            caller,
-            child_scope.names,
-            &plan.foreign_schema,
-            &plan.foreign_table,
-        )?;
-        if let Some(predicate) = permission {
-            if let Some(sql) =
-                build_condition(&predicate, &child_scope, param_idx, values, alias_counter)?
-            {
-                correlation.push(format!("({})", sql));
-            }
-        }
+    if let Some(sql) = related_permission_sql(&child_scope, param_idx, values, alias_counter)? {
+        correlation.push(sql);
     }
     if correlation.is_empty() {
         correlation.push("true".to_string());
@@ -7423,6 +9620,44 @@ fn table_exists_sql(
     ))
 }
 
+/// The select permission on a related table, as a condition over its alias.
+///
+/// Everything a request can ask about a row's relatives -- whether one exists,
+/// how many there are, which sorts first -- is answered from the relatives the
+/// caller may read, and this is what narrows them. `None` where nothing does:
+/// a scope with no caller is a permission's own predicate, which the server
+/// evaluates as itself.
+///
+/// Through `permission_predicate` rather than `role::read_predicate`, so the
+/// far side's filter is marked as the server's own -- see `PERMISSION`.
+/// Without the mark it was compiled as the caller, and a filter that follows a
+/// relationship of its own then needed a permission on *that* table:
+/// `dml_rbp_tasks` is filtered through `grants`, which the role reading tasks
+/// may not read.
+fn related_permission_sql(
+    scope: &WhereScope<'_>,
+    param_idx: &mut usize,
+    values: &mut Vec<serde_json::Value>,
+    alias_counter: &mut usize,
+) -> Result<Option<String>, async_graphql::Error> {
+    let Some(caller) = &scope.caller else {
+        return Ok(None);
+    };
+    let permission = permission_predicate(
+        caller,
+        scope.names,
+        &scope.qualified.schema,
+        &scope.qualified.name,
+    )?;
+    let Some(predicate) = permission else {
+        return Ok(None);
+    };
+    Ok(
+        build_condition(&predicate, scope, param_idx, values, alias_counter)?
+            .map(|sql| format!("({})", sql)),
+    )
+}
+
 /// A predicate over an aggregate of a related set, as SQL.
 ///
 /// `{count: {predicate: {_gt: 2}, filter: {...}}}` becomes a scalar subselect
@@ -7466,12 +9701,20 @@ fn aggregate_predicate_sql(
     }
 
     let mut conditions: Vec<String> = Vec::new();
+    // A question about the set that asks nothing, or asks it of a null, was
+    // "true" of every row: see `expression`.
+    if over.is_empty() {
+        return Err(validation_error(format!(
+            "\"{}_aggregate\" needs something to ask of the rows, such as \"count\"",
+            relationship.name
+        )));
+    }
     for (function, spec) in over {
-        if spec.is_null() {
-            continue;
-        }
         let serde_json::Value::Object(spec) = spec else {
-            continue;
+            return Err(validation_error(format!(
+                "\"{}\" over \"{}\" takes an object with a predicate",
+                function, relationship.name
+            )));
         };
         let Some(predicate) = spec.get("predicate").filter(|p| !p.is_null()) else {
             return Err(validation_error(format!(
@@ -7494,12 +9737,7 @@ fn aggregate_predicate_sql(
         // the key, or by handing the parent row to the function.
         let (source, mut correlation) = match &plan.function {
             Some(routine) => (
-                format!(
-                    "{}.{}({})",
-                    postrust_sql::escape_ident(&routine.schema),
-                    postrust_sql::escape_ident(&routine.name),
-                    scope.row_ref
-                ),
+                computed_relationship_call(cache, &plan, routine, &scope.row_ref),
                 Vec::new(),
             ),
             None => {
@@ -7529,6 +9767,12 @@ fn aggregate_predicate_sql(
             {
                 correlation.push(format!("({})", sql));
             }
+        }
+        // The far side's own permission, as in `exists_sql`: "more than five
+        // articles" is a question about the articles this caller may read,
+        // and counting the others would answer it from rows it may not.
+        if let Some(sql) = related_permission_sql(&child_scope, param_idx, values, alias_counter)? {
+            correlation.push(sql);
         }
         if correlation.is_empty() {
             correlation.push("true".to_string());
@@ -7791,6 +10035,8 @@ fn comparison_sql(
                     )))
                 }
             };
+            // A null here was no condition: see `expression`.
+            expression(comparisons, target)?;
             let serde_json::Value::Object(ops) = comparisons else {
                 continue;
             };
@@ -7870,6 +10116,66 @@ fn comparison_sql(
         ));
     }
 
+    // An array column is compared with an array: in order, as PostgreSQL
+    // orders arrays, or by what it contains. The array goes over as one
+    // parameter in PostgreSQL's own text for one, cast to the column's type --
+    // what a write of the same column binds, so an element is read as what the
+    // column holds. Text that is not a list is that text already: how a
+    // permission written for Hasura spells an array, and what a session
+    // variable holding one is.
+    if let Some(array_type) = column_type.filter(|pg_type| is_array_type(pg_type)) {
+        let mut array = |operand: &serde_json::Value| {
+            let text = match operand {
+                serde_json::Value::Array(_) => array_literal(operand),
+                serde_json::Value::String(text) => text.clone(),
+                _ => {
+                    return Err(validation_error(format!(
+                        "the \"{}\" comparison on \"{}\" takes a list: the column is an array",
+                        op, column
+                    )))
+                }
+            };
+            values.push(serde_json::Value::String(text));
+            *param_idx += 1;
+            Ok(format!("${}::{}", *param_idx - 1, array_type))
+        };
+        let operator = match op {
+            "_eq" => Some("="),
+            "_neq" => Some("<>"),
+            "_gt" => Some(">"),
+            "_gte" => Some(">="),
+            "_lt" => Some("<"),
+            "_lte" => Some("<="),
+            "_contains" => Some("@>"),
+            "_contained_in" => Some("<@"),
+            _ => None,
+        };
+        if let Some(operator) = operator {
+            return Ok(format!("{} {} {}", quoted, operator, array(operand)?));
+        }
+        if matches!(op, "_in" | "_nin") {
+            let arrays = operand.as_array().ok_or_else(|| {
+                validation_error(format!(
+                    "the \"{}\" comparison on \"{}\" takes a list of lists",
+                    op, column
+                ))
+            })?;
+            if arrays.is_empty() {
+                return Ok(if op == "_in" { "false" } else { "true" }.to_string());
+            }
+            let written = arrays
+                .iter()
+                .map(&mut array)
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!(
+                "{} {} ({})",
+                quoted,
+                if op == "_in" { "IN" } else { "NOT IN" },
+                written.join(", ")
+            ));
+        }
+    }
+
     // Comparisons binding exactly one parameter, by the SQL they become.
     let binary = match op {
         "_eq" => Some("="),
@@ -7901,7 +10207,15 @@ fn comparison_sql(
         // a JSON string, which is not the same text as `latest`. Binding the
         // bare string answered `invalid input syntax for type json`, so what
         // goes over the wire is the value as it is written in JSON.
+        //
+        // A document column compared with a document is the same: `meta:
+        // {_eq: {kind: "b"}}` went over as text with nothing to say it was
+        // more, and `jsonb = text` is no operator.
+        let whole_document = matches!(column_type, Some("json" | "jsonb"))
+            && matches!(op, "_eq" | "_neq" | "_gt" | "_gte" | "_lt" | "_lte")
+            && !operand.is_null();
         values.push(match op {
+            _ if whole_document => serde_json::Value::String(operand.to_string()),
             "_contains" | "_contained_in" => match operand {
                 serde_json::Value::String(_)
                 | serde_json::Value::Number(_)
@@ -7922,6 +10236,9 @@ fn comparison_sql(
         // name the type the operator needs; everything else names the
         // column's, which is the type it is being compared against.
         let cast = match op {
+            _ if whole_document => {
+                format!("::{}", column_type.expect("a column of a known type"))
+            }
             "_contains" | "_contained_in" => "::jsonb".to_string(),
             "_has_key" => "::text".to_string(),
             // Only where inference would otherwise pick text and be wrong. A
@@ -7943,10 +10260,10 @@ fn comparison_sql(
             // case-insensitive column; `uuid = text` does not exist. So a
             // written value names the type it is being compared against.
             //
-            // Only a string: a number bound with a cast is sent as binary into
+            // Only what is sent as text: a number bound with a cast is sent as binary into
             // a parameter PostgreSQL has inferred as text, which is the
             // `invalid byte sequence for encoding "UTF8"` this used to answer.
-            _ if operand.is_string() => match column_type {
+            _ if sent_as_text(operand) => match column_type {
                 Some(pg_type) => format!("::{}", pg_type),
                 None => String::new(),
             },
@@ -7956,28 +10273,59 @@ fn comparison_sql(
     }
 
     match op {
-        "_is_null" => Ok(if operand.as_bool().unwrap_or(false) {
-            format!("{} IS NULL", quoted)
-        } else {
-            format!("{} IS NOT NULL", quoted)
-        }),
-        "_in" | "_nin" => {
-            let items = operand.as_array().ok_or_else(|| {
-                async_graphql::Error::new(format!(
-                    "the \"{}\" comparison on \"{}\" requires a list of values",
-                    op, column
+        // A null here is not "no": it read as `IS NOT NULL`, a condition
+        // nobody wrote.
+        "_is_null" => Ok(
+            if operand.as_bool().ok_or_else(|| {
+                validation_error(format!(
+                    "the \"_is_null\" comparison on \"{}\" takes true or false",
+                    column
                 ))
-            })?;
+            })? {
+                format!("{} IS NULL", quoted)
+            } else {
+                format!("{} IS NOT NULL", quoted)
+            },
+        ),
+        "_in" | "_nin" => {
+            // One value where a list goes is a list of it, which is what
+            // GraphQL says of any list and what a rewritten `_in: "1"` is.
+            let one = [operand.clone()];
+            let items: &[serde_json::Value] = match operand {
+                serde_json::Value::Array(items) => items,
+                serde_json::Value::Null | serde_json::Value::Object(_) => {
+                    return Err(async_graphql::Error::new(format!(
+                        "the \"{}\" comparison on \"{}\" requires a list of values",
+                        op, column
+                    )))
+                }
+                _ => &one,
+            };
             if items.is_empty() {
                 // `IN ()` is not valid SQL. An empty `_in` matches nothing and
                 // an empty `_nin` matches everything.
                 return Ok(if op == "_in" { "false" } else { "true" }.to_string());
             }
+            // A document in a list of them. Hasura writes the list as an
+            // array of text, which PostgreSQL does not read as documents, and
+            // answers with what PostgreSQL said. Here it was `operator does
+            // not exist: jsonb = text`, which is no better an answer and is
+            // not the one a client was written against.
+            if matches!(column_type, Some("json") | Some("jsonb"))
+                && items
+                    .iter()
+                    .any(|item| !item.is_string() && !item.is_null())
+            {
+                return Err(coded_error(
+                    "data-exception",
+                    "invalid input syntax for type json",
+                ));
+            }
             let mut placeholders = Vec::with_capacity(items.len());
             for item in items {
-                // Cast only a null, for the reason the binary comparisons
+                // Cast only what is sent as text, for the reason the binary comparisons
                 // give: a cast makes PostgreSQL infer the parameter as text.
-                let cast = match (item.is_null() || item.is_string(), column_type) {
+                let cast = match (sent_as_text(item), column_type) {
                     (true, Some(pg_type)) => format!("::{}", pg_type),
                     _ => String::new(),
                 };
@@ -8021,6 +10369,10 @@ fn comparison_sql(
 /// schema cache before being quoted, so a name that is unknown, or crafted to
 /// inject SQL, is rejected rather than interpolated. Returns an empty string
 /// when no ordering was requested.
+///
+/// Ordering by a related row reads that row, so `caller`'s permission on its
+/// table applies. What the permission compares against is appended to
+/// `values`, numbered on from what is already there.
 #[allow(clippy::too_many_arguments)] // one parameter per SQL clause
 async fn build_order_by_clause(
     ctx: &ResolverContext<'_>,
@@ -8031,6 +10383,8 @@ async fn build_order_by_clause(
     relationships: &HashMap<String, Vec<RelationshipField>>,
     reference: &str,
     names: &crate::names::NameOverrides,
+    caller: crate::role::Caller<'_>,
+    values: &mut Vec<serde_json::Value>,
 ) -> Result<String, async_graphql::Error> {
     let Ok(order_arg) = ctx.args.try_get("order_by") else {
         return Ok(String::new());
@@ -8067,15 +10421,20 @@ async fn build_order_by_clause(
 
     let mut terms = Vec::new();
     let mut alias_counter = 0usize;
+    let ordering = Ordering {
+        cache,
+        relationships,
+        names,
+        caller,
+    };
     for entry in entries {
         order_terms_into(
             entry,
-            cache,
-            relationships,
+            &ordering,
             type_name,
             table,
             reference,
-            names,
+            values,
             &mut alias_counter,
             &mut terms,
         )?;
@@ -8084,7 +10443,49 @@ async fn build_order_by_clause(
     if terms.is_empty() {
         return Ok(String::new());
     }
+    let terms: Vec<String> = terms
+        .into_iter()
+        .map(|(expression, direction)| format!("{} {}", expression, direction))
+        .collect();
     Ok(format!(" ORDER BY {}", terms.join(", ")))
+}
+
+/// What every term of one `order_by` is read against.
+struct Ordering<'a> {
+    cache: &'a SchemaCache,
+    relationships: &'a HashMap<String, Vec<RelationshipField>>,
+    names: &'a crate::names::NameOverrides,
+    caller: crate::role::Caller<'a>,
+}
+
+impl Ordering<'_> {
+    /// The caller's select permission on a related table, as ` AND (...)` to
+    /// follow the correlation of the subselect that reads it.
+    fn permission_sql(
+        &self,
+        plan: &postrust_core::embed::EmbedPlan,
+        target_type: &str,
+        alias: &str,
+        values: &mut Vec<serde_json::Value>,
+        alias_counter: &mut usize,
+    ) -> Result<String, async_graphql::Error> {
+        let scope = WhereScope::for_alias(
+            &plan.foreign_schema,
+            &plan.foreign_table,
+            alias,
+            target_type,
+            self.cache,
+            self.relationships,
+            self.names,
+        )
+        .for_caller(self.caller);
+        let mut param_idx = values.len() + 1;
+        Ok(
+            related_permission_sql(&scope, &mut param_idx, values, alias_counter)?
+                .map(|sql| format!(" AND {}", sql))
+                .unwrap_or_default(),
+        )
+    }
 }
 
 /// Collect the `ORDER BY` terms one entry contributes.
@@ -8097,15 +10498,20 @@ async fn build_order_by_clause(
 #[allow(clippy::too_many_arguments)]
 fn order_terms_into(
     entry: &serde_json::Value,
-    cache: &SchemaCache,
-    relationships: &HashMap<String, Vec<RelationshipField>>,
+    ordering: &Ordering<'_>,
     type_name: &str,
     table: &postrust_core::schema_cache::Table,
     reference: &str,
-    names: &crate::names::NameOverrides,
+    values: &mut Vec<serde_json::Value>,
     alias_counter: &mut usize,
-    terms: &mut Vec<String>,
+    terms: &mut Vec<(String, String)>,
 ) -> Result<(), async_graphql::Error> {
+    let Ordering {
+        cache,
+        relationships,
+        names,
+        ..
+    } = *ordering;
     let serde_json::Value::Object(map) = entry else {
         return Err(async_graphql::Error::new(
             "each order_by entry is an object mapping a column to a direction",
@@ -8137,11 +10543,9 @@ fn order_terms_into(
             })?;
             let column = table_column_for(names, table, key);
             if table.get_column(column).is_some() {
-                terms.push(format!(
-                    "{}.{} {}",
-                    reference,
-                    postrust_sql::escape_ident(column),
-                    sql
+                terms.push((
+                    format!("{}.{}", reference, postrust_sql::escape_ident(column)),
+                    sql.to_string(),
                 ));
                 continue;
             }
@@ -8151,10 +10555,9 @@ fn order_terms_into(
                 .computed_source(&table.schema, &table.name, key)
                 .unwrap_or(key);
             if let Some(definition) = table.get_computed_column(function) {
-                terms.push(format!(
-                    "{} {}",
+                terms.push((
                     computed_call(definition, &format!("{}.*", reference), reference),
-                    sql
+                    sql.to_string(),
                 ));
                 continue;
             }
@@ -8169,7 +10572,15 @@ fn order_terms_into(
             .strip_suffix("_aggregate")
             .and_then(|name| available.iter().find(|r| r.name == name && r.is_list))
         {
-            aggregate_order_terms(value, rel, cache, reference, alias_counter, terms)?;
+            aggregate_order_terms(
+                value,
+                rel,
+                ordering,
+                reference,
+                values,
+                alias_counter,
+                terms,
+            )?;
             continue;
         }
 
@@ -8216,28 +10627,35 @@ fn order_terms_into(
             let mut nested = Vec::new();
             order_terms_into(
                 value,
-                cache,
-                relationships,
+                ordering,
                 &rel.target_type,
                 target,
                 &quoted_alias,
-                names,
+                values,
                 alias_counter,
                 &mut nested,
             )?;
-            for term in nested {
-                let (expression, direction) = term
-                    .rsplit_once(' ')
-                    .map(|(e, d)| (e.to_string(), d.to_string()))
-                    .unwrap_or((term.clone(), String::new()));
-                terms.push(format!(
-                    "(SELECT {} FROM {}.{} AS {} WHERE {}) {}",
-                    expression,
-                    postrust_sql::escape_ident(&plan.foreign_schema),
-                    postrust_sql::escape_ident(&plan.foreign_table),
-                    quoted_alias,
-                    correlation,
-                    direction
+            // Nothing to read, so nothing to bind: a parameter no term names
+            // is one PostgreSQL refuses.
+            if nested.is_empty() {
+                continue;
+            }
+            // A related row the caller may not read sorts as one that is not
+            // there. Written into every term under the same placeholders.
+            let permission =
+                ordering.permission_sql(&plan, &rel.target_type, &alias, values, alias_counter)?;
+            for (expression, direction) in nested {
+                terms.push((
+                    format!(
+                        "(SELECT {} FROM {}.{} AS {} WHERE {}{})",
+                        expression,
+                        postrust_sql::escape_ident(&plan.foreign_schema),
+                        postrust_sql::escape_ident(&plan.foreign_table),
+                        quoted_alias,
+                        correlation,
+                        permission
+                    ),
+                    direction,
                 ));
             }
             continue;
@@ -8255,11 +10673,13 @@ fn order_terms_into(
 fn aggregate_order_terms(
     value: &serde_json::Value,
     rel: &RelationshipField,
-    cache: &SchemaCache,
+    ordering: &Ordering<'_>,
     reference: &str,
+    values: &mut Vec<serde_json::Value>,
     alias_counter: &mut usize,
-    terms: &mut Vec<String>,
+    terms: &mut Vec<(String, String)>,
 ) -> Result<(), async_graphql::Error> {
+    let cache = ordering.cache;
     let serde_json::Value::Object(spec) = value else {
         return Err(async_graphql::Error::new(
             "ordering by an aggregate takes an object, such as {count: desc}",
@@ -8284,35 +10704,15 @@ fn aggregate_order_terms(
     }
 
     *alias_counter += 1;
-    let alias = postrust_sql::escape_ident(&format!("pgrst_ord_{}", alias_counter));
+    let plain_alias = format!("pgrst_ord_{}", alias_counter);
+    let alias = postrust_sql::escape_ident(&plain_alias);
     // A computed relationship is correlated by argument -- the function takes
     // the parent row -- where a key relationship is correlated by columns.
     let (source, correlation) = match &plan.function {
-        Some(function) => {
-            let session = plan.row_argument.as_ref().and_then(|row_argument| {
-                computed_session_argument(cache, function, row_argument)
-                    .map(|session| (row_argument.clone(), session))
-            });
-            let call = match session {
-                Some((row_argument, session)) => format!(
-                    "{} => {}, {} => {}",
-                    postrust_sql::escape_ident(&row_argument),
-                    reference,
-                    postrust_sql::escape_ident(&session),
-                    SESSION_ARGUMENT
-                ),
-                None => reference.to_string(),
-            };
-            (
-                format!(
-                    "{}.{}({})",
-                    postrust_sql::escape_ident(&function.schema),
-                    postrust_sql::escape_ident(&function.name),
-                    call
-                ),
-                "true".to_string(),
-            )
-        }
+        Some(function) => (
+            computed_relationship_call(cache, &plan, function, reference),
+            "true".to_string(),
+        ),
         None => (
             format!(
                 "{}.{}",
@@ -8382,10 +10782,18 @@ fn aggregate_order_terms(
         }
     }
 
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let permission =
+        ordering.permission_sql(&plan, &rel.target_type, &plain_alias, values, alias_counter)?;
     for (expression, direction) in wanted {
-        terms.push(format!(
-            "(SELECT {} FROM {} AS {} WHERE {}) {}",
-            expression, source, alias, correlation, direction
+        terms.push((
+            format!(
+                "(SELECT {} FROM {} AS {} WHERE {}{})",
+                expression, source, alias, correlation, permission
+            ),
+            direction,
         ));
     }
     Ok(())
@@ -8699,7 +11107,7 @@ fn count_expression(
 #[allow(clippy::too_many_arguments)] // the recursion carries its whole context
 fn nested_aggregate_select(
     caller: &crate::role::Caller<'_>,
-    selection: async_graphql::SelectionField<'_>,
+    selections: &[async_graphql::SelectionField<'_>],
     child_alias: &str,
     schema_cache: &SchemaCache,
     relationships: &HashMap<String, Vec<RelationshipField>>,
@@ -8715,8 +11123,23 @@ fn nested_aggregate_select(
 
     let mut parts: Vec<String> = Vec::new();
 
-    for child in selection.selection_set() {
-        match child.name() {
+    // Written more than once -- by two fragments, or under two aliases -- each
+    // half is still one object in the answer, read under every name it was
+    // given, so it is built once from everything asked of it.
+    let halves = |name: &'static str| {
+        let written: Vec<_> = selections
+            .iter()
+            .flat_map(|selection| selection.selection_set())
+            .filter(|child| child.name() == name)
+            .collect();
+        (name, written)
+    };
+    for (half, written) in [halves("aggregate"), halves("nodes")] {
+        if written.is_empty() {
+            continue;
+        }
+        let asked = || written.iter().flat_map(|child| child.selection_set());
+        match half {
             "aggregate" => {
                 let of_table = child_table
                     .map(|table| (table.schema.as_str(), table.name.as_str()))
@@ -8727,7 +11150,7 @@ fn nested_aggregate_select(
                 // its columns are the union of what all of them named.
                 let mut counts: Vec<(String, String)> = Vec::new();
                 let mut wanted: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-                for function in child.selection_set() {
+                for function in asked() {
                     if function.name() == "count" {
                         counts.push((
                             function.alias().unwrap_or("count").to_string(),
@@ -8806,7 +11229,7 @@ fn nested_aggregate_select(
                     relationships,
                     target_type,
                     child_alias,
-                    child.selection_set(),
+                    asked().collect::<Vec<_>>(),
                     max_rows,
                     alias_counter,
                     param_idx,
@@ -8814,9 +11237,33 @@ fn nested_aggregate_select(
                     names,
                 )?;
                 let mut columns: Vec<String> = Vec::new();
-                for column in child.selection_set() {
+                let mut named: HashSet<&str> = HashSet::new();
+                // Whether something was asked for that is neither a column
+                // nor computed from the row: a field an extension added,
+                // which is answered from columns it does not name here.
+                let mut whole_row = false;
+                for column in asked() {
                     let name = column.name();
-                    if name == "__typename" || embeds.iter().any(|(field, _)| field == name) {
+                    if name == "__typename"
+                        || embeds.iter().any(|(key, _)| embed_field(key) == name)
+                    {
+                        continue;
+                    }
+                    if child_table.is_some_and(|table| {
+                        let source = table_column_for(names, table, name);
+                        table.get_column(source).is_none()
+                            && table
+                                .get_computed_column(
+                                    names
+                                        .computed_source(&table.schema, &table.name, name)
+                                        .unwrap_or(name),
+                                )
+                                .is_none()
+                    }) {
+                        whole_row = true;
+                        continue;
+                    }
+                    if !named.insert(name) {
                         continue;
                     }
                     columns.push(format!(
@@ -8824,6 +11271,21 @@ fn nested_aggregate_select(
                         postrust_sql::quote_literal(name),
                         column_expression(child_table, child_alias, name, names)
                     ));
+                }
+                if let (true, Some(table)) = (whole_row, child_table) {
+                    for column in readable_columns(table, names) {
+                        let exposed = names
+                            .column(&table.schema, &table.name, &column.name)
+                            .unwrap_or(&column.name);
+                        if named.insert(exposed) {
+                            columns.push(format!(
+                                "{}, {}.{}",
+                                postrust_sql::quote_literal(exposed),
+                                postrust_sql::escape_ident(child_alias),
+                                postrust_sql::escape_ident(&column.name)
+                            ));
+                        }
+                    }
                 }
                 for (field, expression) in &embeds {
                     columns.push(format!(
@@ -9005,13 +11467,46 @@ fn child_holds_the_key(relationship: &postrust_core::schema_cache::Relationship)
     }
 }
 
+/// A computed relationship's function, called on a parent row with nothing
+/// from the client: what a `where`, an aggregate predicate and an ordering all
+/// read.
+///
+/// The session is handed over wherever the function asks for one, as it is
+/// when the relationship is selected. Left out, a function whose session
+/// parameter has no default cannot be called at all, and one that has a
+/// default would answer for nobody in particular.
+fn computed_relationship_call(
+    cache: &SchemaCache,
+    plan: &postrust_core::embed::EmbedPlan,
+    function: &postrust_core::api_request::QualifiedIdentifier,
+    row: &str,
+) -> String {
+    let session = plan.row_argument.as_ref().and_then(|row_argument| {
+        computed_session_argument(cache, function).map(|session| (row_argument, session))
+    });
+    let arguments = match session {
+        Some((row_argument, session)) => format!(
+            "{} => {}, {} => {}",
+            postrust_sql::escape_ident(row_argument),
+            row,
+            postrust_sql::escape_ident(&session),
+            SESSION_ARGUMENT
+        ),
+        None => row.to_string(),
+    };
+    format!(
+        "{}.{}({})",
+        postrust_sql::escape_ident(&function.schema),
+        postrust_sql::escape_ident(&function.name),
+        arguments
+    )
+}
+
 /// The name of a function's session parameter, if it has one.
 fn computed_session_argument(
     cache: &SchemaCache,
     function: &postrust_core::api_request::QualifiedIdentifier,
-    row_argument: &str,
 ) -> Option<String> {
-    let _ = row_argument;
     cache
         .routines
         .get(function)
@@ -9020,9 +11515,7 @@ fn computed_session_argument(
         .find(|routine| routine.name == function.name)?
         .params
         .iter()
-        .find(|param| {
-            param.name == "hasura_session" && matches!(param.param_type.as_str(), "json" | "jsonb")
-        })
+        .find(|param| crate::schema::is_session_argument(param))
         .map(|param| param.name.clone())
 }
 
@@ -9059,10 +11552,7 @@ fn computed_arguments(
             routine
                 .params
                 .iter()
-                .find(|param| {
-                    param.name == "hasura_session"
-                        && matches!(param.param_type.as_str(), "json" | "jsonb")
-                })
+                .find(|param| crate::schema::is_session_argument(param))
                 .map(|param| param.name.clone())
         });
     if relationship.arguments.is_empty() && session.is_none() {
@@ -9153,7 +11643,7 @@ fn embed_narrowing(
     let permission =
         permission_predicate(caller, names, &plan.foreign_schema, &plan.foreign_table)?;
     let requested = arguments.get("where").filter(|v| !v.is_null()).cloned();
-    let child_where = match and_predicates(requested, permission) {
+    let child_where = match and_predicates(requested, permission)? {
         Some(expression) => {
             let child_scope = WhereScope::for_alias(
                 &plan.foreign_schema,
@@ -9278,7 +11768,23 @@ fn build_embed_expressions<'a>(
 
     let mut expressions = Vec::new();
 
+    // The same field under the same key, written twice, is one reading whose
+    // selections add up: two fragments that each name `books` with fields of
+    // their own. They are answered by one expression over all of them.
+    let mut readings: Vec<(String, Vec<SelectionField<'a>>)> = Vec::new();
     for field in fields {
+        let key = embed_key(field.name(), field.alias());
+        match readings.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, same)) => same.push(field),
+            None => readings.push((key, vec![field])),
+        }
+    }
+
+    for (key, same) in readings {
+        // What narrows the rows is the same on each, or the document would not
+        // have been valid; the first speaks for all of them.
+        let field = same[0];
+        let selected = || same.iter().flat_map(|field| field.selection_set());
         // `<relationship>_aggregate` is the same embed with an aggregate
         // select list, so it is resolved here rather than by a resolver of its
         // own -- the correlation is what makes it a per-parent answer.
@@ -9319,7 +11825,7 @@ fn build_embed_expressions<'a>(
                 ));
             let select = nested_aggregate_select(
                 caller,
-                field,
+                &same,
                 &child_alias,
                 schema_cache,
                 relationships,
@@ -9341,8 +11847,12 @@ fn build_embed_expressions<'a>(
                 values,
                 schema_cache,
             )?;
-            let expression = plan
-                .aggregate_expression(
+            let listed = plan.function.is_none()
+                && names
+                    .listed_columns(&plan.foreign_schema, &plan.foreign_table)
+                    .is_some();
+            let expression = match listed {
+                false => plan.aggregate_expression(
                     parent_alias,
                     &postrust_sql::escape_ident(parent_alias),
                     &child_alias,
@@ -9357,9 +11867,40 @@ fn build_embed_expressions<'a>(
                     // renders a row as text -- and Hasura keeps the order the
                     // fields were selected in.
                     postrust_core::EmbedRendering::Verbatim,
-                )
-                .map_err(|e| async_graphql::Error::new(e.to_string()))?;
-            expressions.push((field.name().to_string(), expression));
+                ),
+                // The same, over the columns this role has rather than over
+                // the row it does not.
+                true => plan
+                    .correlated_rows(
+                        parent_alias,
+                        &postrust_sql::escape_ident(parent_alias),
+                        &child_alias,
+                        &format!(
+                            "{}{}",
+                            child_distinct,
+                            names.row_columns(
+                                &plan.foreign_schema,
+                                &plan.foreign_table,
+                                Some(&child_alias),
+                            )
+                        ),
+                        child_limit,
+                        child_offset,
+                        child_where.as_deref(),
+                        child_order.as_deref(),
+                        call.as_deref(),
+                    )
+                    .map(|rows| {
+                        format!(
+                            "(SELECT row_to_json({alias}) FROM \
+                             (SELECT {select} FROM ({rows}) AS {child}) {alias})",
+                            alias = postrust_sql::escape_ident(&format!("{child_alias}_a")),
+                            child = postrust_sql::escape_ident(&child_alias),
+                        )
+                    }),
+            }
+            .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+            expressions.push((key, expression));
             continue;
         }
 
@@ -9379,7 +11920,9 @@ fn build_embed_expressions<'a>(
             relationships,
             &rel.target_type,
             &child_alias,
-            field.selection_set(),
+            // Collected, so that the recursion is over one type of iterator
+            // however deep it goes.
+            selected().collect::<Vec<_>>(),
             max_rows,
             alias_counter,
             param_idx,
@@ -9413,7 +11956,12 @@ fn build_embed_expressions<'a>(
         );
         let child_table = schema_cache.get_table(&child_qi);
         let mut parts: Vec<String> = Vec::new();
-        for sub in field.selection_set() {
+        // The fields named so far, and whether one of them is neither a
+        // column nor computed from the row: a field an extension added, which
+        // is answered from columns of the row that it does not name here.
+        let mut named: HashSet<&str> = HashSet::new();
+        let mut whole_row = false;
+        for sub in selected() {
             let name = sub.name();
             let is_relationship = child_relationships
                 .map(|rels| {
@@ -9441,6 +11989,13 @@ fn build_embed_expressions<'a>(
                         .unwrap_or(name);
                     t.get_computed_column(function)
                 });
+            if computed.is_none() && child_table.is_some_and(|t| t.get_column(column).is_none()) {
+                whole_row = true;
+                continue;
+            }
+            if !named.insert(name) {
+                continue;
+            }
             match computed {
                 Some(definition) => parts.push(format!(
                     "{} AS {}",
@@ -9461,11 +12016,31 @@ fn build_embed_expressions<'a>(
                 None => parts.push(postrust_sql::escape_ident(name)),
             }
         }
+        if let (true, Some(table)) = (whole_row, child_table) {
+            for column in readable_columns(table, names) {
+                let exposed = names
+                    .column(&table.schema, &table.name, &column.name)
+                    .unwrap_or(&column.name);
+                if named.insert(exposed) {
+                    parts.push(format!(
+                        "{} AS {}",
+                        postrust_sql::escape_ident(&column.name),
+                        postrust_sql::escape_ident(exposed)
+                    ));
+                }
+            }
+        }
         if parts.is_empty() && nested.is_empty() {
             parts.push(
                 child_table
                     .and_then(|table| rename_projection(table, &child_alias, names))
-                    .unwrap_or_else(|| format!("{}.*", postrust_sql::escape_ident(&child_alias))),
+                    .unwrap_or_else(|| {
+                        names.row_columns(
+                            &plan.foreign_schema,
+                            &plan.foreign_table,
+                            Some(&child_alias),
+                        )
+                    }),
             );
         }
         for (field_name, expression) in nested {
@@ -9503,7 +12078,7 @@ fn build_embed_expressions<'a>(
             )
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
-        expressions.push((rel.name.clone(), expression));
+        expressions.push((key, expression));
     }
 
     Ok(expressions)
@@ -9518,6 +12093,7 @@ struct EmbedContext<'c> {
     schema_cache: &'c SchemaCache,
     relationships: &'c HashMap<String, Vec<RelationshipField>>,
     max_rows: Option<i64>,
+    names: &'c crate::names::NameOverrides,
 }
 
 /// Embed the relationship fields requested on `rows`.
@@ -9578,11 +12154,32 @@ fn embed_relationships<'f>(
                     }
                     // Answered by the schema, not a column.
                     None if name == "__typename" => {}
+                    // Not a column of the child: a field an extension added,
+                    // answered from columns it does not name here.
+                    None if ctx
+                        .schema_cache
+                        .get_table(&postrust_core::api_request::QualifiedIdentifier::new(
+                            &plan.foreign_schema,
+                            &plan.foreign_table,
+                        ))
+                        .is_some_and(|table| {
+                            table.get_column(name).is_none()
+                                && table.get_computed_column(name).is_none()
+                        }) =>
+                    {
+                        project_everything = true
+                    }
                     None => child_columns.push(name.to_string()),
                 }
             }
             if project_everything || child_columns.is_empty() {
-                child_columns.clear();
+                // No columns at all is every column; for a role that may not
+                // read the row whole, that is the ones it has.
+                child_columns = ctx
+                    .names
+                    .listed_columns(&plan.foreign_schema, &plan.foreign_table)
+                    .map(|listed| listed.iter().cloned().collect())
+                    .unwrap_or_default();
             }
 
             let mut grouped = if keys.is_empty() {
@@ -9833,12 +12430,9 @@ fn accessor_to_json(accessor: &ValueAccessor<'_>) -> serde_json::Value {
         serde_json::Value::Null
     } else if let Ok(b) = accessor.boolean() {
         serde_json::Value::Bool(b)
-    } else if let Ok(i) = accessor.i64() {
-        serde_json::Value::Number(i.into())
-    } else if let Ok(f) = accessor.f64() {
-        serde_json::Number::from_f64(f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null)
+    } else if let Value::Number(number) = accessor.as_value() {
+        // As written: a `numeric` has more digits than a double holds.
+        serde_json::Value::Number(number.clone())
     } else if let Ok(s) = accessor.string() {
         serde_json::Value::String(s.to_string())
     } else if let Ok(name) = accessor.enum_name() {
@@ -9866,15 +12460,8 @@ fn value_to_json(value: &Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
         Value::Boolean(b) => serde_json::Value::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                serde_json::Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Value::Number(serde_json::Number::from_f64(f).unwrap())
-            } else {
-                serde_json::Value::Null
-            }
-        }
+        // One type on both sides, and it keeps the digits it was given.
+        Value::Number(n) => serde_json::Value::Number(n.clone()),
         Value::String(s) => serde_json::Value::String(s.clone()),
         Value::List(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
         Value::Object(obj) => {
@@ -9897,15 +12484,7 @@ fn json_to_value(json: serde_json::Value) -> Value {
     match json {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(b) => Value::Boolean(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                Value::Number(async_graphql::Number::from_f64(f).unwrap())
-            } else {
-                Value::Null
-            }
-        }
+        serde_json::Value::Number(n) => Value::Number(n),
         serde_json::Value::String(s) => Value::String(s),
         serde_json::Value::Array(arr) => Value::List(arr.into_iter().map(json_to_value).collect()),
         serde_json::Value::Object(obj) => {
@@ -9945,6 +12524,38 @@ mod tests {
             pg_type: pg_type.to_string(),
             explicit_id,
         }
+    }
+
+    /// A double is what no number but a zero is bound as, and the text a
+    /// statement is kept under says which it was.
+    #[test]
+    fn a_number_is_bound_with_every_digit() {
+        let bound = |text: &str| {
+            let value: serde_json::Value = serde_json::from_str(text).unwrap();
+            let serde_json::Value::Number(number) = &value else {
+                panic!("{text}");
+            };
+            let exact = exact_number(number).map(|exact| exact.to_plain_string());
+            (bound_as(&value), exact, sent_as_text(&value))
+        };
+        for (text, exact) in [
+            ("20000000000000000001", "20000000000000000001"),
+            ("1.00000000000000000002", "1.00000000000000000002"),
+            ("-0.1", "-0.1"),
+            ("2.5e3", "2500"),
+            ("1e-3", "0.001"),
+        ] {
+            assert_eq!(bound(text), ('n', Some(exact.into()), false), "{text}");
+        }
+        assert_eq!(bound("7").0, 'i');
+        for zero in ["0.0", "-0.0", "0e9"] {
+            assert_eq!(bound(zero).0, 'f', "{zero}");
+        }
+        // Not expanded, and not rounded either.
+        for far in ["1e999999999", "1e-999999999", "1e99999999999999999999"] {
+            assert_eq!(bound(far), ('t', None, true), "{far}");
+        }
+        assert_eq!(bound(&"7".repeat(1001)), ('t', None, true));
     }
 
     #[test]
@@ -10057,6 +12668,8 @@ mod tests {
                 nullable: false,
                 data_type: "integer".into(),
                 nominal_type: "int4".into(),
+                qualified_type: String::new(),
+                foreign_type: false,
                 max_len: None,
                 default: Some("nextval('id_seq')".into()),
                 enum_values: vec![],
@@ -10074,6 +12687,8 @@ mod tests {
                 nullable: false,
                 data_type: "text".into(),
                 nominal_type: "text".into(),
+                qualified_type: String::new(),
+                foreign_type: false,
                 max_len: None,
                 default: None,
                 enum_values: vec![],
@@ -10113,6 +12728,7 @@ mod tests {
             media_handlers: HashMap::new(),
             pg_version: 150000,
             representations: Default::default(),
+            privileges: Default::default(),
         }
     }
 
@@ -10264,6 +12880,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         );
         if let Err(ref e) = result {
             eprintln!("Schema build error: {:?}", e);
@@ -10379,6 +12996,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("schema with an ID override should build");
         let sdl = schema.sdl();
@@ -10429,6 +13047,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("a prefixed schema should build");
         let sdl = schema.sdl();
@@ -10456,6 +13075,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("a non-federated schema should build");
         let sdl = schema.sdl();
@@ -10557,6 +13177,7 @@ mod tests {
                 Arc::new(config.names.clone()),
                 std::time::Duration::from_secs(30),
                 None,
+                &[],
             )
             .expect("schema should build")
             .sdl()
@@ -10619,6 +13240,7 @@ mod tests {
                 Arc::new(names),
                 std::time::Duration::from_secs(30),
                 None,
+                &[],
             )
             .expect("federated schema should build")
             .sdl_with_options(async_graphql::SDLExportOptions::new().federation())
@@ -10674,6 +13296,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("a federated schema should build");
         let sdl = schema.sdl();
@@ -10803,6 +13426,135 @@ mod tests {
         assert_eq!(values, vec![serde_json::json!("Ann")]);
     }
 
+    /// The identities a permission's filter may lean on: nothing to OR is no
+    /// row, and the negation of what constrains nothing is no row either --
+    /// while the negation of no row is every row, which is how a role
+    /// inheriting "every row" from one parent is written down.
+    #[test]
+    fn not_and_or_of_nothing() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        let sql = |expression: serde_json::Value| {
+            build_condition(&expression, &scope, &mut 1, &mut Vec::new(), &mut 0).expect("compiles")
+        };
+        assert_eq!(
+            sql(serde_json::json!({"_or": []})).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {}})).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_and": []}})).as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_or": []}})).as_deref(),
+            Some("NOT (false)")
+        );
+        assert_eq!(sql(serde_json::json!({"_and": []})), None);
+    }
+
+    /// A null where a condition belongs was no condition, and no condition
+    /// is every row: `delete_project(where: {owner: null})` deleted every
+    /// project the role could. Each is refused, as Hasura refuses it.
+    /// A null a client compares with is refused; one it asks about, and a
+    /// value that is not null, are not.
+    #[test]
+    fn a_null_compared_with_is_refused_in_what_a_client_wrote() {
+        use serde_json::json;
+        for refused in [
+            json!({"id": {"_eq": null}}),
+            json!({"id": {"_gt": 1, "_lt": null}}),
+            json!({"title": null}),
+            json!({"_not": {"id": {"_neq": null}}}),
+            json!({"_or": [{"id": {"_eq": 2}}, {"id": {"_in": null}}]}),
+            json!({"_and": {"id": {"_eq": null}}}),
+            json!({"author": {"name": {"_eq": null}}}),
+            json!({"posts_aggregate": {"count": {"predicate": {"_gt": null}}}}),
+            json!({"posts_aggregate": {"count": {"predicate": {"_gt": 0},
+                   "filter": {"id": {"_eq": null}}}}}),
+        ] {
+            assert!(no_null_compared(&refused).is_err(), "{refused}");
+            assert!(
+                and_predicates(Some(refused.clone()), None).is_err(),
+                "{refused}"
+            );
+        }
+        for read in [
+            json!({}),
+            json!({"id": {"_eq": 1}}),
+            json!({"id": {"_is_null": true}}),
+            json!({"id": 1}),
+            json!({"_or": [{"id": {"_in": [1, 2]}}, {"author": {"name": {"_eq": "a"}}}]}),
+            json!({"posts_aggregate": {"count": {"predicate": {"_gt": 0}, "distinct": true}}}),
+            json!({"meta": {"_contains": {"kind": null}}}),
+        ] {
+            assert!(no_null_compared(&read).is_ok(), "{read}");
+        }
+        // A permission is read as it was: only the request's half is checked.
+        let permission = json!({"deleted_at": {"_eq": null}});
+        assert!(and_predicates(None, Some(permission)).is_ok());
+    }
+
+    #[test]
+    fn what_is_not_an_expression_is_refused_where_one_belongs() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        for refused in [
+            serde_json::json!({"_not": null}),
+            serde_json::json!({"_and": [null]}),
+            serde_json::json!({"_or": [{"id": {"_eq": 1}}, null]}),
+            serde_json::json!({"_not": 3}),
+            serde_json::json!({"id": {"_is_null": null}}),
+            serde_json::json!({"id": {"_cast": {"String": null}}}),
+        ] {
+            let error = build_condition(&refused, &scope, &mut 1, &mut Vec::new(), &mut 0)
+                .expect_err(&refused.to_string());
+            assert!(
+                format!("{:?}", error.extensions).contains("validation-failed"),
+                "{refused}: {error:?}"
+            );
+        }
+    }
+
+    /// An `_or` with a member that constrains nothing matches every row in
+    /// Hasura. Here the member is left out, so fewer match -- which under a
+    /// `_not` is more: `_not: {_or: [{}]}` was every row. Whichever side of
+    /// a `_not` it is on, it is now read so that no more rows match than
+    /// Hasura gives.
+    #[test]
+    fn an_or_with_an_empty_member_never_matches_more_than_it_does_in_hasura() {
+        let cache = create_test_schema_cache();
+        let names = crate::names::NameOverrides::default();
+        let relationships: HashMap<String, Vec<RelationshipField>> = HashMap::new();
+        let scope = WhereScope::table("public", "users", "users", &names)
+            .with_resolution(&cache, &relationships);
+        let sql = |expression: serde_json::Value| {
+            build_condition(&expression, &scope, &mut 1, &mut Vec::new(), &mut 0)
+                .expect("compiles")
+                .expect("a condition")
+        };
+        assert_eq!(sql(serde_json::json!({"_or": [{}]})), "false");
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_or": [{}]}})),
+            "NOT (true)"
+        );
+        assert_eq!(
+            sql(serde_json::json!({"_not": {"_not": {"_or": [{}]}}})),
+            "NOT (NOT (false))"
+        );
+        let with_one = sql(serde_json::json!({"_not": {"_or": [{}, {"id": {"_eq": 1}}]}}));
+        assert_eq!(with_one, "NOT (true)");
+    }
+
     /// A `_table` nobody has is refused rather than written into the query.
     #[test]
     fn exists_names_a_table_the_server_has() {
@@ -10858,6 +13610,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             Some("counter"),
+            &[],
         )
         .expect("a role that may only count still has a buildable schema");
         let sdl = schema.sdl();
@@ -10914,6 +13667,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             Some("writer"),
+            &[],
         )
         .expect("a role that may only write still has a buildable schema");
         let sdl = schema.sdl();
@@ -10946,6 +13700,500 @@ mod tests {
             "and no type is named twice over:\n{}",
             sdl
         );
+    }
+
+    /// `reader`'s schema where `users` has `posts`, and `posts` is granted by
+    /// this select permission. `users` is granted without conditions.
+    fn schema_where_posts_are(select: &str, federation: bool) -> Schema {
+        let mut cache = create_test_schema_cache();
+        add_test_table(&mut cache, "posts");
+        add_test_posts_relationship(&mut cache);
+        let names = crate::names::NameOverrides::parse(&format!(
+            r#"{{"tables": {{
+                 "public.users": {{"permissions": {{"reader": {{"select":
+                    {{"columns": "*", "filter": {{}}}}}}}}}},
+                 "public.posts": {{"permissions": {{"reader": {{"select": {select}}}}}}}}}}}"#
+        ))
+        .expect("the document parses");
+        let view = crate::role::cache_for_role(&cache, &names, "reader", false);
+        let config = SchemaConfig {
+            names: names.clone(),
+            role: Some("reader".to_string()),
+            enable_subscriptions: true,
+            enable_federation: federation,
+            ..SchemaConfig::default()
+        };
+        let generated = build_schema(&view, &config);
+        let subscriptions = generate_subscription_fields(&view, &generated);
+        build_dynamic_schema(
+            &generated,
+            &view,
+            Some(&subscriptions),
+            None,
+            Arc::new(names),
+            std::time::Duration::from_secs(30),
+            Some("reader"),
+            &[],
+        )
+        .expect("the schema builds")
+    }
+
+    /// The `posts` fields a client sees on each root, by asking for them.
+    async fn posts_roots(schema: &Schema) -> [Vec<String>; 2] {
+        let answer = schema
+            .execute(
+                "{ __schema { queryType { fields { name } }
+                              subscriptionType { fields { name } } } }",
+            )
+            .await;
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        let answer = answer.data.into_json().expect("introspection is JSON");
+        ["queryType", "subscriptionType"].map(|root| {
+            answer["__schema"][root]["fields"]
+                .as_array()
+                .expect("the root has fields")
+                .iter()
+                .filter_map(|field| field["name"].as_str())
+                .filter(|name| name.starts_with("posts"))
+                .map(str::to_string)
+                .collect()
+        })
+    }
+
+    /// Absent is all of them, empty is none, and a list is what it says -- on
+    /// each root by that root's own list, and each kind of field by itself.
+    #[tokio::test]
+    async fn a_role_gets_the_root_fields_its_permission_lists() {
+        const ROWS: &str = "posts";
+        const BY_PK: &str = "posts_by_pk";
+        const COUNT: &str = "posts_aggregate";
+        const STREAM: &str = "posts_stream";
+        let all: &[&str] = &[ROWS, COUNT, BY_PK];
+        // The subscription root has the stream beside them.
+        let live: &[&str] = &[ROWS, COUNT, BY_PK, STREAM];
+
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("", all, live),
+            (
+                r#", "query_root_fields": null, "subscription_root_fields": null"#,
+                all,
+                live,
+            ),
+            (r#", "query_root_fields": []"#, &[], live),
+            (r#", "subscription_root_fields": []"#, all, &[]),
+            (
+                r#", "query_root_fields": [], "subscription_root_fields": []"#,
+                &[],
+                &[],
+            ),
+            (r#", "query_root_fields": ["select"]"#, &[ROWS], live),
+            (r#", "query_root_fields": ["select_by_pk"]"#, &[BY_PK], live),
+            (
+                r#", "query_root_fields": ["select_aggregate"]"#,
+                &[COUNT],
+                live,
+            ),
+            (r#", "subscription_root_fields": ["select"]"#, all, &[ROWS]),
+            (
+                r#", "subscription_root_fields": ["select_by_pk"]"#,
+                all,
+                &[BY_PK],
+            ),
+            (
+                r#", "subscription_root_fields": ["select_aggregate"]"#,
+                all,
+                &[COUNT],
+            ),
+            (
+                r#", "subscription_root_fields": ["select_stream"]"#,
+                all,
+                &[STREAM],
+            ),
+            (
+                r#", "query_root_fields": ["select_by_pk", "select"],
+                     "subscription_root_fields": ["select_aggregate", "select_stream"]"#,
+                &[ROWS, BY_PK],
+                &[COUNT, STREAM],
+            ),
+        ];
+        for (keys, query, subscription) in cases {
+            let schema = schema_where_posts_are(
+                &format!(r#"{{"columns": "*", "filter": {{}}, "allow_aggregations": true{keys}}}"#),
+                false,
+            );
+            let mut found = posts_roots(&schema).await;
+            let mut wanted = [query.to_vec(), subscription.to_vec()];
+            found.iter_mut().for_each(|names| names.sort_unstable());
+            wanted.iter_mut().for_each(|names| names.sort_unstable());
+            assert_eq!(found[0], wanted[0], "query root, with {keys:?}");
+            assert_eq!(found[1], wanted[1], "subscription root, with {keys:?}");
+        }
+    }
+
+    /// Withheld from the roots is not withheld: the relationship is what the
+    /// key leaves. And a withheld field is refused in the words a table the
+    /// role cannot read is.
+    #[test]
+    fn a_table_with_no_root_fields_is_still_reached_through_a_relationship() {
+        let schema = schema_where_posts_are(
+            r#"{"columns": "*", "filter": {}, "allow_aggregations": true,
+                "query_root_fields": [], "subscription_root_fields": []}"#,
+            false,
+        );
+        let refused = |query: &str| -> Vec<String> {
+            match crate::hasura::prepare(Some(&schema), query.into(), None) {
+                Ok(_) => Vec::new(),
+                Err((_, errors)) => errors.into_iter().map(|error| error.message).collect(),
+            }
+        };
+
+        for query in [
+            "{ users { id posts { id name } } }",
+            "{ users { posts_aggregate { aggregate { count } nodes { id } } } }",
+            "{ users(where: {posts: {name: {_eq: \"a\"}}}) { id } }",
+            "subscription { users { posts { id } } }",
+        ] {
+            assert_eq!(refused(query), Vec::<String>::new(), "{query}");
+        }
+        for (query, name) in [
+            ("{ posts { id } }", "posts"),
+            ("{ posts_by_pk(id: 1) { id } }", "posts_by_pk"),
+            (
+                "{ posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+            ),
+            // What a table that is not there at all is answered with.
+            ("{ comments { id } }", "comments"),
+        ] {
+            assert_eq!(
+                refused(query),
+                vec![format!("field '{name}' not found in type: 'query_root'")]
+            );
+            assert_eq!(
+                refused(&format!("subscription {query}")),
+                vec![format!(
+                    "field '{name}' not found in type: 'subscription_root'"
+                )]
+            );
+        }
+    }
+
+    /// The lists take away and never give: naming a field the rest of the
+    /// permission withholds does not bring it back.
+    #[tokio::test]
+    async fn listing_a_root_field_grants_nothing_else_withheld() {
+        let listed = r#""query_root_fields": ["select_aggregate", "select_by_pk"],
+                        "subscription_root_fields": ["select_aggregate", "select_by_pk"]"#;
+        // No `allow_aggregations`, and the key is not readable.
+        let schema = schema_where_posts_are(
+            &format!(r#"{{"columns": ["name"], "filter": {{}}, {listed}}}"#),
+            false,
+        );
+        assert_eq!(
+            posts_roots(&schema).await,
+            [vec![], vec![]] as [Vec<String>; 2]
+        );
+    }
+
+    /// A table a role may only count, with the count withheld too, leaves
+    /// nothing behind and still builds.
+    #[tokio::test]
+    async fn a_count_alone_can_be_withheld_from_one_root() {
+        let of = |keys: &str| {
+            schema_where_posts_are(
+                &format!(r#"{{"columns": [], "filter": {{}}, "allow_aggregations": true{keys}}}"#),
+                false,
+            )
+        };
+        let count = vec!["posts_aggregate".to_string()];
+        assert_eq!(
+            posts_roots(&of(r#", "query_root_fields": []"#)).await,
+            [vec![], count]
+        );
+        let neither = of(r#", "query_root_fields": [], "subscription_root_fields": []"#);
+        assert_eq!(
+            posts_roots(&neither).await,
+            [vec![], vec![]] as [Vec<String>; 2]
+        );
+        assert!(!neither.sdl().contains("posts_aggregate"));
+    }
+
+    /// `_entities` reads a row by its key, so it is not a way round a withheld
+    /// `select_by_pk`.
+    #[test]
+    fn a_table_withheld_by_key_is_not_a_federation_entity() {
+        let sdl_for = |keys: &str| {
+            schema_where_posts_are(
+                &format!(r#"{{"columns": "*", "filter": {{}}{keys}}}"#),
+                true,
+            )
+            .sdl_with_options(async_graphql::SDLExportOptions::new().federation())
+        };
+        let keyed = "type posts @key(fields: \"id\")";
+        assert!(sdl_for("").contains(keyed));
+        assert!(sdl_for(r#", "query_root_fields": ["select_by_pk"]"#).contains(keyed));
+        // The subscription root has no `_entities` to answer.
+        assert!(sdl_for(r#", "subscription_root_fields": []"#).contains(keyed));
+        let withheld = sdl_for(r#", "query_root_fields": ["select"]"#);
+        assert!(withheld.contains("type posts {"), "{withheld}");
+        assert!(withheld.contains("type users @key"), "{withheld}");
+    }
+
+    /// `users` has `posts`, a query function and a mutation function return
+    /// rows of `posts`, and both tables have a key an upsert can name. For
+    /// `reader` under this `posts` permission, or for an administrator.
+    fn schema_with_every_way_to_posts(posts: Option<&str>) -> Schema {
+        use postrust_core::schema_cache::{FuncVolatility, RetType, Routine};
+
+        let mut cache = create_test_schema_cache();
+        add_test_table(&mut cache, "posts");
+        add_test_posts_relationship(&mut cache);
+        for table in cache.tables.values_mut() {
+            table
+                .unique_constraints
+                .push((format!("{}_pkey", table.name), vec!["id".to_string()]));
+        }
+        for (name, volatility) in [
+            ("recent_posts", FuncVolatility::Stable),
+            ("touch_posts", FuncVolatility::Volatile),
+        ] {
+            let routine = Routine {
+                schema: "public".into(),
+                name: name.into(),
+                description: None,
+                params: Vec::new(),
+                return_type: RetType::SetOf("posts".into()),
+                returns_composite: true,
+                volatility,
+                has_variadic: false,
+                isolation_level: None,
+                settings: Vec::new(),
+                is_procedure: false,
+                media_type: None,
+                media_base_type: None,
+                output_columns: Vec::new(),
+            };
+            cache
+                .routines
+                .insert(routine.qualified_identifier(), vec![routine]);
+        }
+
+        // `users` may be aggregated whatever `posts` may: it is the far side
+        // of the relationship that decides, and not the side it is asked on.
+        let names = crate::names::NameOverrides::parse(&format!(
+            r#"{{"tables": {{
+                 "public.users": {{"permissions": {{"reader": {{"select":
+                    {{"columns": "*", "filter": {{}}, "allow_aggregations": true}}}}}}}},
+                 "public.posts": {{"permissions": {{"reader": {}}}}}}},
+                "functions": {{"public.touch_posts":
+                    {{"exposed_as": "mutation", "roles": ["reader"]}}}}}}"#,
+            posts.unwrap_or("{}")
+        ))
+        .expect("the document parses");
+        let role = posts.map(|_| "reader");
+        let view = match role {
+            Some(role) => crate::role::cache_for_role(&cache, &names, role, false),
+            None => cache,
+        };
+        let config = SchemaConfig {
+            names: names.clone(),
+            role: role.map(str::to_string),
+            enable_subscriptions: true,
+            ..SchemaConfig::default()
+        };
+        let generated = build_schema(&view, &config);
+        let subscriptions = generate_subscription_fields(&view, &generated);
+        build_dynamic_schema(
+            &generated,
+            &view,
+            Some(&subscriptions),
+            None,
+            Arc::new(names),
+            std::time::Duration::from_secs(30),
+            role,
+            &[],
+        )
+        .expect("the schema builds")
+    }
+
+    /// Why a request is refused before it is executed, if it is.
+    fn refusals_from(schema: &Schema, query: &str) -> Vec<String> {
+        match crate::hasura::prepare(Some(schema), query.into(), None) {
+            Ok(_) => Vec::new(),
+            Err((_, errors)) => errors.into_iter().map(|error| error.message).collect(),
+        }
+    }
+
+    /// `allow_aggregations` is about the rows and not about the way to them.
+    /// It used to be asked of a table's own root alone, so a role without it
+    /// read the same count one level down, by a predicate, or from a function.
+    #[test]
+    fn a_table_that_may_not_be_aggregated_is_not_by_any_route() {
+        const ROUTES: &[(&str, &str, &str)] = &[
+            (
+                "{ posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+                "query_root",
+            ),
+            (
+                "subscription { posts_aggregate { aggregate { count } } }",
+                "posts_aggregate",
+                "subscription_root",
+            ),
+            (
+                "{ users { posts_aggregate { aggregate { count } } } }",
+                "posts_aggregate",
+                "users",
+            ),
+            (
+                "{ users_aggregate { nodes { posts_aggregate { nodes { id } } } } }",
+                "posts_aggregate",
+                "users",
+            ),
+            (
+                "{ users(where: {posts_aggregate: {count: {predicate: {_gt: 2}}}}) { id } }",
+                "posts_aggregate",
+                "users_bool_exp",
+            ),
+            (
+                "{ recent_posts_aggregate { aggregate { max { id } } } }",
+                "recent_posts_aggregate",
+                "query_root",
+            ),
+        ];
+        // The rows, which the same permission does grant.
+        const ROWS: &[&str] = &[
+            "{ posts { id } recent_posts { id } users { posts { id } } }",
+            "{ users(where: {posts: {id: {_gt: 2}}}) { id } }",
+            "{ users_aggregate { aggregate { count } } }",
+            "mutation { touch_posts { id } }",
+        ];
+
+        let withheld =
+            schema_with_every_way_to_posts(Some(r#"{"select": {"columns": "*", "filter": {}}}"#));
+        let granted = schema_with_every_way_to_posts(Some(
+            r#"{"select": {"columns": "*", "filter": {}, "allow_aggregations": true}}"#,
+        ));
+        let admin = schema_with_every_way_to_posts(None);
+
+        for (query, field, on) in ROUTES {
+            assert_eq!(
+                refusals_from(&withheld, query),
+                vec![format!("field '{field}' not found in type: '{on}'")],
+                "{query}"
+            );
+            for schema in [&granted, &admin] {
+                assert_eq!(
+                    refusals_from(schema, query),
+                    Vec::<String>::new(),
+                    "{query}"
+                );
+            }
+        }
+        for query in ROWS {
+            for schema in [&withheld, &granted, &admin] {
+                assert_eq!(
+                    refusals_from(schema, query),
+                    Vec::<String>::new(),
+                    "{query}"
+                );
+            }
+        }
+        // A function that writes has no aggregate for anybody: it would be a
+        // second way to call it, and Hasura has none.
+        for schema in [&withheld, &granted, &admin] {
+            assert_eq!(
+                refusals_from(
+                    schema,
+                    "mutation { touch_posts_aggregate { aggregate { count } } }"
+                ),
+                vec!["field 'touch_posts_aggregate' not found in type: 'mutation_root'"]
+            );
+        }
+
+        // Nor is there a type left over to say what was withheld. The one
+        // name that stays is the ordering, which is the next test's.
+        let sdl = withheld.sdl();
+        for left_over in sdl
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| word.starts_with("posts_aggregate"))
+        {
+            assert!(
+                ["posts_aggregate", "posts_aggregate_order_by"].contains(&left_over),
+                "{left_over} in:\n{sdl}"
+            );
+        }
+        assert!(!sdl.contains("type posts_aggregate"), "{sdl}");
+        assert!(!sdl.contains("input posts_aggregate_bool_exp"), "{sdl}");
+        assert!(sdl.contains("type users_aggregate "), "{sdl}");
+    }
+
+    /// Ordering parents by an aggregate of their children does not need
+    /// `allow_aggregations` in Hasura, and does not here.
+    #[test]
+    fn ordering_by_an_aggregate_does_not_need_leave_to_aggregate() {
+        let withheld =
+            schema_with_every_way_to_posts(Some(r#"{"select": {"columns": "*", "filter": {}}}"#));
+        assert_eq!(
+            refusals_from(
+                &withheld,
+                "{ users(order_by: [{posts_aggregate: {count: desc}}]) { id } }"
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Without an update permission there is no column an upsert may write,
+    /// and `on_conflict` is still there to say `DO NOTHING` with. With one,
+    /// the columns are the ones it names.
+    #[tokio::test]
+    async fn an_upsert_may_name_the_columns_the_update_permission_does() {
+        const INSERT: &str = r#""select": {"columns": "*", "filter": {}},
+                                "insert": {"columns": "*", "check": {}}"#;
+        let updating = |columns: &str| {
+            format!(r#"{{{INSERT}, "update": {{"columns": {columns}, "filter": {{}}}}}}"#)
+        };
+        let without = format!("{{{INSERT}}}");
+        let cases = [
+            (Some(without.clone()), vec![PLACEHOLDER_COLUMN]),
+            (Some(updating("[]")), vec![PLACEHOLDER_COLUMN]),
+            (Some(updating(r#"["name"]"#)), vec!["name"]),
+            (Some(updating(r#""*""#)), vec!["id", "name"]),
+            (None, vec!["id", "name"]),
+        ];
+        for (permission, wanted) in cases {
+            let schema = schema_with_every_way_to_posts(permission.as_deref());
+            let answer = schema
+                .execute(r#"{ __type(name: "posts_update_column") { enumValues { name } } }"#)
+                .await
+                .data
+                .into_json()
+                .expect("introspection is JSON");
+            let members: Vec<&str> = answer["__type"]["enumValues"]
+                .as_array()
+                .expect("the enum is there")
+                .iter()
+                .filter_map(|member| member["name"].as_str())
+                .collect();
+            assert_eq!(members, wanted, "{permission:?}");
+            assert_eq!(
+                refusals_from(
+                    &schema,
+                    "mutation { insert_posts(objects: [{id: 1}],
+                        on_conflict: {constraint: posts_pkey, update_columns: []})
+                        { affected_rows } }"
+                ),
+                Vec::<String>::new(),
+                "{permission:?}"
+            );
+        }
+        assert!(!refusals_from(
+            &schema_with_every_way_to_posts(Some(&without)),
+            "mutation { insert_posts(objects: [{id: 1}],
+                on_conflict: {constraint: posts_pkey, update_columns: [name]})
+                { affected_rows } }"
+        )
+        .is_empty());
     }
 
     /// A cache with one VOLATILE function returning rows of `users`, which is
@@ -11013,6 +14261,7 @@ mod tests {
                 Arc::new(names.clone()),
                 std::time::Duration::from_secs(30),
                 Some("reader"),
+                &[],
             )
             .expect("schema builds")
             .sdl()
@@ -11105,6 +14354,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             Some("user"),
+            &[],
         )
         .expect("schema builds");
         let sdl = schema.sdl();
@@ -11147,6 +14397,7 @@ mod tests {
             Arc::new(names),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         )
         .expect("schema builds");
         let sdl = schema.sdl();
@@ -11188,7 +14439,8 @@ mod tests {
     fn test_create_object_type() {
         let table = create_test_table("users");
         let obj = TableObjectType::from_table(&table);
-        let _gql_obj = create_object_type(&obj, &[], None);
+        let _gql_obj =
+            create_object_type(&obj, &[], None, Vec::new(), &|_| false).expect("the type builds");
     }
 
     #[test]
@@ -11302,6 +14554,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         );
         assert!(schema.is_ok(), "{:?}", schema.err());
 
@@ -11340,6 +14593,7 @@ mod tests {
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
             None,
+            &[],
         );
         assert!(result.is_ok(), "Schema with subscriptions should build");
     }
@@ -11373,7 +14627,476 @@ mod tests {
             Arc::new(Default::default()),
             Arc::new(Default::default()),
             std::time::Duration::from_secs(30),
+            Vec::new(),
         );
+    }
+
+    /// With `tracked_only`, the schema nobody's permissions narrow has only
+    /// the tables the document names, and no relationship to one it does not.
+    #[tokio::test]
+    async fn tracked_only_leaves_out_what_the_document_does_not_name() {
+        let mut cache = create_test_schema_cache();
+        add_test_table(&mut cache, "posts");
+        add_test_posts_relationship(&mut cache);
+        let cache = Arc::new(cache);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/nowhere")
+            .unwrap();
+        let state = |tracked_only| {
+            let config = SchemaConfig {
+                names: crate::names::NameOverrides::parse(r#"{"tables": {"public.users": {}}}"#)
+                    .expect("the document parses"),
+                tracked_only,
+                ..SchemaConfig::default()
+            };
+            GraphQLState::new(pool.clone(), cache.clone(), config).expect("the state builds")
+        };
+
+        let sdl = state(false).schema.sdl();
+        assert!(
+            sdl.contains("type posts") && sdl.contains("posts("),
+            "{sdl}"
+        );
+
+        let tracked = state(true);
+        let sdl = tracked.schema.sdl();
+        assert!(sdl.contains("type users"), "{sdl}");
+        assert!(!sdl.contains("posts"), "{sdl}");
+        // An administrator is answered from this schema like anyone else.
+        let schema = tracked.schema_for(Some("admin"), false).expect("a schema");
+        assert!(!schema.execute("{ posts { id } }").await.errors.is_empty());
+        assert!(schema.execute("{ __typename }").await.errors.is_empty());
+    }
+
+    // ============================================================================
+    // Schema extensions
+    // ============================================================================
+
+    /// Adds what it is told to, to the roles it is told to.
+    struct Adds {
+        query: &'static [&'static str],
+        mutation: &'static [&'static str],
+        types: &'static [&'static str],
+        /// `None`: every schema. Otherwise only that role's.
+        only: Option<&'static str>,
+    }
+
+    impl Adds {
+        fn query(names: &'static [&'static str]) -> Self {
+            Adds {
+                query: names,
+                mutation: &[],
+                types: &[],
+                only: None,
+            }
+        }
+    }
+
+    impl crate::extension::SchemaExtension for Adds {
+        fn name(&self) -> &str {
+            "adds"
+        }
+
+        fn extend(
+            &self,
+            scope: crate::extension::Scope<'_>,
+            schema: &mut crate::extension::SchemaExtender,
+        ) -> Result<(), String> {
+            if self.only.is_some() && self.only != scope.role {
+                return Ok(());
+            }
+            let constant = |name: &'static str| {
+                crate::extension::RootField::new(name, TypeRef::named_nn(TypeRef::STRING), |_| {
+                    FieldFuture::new(async { Ok(Some(async_graphql::Value::from("added"))) })
+                })
+            };
+            for name in self.query {
+                schema.query_field(constant(name));
+            }
+            for name in self.mutation {
+                schema.mutation_field(constant(name));
+            }
+            for name in self.types {
+                schema.register(async_graphql::dynamic::Scalar::new(*name));
+            }
+            Ok(())
+        }
+    }
+
+    /// A configuration where `reader` may read `users` and write nothing.
+    fn config_extended_by(extension: Adds) -> SchemaConfig {
+        let mut config = SchemaConfig {
+            names: crate::names::NameOverrides::parse(
+                r#"{"tables": {"public.users": {"permissions": {"reader": {"select":
+                    {"columns": "*", "filter": {}}}}}}}"#,
+            )
+            .expect("the document parses"),
+            ..SchemaConfig::default()
+        };
+        config.extensions.push(Arc::new(extension));
+        config
+    }
+
+    /// The unrestricted schema with one extension.
+    fn extended(extension: Adds) -> Result<Schema, GraphQLError> {
+        let cache = create_test_schema_cache();
+        let config = SchemaConfig::default();
+        let generated = build_schema(&cache, &config);
+        let extensions: Vec<Arc<dyn crate::extension::SchemaExtension>> = vec![Arc::new(extension)];
+        build_dynamic_schema(
+            &generated,
+            &cache,
+            None,
+            None,
+            Arc::new(config.names.clone()),
+            std::time::Duration::from_secs(30),
+            None,
+            &extensions,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_extension_adds_a_query_field_that_answers() {
+        let schema = extended(Adds::query(&["hello"])).expect("the schema builds");
+        let answer = schema.execute("{ hello }").await;
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        assert_eq!(
+            answer.data.into_json().unwrap(),
+            serde_json::json!({"hello": "added"})
+        );
+        // And what was there is still there.
+        assert!(schema.sdl().contains("users("), "{}", schema.sdl());
+    }
+
+    /// The point of the check: a table's root cannot be replaced by a field
+    /// that answers without the table's permissions.
+    #[test]
+    fn an_extension_cannot_replace_a_root_field() {
+        for taken in ["users", "users_by_pk", "users_aggregate"] {
+            let leaked: &'static [&'static str] = Box::leak(Box::new([taken]));
+            let refused = extended(Adds::query(leaked)).err();
+            let said = refused.map(|e| e.to_string()).unwrap_or_default();
+            assert!(
+                said.contains(taken) && said.contains("already has"),
+                "{taken}: {said}"
+            );
+        }
+        let refused = extended(Adds {
+            mutation: &["insert_users"],
+            ..Adds::query(&[])
+        })
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(refused.contains("insert_users"), "{refused}");
+    }
+
+    #[test]
+    fn an_extension_cannot_replace_a_type() {
+        for taken in ["users", "users_bool_exp", "query_root", "String"] {
+            let leaked: &'static [&'static str] = Box::leak(Box::new([taken]));
+            let refused = extended(Adds {
+                types: leaked,
+                ..Adds::query(&[])
+            })
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(refused.contains("already has"), "{taken}: {refused}");
+        }
+    }
+
+    #[test]
+    fn two_additions_of_one_name_are_refused() {
+        let refused = extended(Adds::query(&["hello", "hello"]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(refused.contains("hello"), "{refused}");
+    }
+
+    /// A role that may write nothing has no mutation root until an extension
+    /// gives it a field to put there.
+    #[tokio::test]
+    async fn a_mutation_field_makes_the_root_it_needs() {
+        let cache = Arc::new(create_test_schema_cache());
+        let config = config_extended_by(Adds {
+            mutation: &["send"],
+            ..Adds::query(&[])
+        });
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let schema = &schemas[&("reader".to_string(), false)];
+        let answer = schema.execute("mutation { send }").await;
+        assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+        // Nothing of the table's came with it.
+        assert!(!schema.sdl().contains("insert_users"), "{}", schema.sdl());
+    }
+
+    /// What an extension adds for one role, only that role has -- and a role
+    /// nobody named has nothing, whatever an extension would add for it.
+    #[tokio::test]
+    async fn an_extension_decides_per_role_and_never_for_an_unnamed_one() {
+        let cache = Arc::new(create_test_schema_cache());
+
+        let config = config_extended_by(Adds {
+            only: Some("reader"),
+            ..Adds::query(&["hello"])
+        });
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        assert!(reader.execute("{ hello }").await.errors.is_empty());
+
+        let config = config_extended_by(Adds {
+            only: Some("somebody_else"),
+            ..Adds::query(&["hello"])
+        });
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        assert!(!reader.execute("{ hello }").await.errors.is_empty());
+
+        // Added for every scope, and still not for a role nobody named.
+        let config = config_extended_by(Adds::query(&["hello"]));
+        let ungranted = build_ungranted_schema(&cache, &config).expect("it builds");
+        assert!(!ungranted.execute("{ hello }").await.errors.is_empty());
+    }
+
+    /// A clash in one role's schema leaves that role with nothing rather than
+    /// with the schema minus the check.
+    #[test]
+    fn a_clash_leaves_the_role_without_a_schema() {
+        let cache = Arc::new(create_test_schema_cache());
+        let config = config_extended_by(Adds::query(&["users"]));
+        let schemas = build_role_schemas(&cache, &config).expect("the others still build");
+        assert!(!schemas.contains_key(&("reader".to_string(), false)));
+    }
+
+    /// Adds one field to the rows of `public.<table>`, answered from `requires`.
+    struct OnRows {
+        table: &'static str,
+        name: &'static str,
+        requires: &'static [&'static str],
+    }
+
+    impl crate::extension::SchemaExtension for OnRows {
+        fn name(&self) -> &str {
+            "on-rows"
+        }
+
+        fn extend(
+            &self,
+            _: crate::extension::Scope<'_>,
+            schema: &mut crate::extension::SchemaExtender,
+        ) -> Result<(), String> {
+            schema.table_field(
+                crate::extension::TableField::new(
+                    "public",
+                    self.table,
+                    self.name,
+                    TypeRef::named(TypeRef::STRING),
+                    |_, row| {
+                        FieldFuture::new(async move {
+                            Ok(Some(async_graphql::Value::from(
+                                serde_json::Value::from(
+                                    row.columns()
+                                        .iter()
+                                        .map(|(name, value)| format!("{name}={value}"))
+                                        .collect::<Vec<_>>(),
+                                )
+                                .to_string(),
+                            )))
+                        })
+                    },
+                )
+                .requires(self.requires.iter().copied()),
+            );
+            Ok(())
+        }
+    }
+
+    fn with_row_field(field: OnRows, permissions: &str) -> (Arc<SchemaCache>, SchemaConfig) {
+        let mut config = SchemaConfig {
+            names: crate::names::NameOverrides::parse(permissions).expect("the document parses"),
+            ..SchemaConfig::default()
+        };
+        config.extensions.push(Arc::new(field));
+        (Arc::new(create_test_schema_cache()), config)
+    }
+
+    fn unrestricted(cache: &SchemaCache, config: &SchemaConfig) -> Result<Schema, GraphQLError> {
+        build_dynamic_schema(
+            &build_schema(cache, config),
+            cache,
+            None,
+            None,
+            Arc::new(config.names.clone()),
+            std::time::Duration::from_secs(30),
+            None,
+            &config.extensions.0,
+        )
+    }
+
+    /// The lines of one type in a schema's SDL.
+    fn type_in(schema: &Schema, name: &str) -> String {
+        let sdl = schema.sdl();
+        let start = sdl
+            .find(&format!("type {name} {{"))
+            .unwrap_or_else(|| panic!("no type {name} in {sdl}"));
+        let end = sdl[start..].find("\n}").expect("the type ends");
+        sdl[start..start + end].to_string()
+    }
+
+    /// Adds one subscription field, which counts to two.
+    struct Streams(&'static str);
+
+    impl crate::extension::SchemaExtension for Streams {
+        fn name(&self) -> &str {
+            "streams"
+        }
+
+        fn extend(
+            &self,
+            _: crate::extension::Scope<'_>,
+            schema: &mut crate::extension::SchemaExtender,
+        ) -> Result<(), String> {
+            schema.subscription_field(crate::extension::SubscriptionRootField::new(
+                self.0,
+                TypeRef::named_nn(TypeRef::INT),
+                |_| {
+                    SubscriptionFieldFuture::new(async {
+                        Ok(futures::stream::iter([1, 2].map(|n| {
+                            Ok::<_, async_graphql::Error>(async_graphql::Value::from(n))
+                        })))
+                    })
+                },
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_adds_a_subscription_field() {
+        use futures::StreamExt;
+        let build = |name, subscriptions: bool| {
+            let mut config = SchemaConfig::default();
+            config.extensions.push(Arc::new(Streams(name)));
+            let cache = create_test_schema_cache();
+            let generated = build_schema(&cache, &config);
+            let fields = generate_subscription_fields(&cache, &generated);
+            build_dynamic_schema(
+                &generated,
+                &cache,
+                subscriptions.then_some(fields.as_slice()),
+                None,
+                Arc::new(config.names.clone()),
+                std::time::Duration::from_secs(30),
+                None,
+                &config.extensions.0,
+            )
+        };
+
+        let schema = build("ticks", true).expect("the schema builds");
+        assert!(type_in(&schema, "subscription_root").contains("ticks: Int!"));
+        let answers: Vec<_> = schema
+            .execute_stream("subscription { ticks }")
+            .map(|response| response.data.into_json().unwrap())
+            .collect()
+            .await;
+        assert_eq!(
+            answers,
+            [
+                serde_json::json!({"ticks": 1}),
+                serde_json::json!({"ticks": 2})
+            ]
+        );
+
+        // Not in place of a table's.
+        let refused = match build("users", true) {
+            Err(refused) => refused.to_string(),
+            Ok(_) => panic!("a clash was not refused"),
+        };
+        assert!(
+            refused.contains("subscription field \"users\""),
+            "{refused}"
+        );
+        // And with no subscription root, left out rather than refused.
+        let without = build("ticks", false).expect("the schema builds");
+        assert!(!without.sdl().contains("ticks"));
+    }
+
+    const READS_ALL: &str = r#"{"tables": {"public.users": {"permissions": {"reader": {"select":
+        {"columns": "*", "filter": {}}}}}}}"#;
+
+    #[test]
+    fn an_extension_adds_a_field_to_a_tables_rows() {
+        let field = || OnRows {
+            table: "users",
+            name: "badge",
+            requires: &["id"],
+        };
+        let (cache, config) = with_row_field(field(), "{}");
+        let schema = unrestricted(&cache, &config).expect("the unrestricted schema builds");
+        assert!(type_in(&schema, "users").contains("badge: String"));
+
+        let (cache, config) = with_row_field(field(), READS_ALL);
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        assert!(type_in(reader, "users").contains("badge: String"));
+    }
+
+    /// The field is a function of the columns it requires, so a role that may
+    /// not read one of them is not answered it -- and keeps the rest of its
+    /// schema, since nothing is wrong with how the field was declared.
+    #[test]
+    fn a_role_that_cannot_read_what_a_row_field_requires_does_not_get_it() {
+        let (cache, config) = with_row_field(
+            OnRows {
+                table: "users",
+                name: "badge",
+                requires: &["id", "name"],
+            },
+            r#"{"tables": {"public.users": {"permissions": {
+                "reader": {"select": {"columns": ["id"], "filter": {}}},
+                "writer": {"insert": {"columns": "*", "check": {}}}
+            }}}}"#,
+        );
+        let schemas = build_role_schemas(&cache, &config).expect("the schemas build");
+        let reader = &schemas[&("reader".to_string(), false)];
+        let users = type_in(reader, "users");
+        assert!(users.contains("id") && !users.contains("badge"), "{users}");
+        // A role with no type for the table at all is also just left without.
+        assert!(schemas.contains_key(&("writer".to_string(), false)));
+    }
+
+    #[test]
+    fn a_row_field_that_could_never_be_answered_is_refused() {
+        for (field, said) in [
+            // The name of a column.
+            (("users", "name", &["id"][..]), "already has"),
+            (("users", "__badge", &["id"][..]), "reserved"),
+            (
+                ("users", "badge", &["no_such_column"][..]),
+                "no_such_column",
+            ),
+            (("no_such_table", "badge", &[][..]), "has no type for"),
+        ] {
+            let (table, name, requires) = field;
+            let (cache, config) = with_row_field(
+                OnRows {
+                    table,
+                    name,
+                    requires,
+                },
+                "{}",
+            );
+            let refused = unrestricted(&cache, &config)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                refused.contains(said) && refused.contains("on-rows"),
+                "{name}: {refused}"
+            );
+        }
     }
 }
 

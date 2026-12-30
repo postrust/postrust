@@ -35,6 +35,14 @@ pub struct RelationshipField {
     /// makes it a relationship and the second is the server's to supply.
     /// Empty for every relationship reached by a key.
     pub arguments: Vec<(String, String, bool)>,
+    /// Whether the related rows may be aggregated as well as listed.
+    ///
+    /// Decides `<name>_aggregate`, both as a field of this type and as a
+    /// predicate in its boolean expression. False where the role's select
+    /// permission on the *target* withholds `allow_aggregations`: counting
+    /// rows through a relationship is counting them. True unless a permission
+    /// says otherwise, and means nothing where `is_list` is false.
+    pub aggregates: bool,
 }
 
 impl RelationshipField {
@@ -105,6 +113,7 @@ impl RelationshipField {
             relationship: rel.clone(),
             description,
             arguments: Vec::new(),
+            aggregates: true,
         }
     }
 

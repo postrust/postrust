@@ -1,0 +1,8 @@
+- collection: allowed-queries
+  scope:
+    global: true
+- collection: staff
+  scope:
+    global: false
+    roles:
+      - editor

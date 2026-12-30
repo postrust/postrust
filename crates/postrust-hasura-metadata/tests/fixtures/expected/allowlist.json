@@ -1,0 +1,40 @@
+{
+  "allowlist": [
+    {
+      "name": "app/articles",
+      "query": "{ article { id } }"
+    },
+    {
+      "name": "app/titles",
+      "query": "query Titles($n: Int) {\n  article(limit: $n) { title }\n}\n"
+    },
+    {
+      "name": "staff/all",
+      "query": "{ article { id title } }",
+      "roles": [
+        "editor",
+        "reviewer"
+      ]
+    },
+    {
+      "query": "{ article { title } }",
+      "roles": []
+    }
+  ],
+  "tables": {
+    "public.article": {
+      "declared_relationships": [],
+      "permissions": {
+        "user": {
+          "select": {
+            "columns": [
+              "id",
+              "title"
+            ],
+            "filter": {}
+          }
+        }
+      }
+    }
+  }
+}

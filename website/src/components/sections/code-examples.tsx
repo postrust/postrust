@@ -55,7 +55,7 @@ curl "localhost:3000/api/orders?select=*,customer(name,email),items(product(name
       {
         title: "Query with Relations",
         code: `query {
-  users(filter: {status: {eq: "active"}}, limit: 10) {
+  users(where: {status: {_eq: "active"}}, limit: 10) {
     id
     name
     email
@@ -72,12 +72,11 @@ curl "localhost:3000/api/orders?select=*,customer(name,email),items(product(name
       {
         title: "Mutations",
         code: `mutation {
-  insertUsers(objects: [
+  insert_users(objects: [
     {name: "Charlie", email: "charlie@example.com"}
   ]) {
-    id
-    name
-    createdAt
+    affected_rows
+    returning { id name created_at }
   }
 }`,
       },
@@ -146,13 +145,15 @@ CREATE POLICY user_isolation ON orders
     examples: [
       {
         title: "Aggregations",
-        code: `# Count orders by status
-curl "localhost:3000/api/orders?select=status,count()&group=status"
+        code: `# Needs PGRST_DB_AGGREGATES_ENABLED=true
+
+# Count orders by status
+curl "localhost:3000/api/orders?select=status,count()"
 
 # Sum and average
-curl "localhost:3000/api/order_items?select=product_id,sum(quantity),avg(price)"
+curl "localhost:3000/api/order_items?select=product_id,quantity.sum(),price.avg()"
 
-# Response
+# Response to the first
 [
   {"status": "pending", "count": 42},
   {"status": "shipped", "count": 156}
@@ -177,7 +178,7 @@ curl -X POST "localhost:3000/api/rpc/calculate_shipping" \\
       {
         title: "GraphQL Subscriptions",
         code: `subscription {
-  orders(filter: {status: {eq: "pending"}}) {
+  orders(where: {status: {_eq: "pending"}}) {
     id
     total
     status
@@ -185,21 +186,20 @@ curl -X POST "localhost:3000/api/rpc/calculate_shipping" \\
   }
 }
 
-# Receive live updates when orders change
-{"data": {"orders": {"id": 42, "status": "shipped", ...}}}`,
+# Each message is the whole current answer
+{"data": {"orders": [{"id": 42, "status": "pending", ...}]}}`,
       },
       {
         title: "Subscribe to Any View",
         code: `# Subscribe to a PostgreSQL view for live dashboards
 subscription {
-  salesDashboard {
-    totalRevenue
-    orderCount
-    topProducts { name salesCount }
+  sales_dashboard {
+    total_revenue
+    order_count
   }
 }
 
-# Updates stream in real-time as underlying data changes`,
+# A new answer arrives when the view's rows change`,
       },
     ],
   },
@@ -210,16 +210,17 @@ subscription {
       {
         title: "Semantic Search",
         code: `# Find similar documents using embeddings
-curl "localhost:3000/api/documents?select=id,title,content&embedding=lt.0.5&order=embedding.asc"
+# (nearest_documents is a SQL function that orders by distance)
+curl "localhost:3000/api/rpc/nearest_documents" \\
+  -H "Content-Type: application/json" \\
+  -d '{"query_embedding": [0.1, 0.2, ...], "match_count": 10}'
 
-# Or via GraphQL with vector distance
+# The same function via GraphQL
 query {
-  documents(
-    filter: {embedding: {near: {vector: [0.1, 0.2, ...], distance: 0.5}}}
-    order: {embedding: ASC}
-    limit: 10
+  nearest_documents(
+    args: {query_embedding: "[0.1, 0.2, ...]", match_count: 10}
   ) {
-    id title content similarity
+    id title content
   }
 }`,
       },
@@ -235,7 +236,8 @@ CREATE INDEX ON documents USING ivfflat (embedding vector_cosine_ops);
 
 # Query similar content for LLM context
 curl "localhost:3000/api/rpc/search_similar" \\
-  -d '{"query_embedding": [0.1, 0.2, ...], "limit": 5}'`,
+  -H "Content-Type: application/json" \\
+  -d '{"query_embedding": [0.1, 0.2, ...], "match_count": 5}'`,
       },
     ],
   },

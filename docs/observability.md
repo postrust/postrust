@@ -89,8 +89,11 @@ GET /api/{*path}              server span, `otel.name` = "{method} {route}"
 
 `db.query.text` -- the statement, on `db.query`, `db.count` and `db.embed` --
 is recorded only with `PGRST_OTEL_DB_STATEMENT=true`. The statements are
-parameterized, so request values are not in them, but table, column and
-function names are.
+parameterized, so most request values are not in them. Table, column and
+function names are, and so are the pattern of a `like`, a JSON key, and the value
+of a filter on a type that the statement does not name: one of another schema
+than the table's, an array of `char(n)` or `bit(n)`, an `ltree` that is matched,
+and most types of a function's own columns, as in `RETURNS TABLE`.
 
 Where the time goes:
 
@@ -150,6 +153,9 @@ Notes:
 - The pool, cache, JWKS and subscription figures are read when metrics are
   collected, not recorded as they change.
 - Prometheus also gets `target_info`, carrying the resource attributes.
+- The event-trigger and action plugins add their own with their `otel`
+  feature: deliveries, calls, durations and backlogs. Their READMEs list
+  them (`crates/postrust-events`, `crates/postrust-actions`).
 
 ### Prometheus
 
@@ -224,4 +230,6 @@ builds its own subscriber. `postrust_server::otel::layer()` is the exporting
 layer, filtered as the server's is, or `None` when no endpoint is set;
 `postrust_server::otel::init_metrics(prometheus)` starts metrics, and
 `custom::admin_router()` serves `/metrics`. Spans of your own routes, at
-debug or above, are exported with the rest.
+debug or above, are exported with the rest. Call `init_metrics` before
+`Builder::build`: a plugin makes its instruments while the application is
+built, and one made before there is a provider never records.

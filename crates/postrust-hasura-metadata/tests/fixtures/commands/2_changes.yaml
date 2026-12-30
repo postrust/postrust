@@ -1,0 +1,27 @@
+- type: drop_select_permission
+  args: {table: article, role: user}
+- type: pg_create_select_permission
+  args:
+    table: {schema: public, name: article}
+    role: user
+    permission:
+      columns: [id, title]
+      filter: {author_id: X-Hasura-User-Id}
+- type: drop_select_permission
+  args: {table: article, role: anonymous}
+- type: drop_function_permission
+  args: {function: publish, role: user}
+- type: drop_function_permission
+  args: {function: withdrawn, role: user}
+- type: set_table_customization
+  args:
+    table: author
+    configuration: {custom_name: Authors}
+- type: set_table_customization
+  args:
+    table: author
+    configuration: {custom_root_fields: {select: writers}}
+- type: set_table_is_enum
+  args: {table: colour}
+- type: set_graphql_schema_introspection_options
+  args: {disabled_for_roles: [user, anonymous, user]}

@@ -1,0 +1,37 @@
+[package]
+name = "postrust-hasura-metadata"
+# Versioned on its own and unpublished until it reads everything
+# scripts/hasura-names.py does. See docs/stability.md before changing either.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Reads Hasura metadata into the document Postrust's GraphQL API is configured with"
+homepage.workspace = true
+publish = false
+
+[features]
+default = []
+# Reading `hdb_catalog.hdb_metadata` from a database. Off by default so the
+# translation itself, which is all a build step or a test needs, links no
+# database driver.
+database = ["dep:sqlx"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sqlx = { workspace = true, optional = true }
+# A metadata directory is YAML, and so are migrations. This is the YAML
+# organization's continuation of the archived serde_yaml.
+yaml_serde = "0.10.7"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+# To assert that what is written here is what is read there. Not a dependency
+# of the library: see src/convert.rs.
+postrust-graphql.workspace = true
+# To run the database reader against a database: see tests/database.rs.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -16,6 +16,15 @@ rest of the two generated schemas from colliding.
 
 ## Run it
 
+Give the subgraphs a secret of your own to verify tokens with. Compose reads
+it from `.env`, which git ignores:
+
+```bash
+echo "PGRST_JWT_SECRET=$(openssl rand -hex 32)" > .env
+```
+
+Then:
+
 ```bash
 docker compose up --wait catalog reviews
 docker compose up -d router
@@ -23,7 +32,7 @@ docker compose up -d router
 
 The `compose` service runs `rover supergraph compose` against the two
 subgraphs, and the router starts once it has. Queries go to
-<http://localhost:4000>:
+<http://localhost:4000>, which is published to this machine only:
 
 ```bash
 curl http://localhost:4000 -H 'content-type: application/json' \
@@ -31,7 +40,7 @@ curl http://localhost:4000 -H 'content-type: application/json' \
 ```
 
 Send a token whose `role` claim is `editor`, signed with the
-`PGRST_JWT_SECRET` in `compose.yaml`, and the unpublished review appears too:
+`PGRST_JWT_SECRET` in `.env`, and the unpublished review appears too:
 the router passes `Authorization` on to both subgraphs (`router.yaml`), and
 each runs its part of the query as that role.
 

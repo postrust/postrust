@@ -27,9 +27,9 @@ services:
       database:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://postgres:postgres@database:5432/federation
+      DATABASE_URL: postgres://authenticator:authenticator@database:5432/federation
       PGRST_DB_SCHEMAS: public
-      PGRST_DB_ANON_ROLE: postgres
+      PGRST_DB_ANON_ROLE: web_anon
       PGRST_GRAPHQL_FEDERATION: "true"
       PGRST_GRAPHQL_METADATA: /config/graphql-metadata.json
       PGRST_SERVER_HOST: 0.0.0.0
@@ -41,6 +41,6 @@ services:
       timeout: 5s
       retries: 30
     ports:
-      - "4001:4001"
+      - "127.0.0.1:4001:4001"
     volumes:
       - ./${POSTRUST_FIXTURE_DIR:-.}/graphql-metadata.json:/config/graphql-metadata.json:ro

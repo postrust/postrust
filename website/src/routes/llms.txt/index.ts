@@ -1,6 +1,6 @@
 import type { RequestHandler } from "@builder.io/qwik-city";
 import { comparisons } from "~/data/comparisons";
-import { docSections } from "~/data/docs";
+import { docGroups, docHref } from "~/data/docs";
 import { guides } from "~/data/guides";
 
 const SITE = "https://postrust.org";
@@ -19,12 +19,17 @@ export const onGet: RequestHandler = ({ send, cacheControl }) => {
     "",
     "Source: https://github.com/postrust/postrust. Crates: https://crates.io/crates/postrust-server.",
     "",
-    "## Docs",
+    "The docs pages below are Markdown. Each is also a web page, at the same address without `.md`.",
     "",
-    ...docSections
-      .filter((d) => d.href.startsWith("/docs/"))
-      .map((d) => `- [${d.title}](${SITE}${d.href}): ${d.description}`),
-    "",
+    ...docGroups.flatMap((group) => [
+      `## Docs: ${group.title}`,
+      "",
+      ...group.items.map(
+        (d) =>
+          `- [${d.title}](${SITE}${d.file ? `/docs/${d.slug}.md` : docHref(d.slug)}): ${d.description}`,
+      ),
+      "",
+    ]),
     "## Guides",
     "",
     ...guides.map(

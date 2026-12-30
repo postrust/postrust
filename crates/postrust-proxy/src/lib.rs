@@ -6,7 +6,8 @@
 //! - Active health checking
 //! - Rate limiting
 //! - Automatic TLS via Let's Encrypt (ACME)
-//! - Zero-downtime configuration updates
+//! - Configuration changes in the database applied without a restart
+//!   (see [`reload`])
 //!
 //! ## Architecture
 //!
@@ -46,8 +47,10 @@
 
 pub mod admin;
 pub mod config;
+mod connect;
 pub mod health;
 pub mod ratelimit;
+pub mod reload;
 pub mod saas;
 pub mod tls;
 pub mod vendored;
@@ -60,6 +63,7 @@ pub use error::{ProxyError, ProxyResult};
 pub use config::{Backend, ProxyConfig, Route, Upstream};
 pub use health::HealthChecker;
 pub use ratelimit::RateLimiter;
+pub use reload::DatabaseReloader;
 
 /// Proxy server state shared across handlers.
 pub struct ProxyState {

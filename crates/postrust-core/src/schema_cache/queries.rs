@@ -1,5 +1,6 @@
 //! SQL queries for schema introspection.
 
+use super::privileges::Privileges;
 use super::relationship::{
     Cardinality, MediaHandler, MediaHandlerMap, Relationship, RelationshipsMap,
 };
@@ -178,14 +179,124 @@ fn relation_visible() -> String {
 /// act for: `information_schema.table_privileges`' condition -- the grant is
 /// visible when its grantor or its grantee is a role this connection can
 /// become, or the grantee is `PUBLIC` -- with `MEMBER` for `USAGE`.
+///
+/// Held on the table, or on any one of its columns: `GRANT INSERT (title)` is
+/// in the column's ACL and leaves the table's as it was, and a role with it
+/// can insert rows all the same. DELETE has no column form, so no column ACL
+/// ever names it.
 fn privilege_granted(privilege: &str) -> String {
+    let held = |acl: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM aclexplode({acl}) g \
+              WHERE g.privilege_type = '{privilege}' \
+                AND ({grantee} OR pg_has_role(g.grantor, 'MEMBER')))",
+            grantee = can_become("g.grantee"),
+        )
+    };
     format!(
-        "(c.relkind IN ('r', 'v', 'f', 'p') AND EXISTS (\
-            SELECT 1 FROM aclexplode({RELATION_ACL}) g \
-             WHERE g.privilege_type = '{privilege}' \
-               AND ({grantee} OR pg_has_role(g.grantor, 'MEMBER'))))",
-        grantee = can_become("g.grantee"),
+        "(c.relkind IN ('r', 'v', 'f', 'p') AND ({table} \
+          OR EXISTS (SELECT 1 FROM pg_attribute ca \
+                      WHERE ca.attrelid = c.oid AND ca.attnum > 0 \
+                        AND NOT ca.attisdropped AND ca.attacl IS NOT NULL \
+                        AND {column})))",
+        table = held(RELATION_ACL),
+        column = held("ca.attacl"),
     )
+}
+
+/// Load who may do what with each table and column. See [`Privileges`].
+///
+/// Two queries, whatever the size of the schema. The first reads every
+/// exposed relation's ACL and those of its columns that have one, which most
+/// do not. The second asks PostgreSQL which of the grantees found each role
+/// holds the privileges of -- `USAGE`, as opposed to the `MEMBER` used
+/// elsewhere here, because the request has already become the role and what it
+/// can do is what that role holds without becoming another.
+pub async fn load_privileges<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Privileges> {
+    static ACLS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"
+        SELECT n.nspname::text AS table_schema,
+               c.relname::text AS table_name,
+               (SELECT count(*)::int FROM pg_attribute a
+                 WHERE a.attrelid = c.oid AND a.attnum > 0
+                   AND NOT a.attisdropped) AS column_count,
+               r.rolname::text AS grantee,
+               g.column_name,
+               g.privileges
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN LATERAL (
+              SELECT x.grantee, NULL::text AS column_name,
+                     array_agg(DISTINCT x.privilege_type) AS privileges
+                FROM aclexplode({RELATION_ACL}) x
+               GROUP BY x.grantee
+              UNION ALL
+              SELECT x.grantee, a.attname::text,
+                     array_agg(DISTINCT x.privilege_type)
+                FROM pg_attribute a
+                CROSS JOIN LATERAL aclexplode(a.attacl) x
+               WHERE a.attrelid = c.oid AND a.attnum > 0
+                 AND NOT a.attisdropped AND a.attacl IS NOT NULL
+               GROUP BY x.grantee, a.attname
+          ) g
+          LEFT JOIN pg_roles r ON r.oid = g.grantee
+         WHERE n.nspname = ANY($1)
+           AND c.relkind IN ('r', 'v', 'f', 'p', 'm')
+           AND NOT c.relispartition
+           -- A grantee that is neither PUBLIC (0) nor a role is a role that
+           -- was dropped, and must not be taken for PUBLIC.
+           AND (g.grantee = 0 OR r.oid IS NOT NULL)
+        "#
+        )
+    });
+    // The superuser's list is left empty: it holds everything, whoever was
+    // granted it.
+    const ROLES: &str = r#"
+        SELECT r.rolname::text AS role,
+               r.rolsuper AS superuser,
+               EXISTS (SELECT 1 FROM pg_roles p
+                        WHERE p.rolname = 'pg_read_all_data'
+                          AND pg_has_role(r.oid, p.oid, 'USAGE')) AS reads_all,
+               EXISTS (SELECT 1 FROM pg_roles p
+                        WHERE p.rolname = 'pg_write_all_data'
+                          AND pg_has_role(r.oid, p.oid, 'USAGE')) AS writes_all,
+               CASE WHEN r.rolsuper THEN ARRAY[]::text[]
+                    ELSE COALESCE(
+                        (SELECT array_agg(g.rolname::text) FROM pg_roles g
+                          WHERE g.rolname = ANY($1)
+                            AND pg_has_role(r.oid, g.oid, 'USAGE')),
+                        ARRAY[]::text[])
+               END AS holds
+          FROM pg_roles r
+         WHERE pg_has_role(r.oid, 'MEMBER')
+        "#;
+
+    let mut privileges = Privileges::default();
+    for row in catalog(tx, &ACLS, &[], &[texts(schemas)]).await? {
+        let schema: String = row.get("table_schema")?;
+        let name: String = row.get("table_name")?;
+        let column: Option<String> = row.get("column_name")?;
+        let granted: Vec<String> = row.get("privileges")?;
+        privileges.record(
+            QualifiedIdentifier::new(&schema, &name),
+            row.get("column_count")?,
+            row.get("grantee")?,
+            column.as_deref(),
+            &granted,
+        );
+    }
+    let grantees = privileges.grantees();
+    for row in catalog(tx, ROLES, &[], &[texts(&grantees)]).await? {
+        privileges.record_role(
+            row.get("role")?,
+            row.get("superuser")?,
+            row.get("reads_all")?,
+            row.get("writes_all")?,
+            row.get("holds")?,
+        );
+    }
+    Ok(privileges)
 }
 
 /// Load all tables and their columns.
@@ -342,6 +453,8 @@ async fn load_columns<T: Tx>(
             c.is_nullable,
             c.data_type,
             c.udt_name,
+            {qualified_type} AS qualified_type,
+            {foreign_type} AS foreign_type,
             -- A domain's own name. `information_schema` reports the type
             -- underneath it in `data_type` and `udt_name`, so this is the only
             -- column that says a value is a `color` rather than an integer --
@@ -449,6 +562,8 @@ async fn load_columns<T: Tx>(
                  c.udt_oid, e.enumtypid
         ORDER BY c.ordinal_position
         "#,
+            qualified_type = qualified_type("c.udt_oid"),
+            foreign_type = foreign_type("c.udt_oid"),
             predefined = PREDEFINED_DATA_ROLE,
             table_grant = acl_grants(RELATION_ACL, "SELECT,INSERT,UPDATE,REFERENCES"),
             column_grant = acl_grants("a.attacl", "SELECT,INSERT,UPDATE,REFERENCES"),
@@ -484,6 +599,8 @@ async fn load_columns<T: Tx>(
             nullable: is_nullable == "YES",
             data_type,
             nominal_type: udt_name,
+            qualified_type: row.get("qualified_type")?,
+            foreign_type: row.get("foreign_type")?,
             domain_type: row.get("domain_name")?,
             max_len,
             default: row.get("column_default")?,
@@ -788,6 +905,7 @@ fn parse_routine_params(value: serde_json::Value) -> Vec<RoutineParam> {
                     .get("variadic")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                session: false,
             })
         })
         .collect()
@@ -863,7 +981,22 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
             -- parameters, and they are the only account of the result's shape
             -- -- there is no table to read it off. `proallargtypes` is a
             -- plain 1-indexed array and lines up with `proargnames`.
+            --
+            -- Any other row type names them itself. Those of a table the cache
+            -- holds are dropped once it is known which those are.
             COALESCE((
+                SELECT json_agg(
+                    json_build_object(
+                        'name', a.attname,
+                        'type', pg_catalog.format_type(a.atttypid, NULL)
+                    ) ORDER BY a.attnum
+                )
+                FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = row_type.typrelid
+                  AND row_type.typtype = 'c'
+                  AND a.attnum > 0
+                  AND NOT a.attisdropped
+            ), (
                 SELECT json_agg(
                     json_build_object(
                         'name', COALESCE(p.proargnames[i], ''),
@@ -874,13 +1007,16 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
                     1, COALESCE(array_length(p.proallargtypes, 1), 0)) AS i
                 WHERE p.proargmodes[i] IN ('o', 't', 'b')
             ), '[]'::json) as out_params,
-            CASE
-                WHEN p.proretset THEN 'SETOF ' || pg_catalog.format_type(rt.base_type, NULL)
+            CASE WHEN p.proretset THEN 'SETOF ' ELSE '' END ||
+            CASE row_type.typtype
+                -- With its schema whatever the `search_path`: it is looked up
+                -- among the tables, and need not be of the function's schema.
+                WHEN 'c' THEN quote_ident(row_type_schema.nspname) || '.'
+                              || quote_ident(row_type.typname)
                 ELSE pg_catalog.format_type(rt.base_type, NULL)
             END as return_type,
             p.proretset as returns_set,
-            (SELECT t.typtype::text FROM pg_catalog.pg_type t WHERE t.oid = rt.base_type)
-                as ret_typtype,
+            row_type.typtype::text as ret_typtype,
             -- A domain named after a media type says the value already is
             -- that media type: `returns "image/png"` is a PNG, not a row to
             -- serialise. Only a single value can be one, so a set-returning
@@ -905,6 +1041,8 @@ pub async fn load_routines<T: Tx>(tx: &mut T, schemas: &[String]) -> Result<Rout
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         JOIN resolved rt ON rt.oid = p.prorettype
+        JOIN pg_catalog.pg_type row_type ON row_type.oid = rt.base_type
+        JOIN pg_catalog.pg_namespace row_type_schema ON row_type_schema.oid = row_type.typnamespace
         WHERE n.nspname = ANY($1)
           AND p.prokind IN ('f', 'p')
           -- A parameter with no name cannot be given an argument by name, so
@@ -1101,15 +1239,17 @@ async fn load_catalog_columns<T: Tx>(
     schema: &str,
     table: &str,
 ) -> Result<Vec<CatalogRow>> {
-    catalog(
-        tx,
-        r#"
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"
         SELECT
             a.attname AS column_name,
             a.attnum::int AS ordinal_position,
             CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
             pg_catalog.format_type(a.atttypid, NULL) AS data_type,
             t.typname AS udt_name,
+            {qualified_type} AS qualified_type,
+            {foreign_type} AS foreign_type,
             CASE WHEN t.typtype = 'd' THEN t.typname END AS domain_name,
             NULL::int AS character_maximum_length,
             pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS column_default,
@@ -1128,10 +1268,53 @@ async fn load_catalog_columns<T: Tx>(
         WHERE n.nspname = $1 AND c.relname = $2
         ORDER BY a.attnum
         "#,
+            qualified_type = qualified_type("t.oid"),
+            foreign_type = foreign_type("t.oid"),
+        )
+    });
+    catalog(
+        tx,
+        &SQL,
         &["ordinal_position"],
         &[text(schema), text(table)],
     )
     .await
+}
+
+/// The type with this OID as any request's statement can name it: PostgreSQL's
+/// own without their schema, and any other as `shop."Kind"`.
+///
+/// That one can be found without its schema as well says little. This is read
+/// with the connection's `search_path`, and a request has its own.
+fn qualified_type(oid: &str) -> String {
+    of_base_type(
+        oid,
+        "CASE tn.nspname WHEN 'pg_catalog' THEN ty.typname::text
+              ELSE quote_ident(tn.nspname) || '.' || quote_ident(ty.typname) END",
+    )
+}
+
+/// Whether the type with this OID is of another schema than `$1`, the table's.
+fn foreign_type(oid: &str) -> String {
+    of_base_type(oid, "tn.nspname NOT IN ('pg_catalog', $1)")
+}
+
+/// What `expression` says of the type `ty`, of schema `tn`, that is underneath
+/// the one with this OID: that one itself, unless it is a domain, which may be
+/// over another domain.
+fn of_base_type(oid: &str, expression: &str) -> String {
+    format!(
+        "(WITH RECURSIVE under(oid) AS (
+             SELECT {oid}
+              UNION ALL
+             SELECT d.typbasetype FROM under JOIN pg_type d USING (oid) WHERE d.typtype = 'd'
+          )
+          SELECT {expression}
+            FROM under
+            JOIN pg_type ty USING (oid)
+            JOIN pg_namespace tn ON tn.oid = ty.typnamespace
+           WHERE ty.typtype <> 'd')"
+    )
 }
 
 /// Casts a schema declares between one of its domains and `json` or `text`.

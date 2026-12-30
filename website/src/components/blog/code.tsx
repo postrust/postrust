@@ -1,14 +1,5 @@
 import { component$, useSignal } from "@builder.io/qwik";
-import { highlight, TOKEN_CLASS, type Lang } from "./highlight";
-
-const LANG_NAME: Record<Lang, string> = {
-  sql: "SQL",
-  bash: "Shell",
-  json: "JSON",
-  graphql: "GraphQL",
-  yaml: "YAML",
-  text: "",
-};
+import { highlight, LANG_NAME, TOKEN_CLASS, type Lang } from "./highlight";
 
 export const Code = component$<{ label: string; code: string; lang?: Lang }>(
   ({ label, code, lang = "text" }) => {

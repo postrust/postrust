@@ -21,7 +21,7 @@ sqlx = ["dep:sqlx"]
 # The PostgreSQL wire protocol over a socket the host opens, through
 # tokio-postgres with no runtime of its own: `db::PgSocketDb`. What a
 # Cloudflare Worker reaches Hyperdrive with (issue #50).
-pg-socket = ["dep:tokio-postgres", "dep:bigdecimal", "dep:uuid"]
+pg-socket = ["dep:tokio-postgres", "dep:uuid"]
 # Mirrors `postrust-server`'s feature of the same name, which turns it on here
 # too. Two things follow from it, and both have to agree or the feature only
 # half works:
@@ -46,9 +46,6 @@ tokio-postgres = { version = "0.7.18", default-features = false, optional = true
     "with-uuid-1",
     "with-chrono-0_4",
 ] }
-# For `numeric`, decoded exactly as sqlx's BigDecimal decodes it; the same
-# version sqlx uses, so the printed digits cannot differ.
-bigdecimal = { version = "0.4", optional = true }
 uuid = { workspace = true, optional = true }
 
 # Serialization

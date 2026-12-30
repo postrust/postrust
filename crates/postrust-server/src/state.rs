@@ -16,6 +16,13 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 pub struct AppState {
     /// Database connection pool
     pub pool: PgPool,
+    /// Connections that are not shared with a pooler, where
+    /// `PGRST_DB_DIRECT_URI` gives a way to have them. What needs one asks
+    /// [`AppState::session_pool`].
+    ///
+    /// Set by [`build`](crate::build()). [`AppState::new`] leaves it `None`
+    /// whatever the configuration says, since it opens no pool.
+    pub direct_pool: Option<PgPool>,
     /// Cached schema metadata
     pub schema_cache: RwLock<SchemaCache>,
     /// Application configuration
@@ -30,10 +37,10 @@ impl AppState {
     /// State for `config`, serving `schema_cache` through `pool`.
     ///
     /// The JWT configuration and token cache are derived from `config`, as
-    /// [`build`](crate::build) derives them. Fails when the configured JWT
+    /// [`build`](crate::build()) derives them. Fails when the configured JWT
     /// secret does not parse; see [`postrust_engine::jwt_config`]. With
     /// `PGRST_JWT_JWKS_URL` set the keys are fetched when first needed, by
-    /// the request that needs them; [`build`](crate::build) also fetches them
+    /// the request that needs them; [`build`](crate::build()) also fetches them
     /// before serving, and keeps them fresh in the background.
     pub fn new(
         pool: PgPool,
@@ -54,11 +61,27 @@ impl AppState {
     ) -> Self {
         Self {
             pool,
+            direct_pool: None,
             schema_cache: RwLock::new(schema_cache),
             jwt_config,
             jwt_cache: JwtCache::new(config.jwt_cache_enabled, config.jwt_cache_max_lifetime),
             config,
         }
+    }
+
+    /// The pool to take a connection from that has to stay the same one from
+    /// one statement to the next: for `LISTEN`, a session's advisory lock, a
+    /// temporary table or a `SET` that is not `LOCAL`.
+    ///
+    /// The one `PGRST_DB_DIRECT_URI` names, or [`AppState::pool`] where it is
+    /// not set. Behind a pooler in transaction mode those do not work on
+    /// `pool`: a connection of it is another one of PostgreSQL's after each
+    /// transaction.
+    ///
+    /// The direct pool is small and shared, so take one connection for as long
+    /// as it is needed, and run ordinary queries on `pool`.
+    pub fn session_pool(&self) -> &PgPool {
+        self.direct_pool.as_ref().unwrap_or(&self.pool)
     }
 
     /// Get a read lock on the schema cache.
@@ -238,5 +261,14 @@ impl State for AppState {
 
     fn jwt_cache(&self) -> Option<&JwtCache> {
         self.jwt_cache.as_ref()
+    }
+
+    fn base_path(&self) -> &str {
+        // Compatibility mode serves the API under both, and the root is where
+        // PostgREST has it.
+        match self.config.compat_mode {
+            true => "",
+            false => "/api",
+        }
     }
 }

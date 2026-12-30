@@ -28,6 +28,12 @@ default = []
 # the other -- the Lambda adapter serves GraphQL and has no use for Swagger.
 graphql = ["postrust-graphql", "async-graphql", "async-graphql-axum"]
 admin-ui = ["graphql", "utoipa"]
+# Reading Hasura's own metadata -- an export, a metadata directory, or
+# `hdb_catalog.hdb_metadata` -- for `PGRST_GRAPHQL_HASURA_METADATA`. Translation
+# only: what a role may see is enforced in postrust-graphql whether or not this
+# is compiled in, and the variable set on a build without it stops the start
+# rather than being ignored.
+hasura-metadata = ["graphql", "dep:postrust-hasura-metadata"]
 
 # OpenTelemetry: traces and metrics exported over OTLP, and the metrics as
 # Prometheus text at `GET /metrics` on the admin port. Compiled into the
@@ -126,6 +132,7 @@ postrust-engine.workspace = true
 # Admin UI (optional)
 utoipa = { version = "5", features = ["axum_extras"], optional = true }
 postrust-graphql = { workspace = true, optional = true }
+postrust-hasura-metadata = { version = "0.1.0", path = "../postrust-hasura-metadata", features = ["database"], optional = true }
 async-graphql = { version = "7", optional = true }
 async-graphql-axum = { version = "7", optional = true }
 

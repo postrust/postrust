@@ -49,7 +49,9 @@ pub struct Routine {
     /// the bytes. See [`Self::media_type`].
     #[serde(default)]
     pub media_base_type: Option<String>,
-    /// The columns a `RETURNS TABLE` function's rows have, as `(name, type)`.
+    /// The columns a function's rows have, as `(name, type)`, where they are
+    /// not those of a table in the cache: it is `RETURNS TABLE`, or returns
+    /// some other row type.
     ///
     /// A function returning rows of a table is shaped by that table, whose
     /// columns are known. One declaring its own columns is not, and this is
@@ -108,6 +110,11 @@ pub struct RoutineParam {
     pub required: bool,
     /// Whether this is a VARIADIC parameter
     pub variadic: bool,
+    /// Whether metadata says the server fills this one from the caller's
+    /// session. Not something the catalogue records: it is `false` as loaded,
+    /// and set by whoever read the metadata.
+    #[serde(default)]
+    pub session: bool,
 }
 
 /// Function return type.

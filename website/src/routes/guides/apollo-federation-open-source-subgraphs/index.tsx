@@ -33,7 +33,7 @@ const options = [
     tool: "Postrust",
     answer:
       "A Federation v2 subgraph, generated from the schema. Turned on with PGRST_GRAPHQL_FEDERATION=true; primary keys become @key and _entities resolves them. Apollo's compatibility suite runs in its CI, but it is not on Apollo's list of compatible subgraphs.",
-    href: "/docs/graphql/#federation",
+    href: "/docs/graphql/#apollo-federation",
     internal: true,
   },
   {
@@ -311,7 +311,7 @@ PGRST_GRAPHQL_METADATA=/config/metadata.json # optional: shared entities, names`
       database, and an unknown key is a <code class={code}>null</code> in its
       position. Postrust runs Apollo&rsquo;s compatibility suite in CI on
       changes to its GraphQL code and the required checks must pass; the{" "}
-      <Link href="/docs/graphql/#federation" class={a}>
+      <Link href="/docs/graphql/#apollo-federation" class={a}>
         Federation documentation
       </Link>{" "}
       lists what is not supported yet, such as{" "}

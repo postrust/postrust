@@ -115,6 +115,12 @@ pub fn build_inputs(
         // contribute a count or a statistic, so ordering by them is ordering
         // by an aggregate. That is the whole difference, and it is why the two
         // sides take different inputs.
+        //
+        // Offered whether or not the role may aggregate the related rows,
+        // which is Hasura's rule and is deliberate here: its `order_by` asks
+        // for a select permission on the far side and does not look at
+        // `allow_aggregations`, where its aggregate fields and predicates do.
+        // What it gives away is which parent has more, and not how many.
         for relationship in relationship_fields.get(type_name).into_iter().flatten() {
             if relationship.is_list {
                 let field = format!("{}_aggregate", relationship.name);

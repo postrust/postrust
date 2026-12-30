@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "tables": [
+    { "table": "author" },
+    { "table": { "schema": "app", "name": "user address" }, "configuration": { "custom_name": "user_address" } }
+  ],
+  "functions": [
+    { "function": "search", "configuration": { "exposed_as": "query" } },
+    { "function": { "schema": "app", "name": "reset" },
+      "permissions": [{ "role": "user" }, { "role": "editor" }, { "role": "user" }] },
+    { "function": "plain" }
+  ]
+}

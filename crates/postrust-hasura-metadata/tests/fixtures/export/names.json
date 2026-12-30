@@ -1,0 +1,89 @@
+{
+  "resource_version": 12,
+  "metadata": {
+    "version": 3,
+    "sources": [
+      {
+        "name": "default",
+        "kind": "postgres",
+        "tables": [
+          {
+            "table": { "schema": "public", "name": "author" },
+            "configuration": {
+              "comment": "Everyone who has written something",
+              "custom_name": "Authors",
+              "custom_root_fields": {
+                "select": "Authors",
+                "select_by_pk": { "name": "Author", "comment": "One author" },
+                "insert": { "name": null, "comment": "" },
+                "delete": "delete_Authors"
+              },
+              "custom_column_names": { "id": "AuthorId", "name": "name", "born": "old" },
+              "column_config": {
+                "born": { "custom_name": "birthday", "comment": "" },
+                "bio": { "comment": "In their own words" }
+              }
+            },
+            "array_relationships": [
+              {
+                "name": "posts",
+                "using": {
+                  "foreign_key_constraint_on": {
+                    "column": "author_id",
+                    "table": { "schema": "public", "name": "article" }
+                  }
+                }
+              }
+            ],
+            "computed_fields": [
+              {
+                "name": "upper_name",
+                "definition": { "function": { "schema": "public", "name": "author_upper_name" } },
+                "comment": "Shouted"
+              },
+              { "name": "author_age", "definition": { "function": "author_age" } }
+            ],
+            "select_permissions": [
+              { "role": "user", "permission": { "columns": "*", "filter": {} } }
+            ]
+          },
+          {
+            "table": { "schema": "public", "name": "article" },
+            "object_relationships": [
+              { "name": "author", "using": { "foreign_key_constraint_on": "author_id" } },
+              { "name": "issue", "using": { "foreign_key_constraint_on": ["year", "number"] } },
+              { "name": "author", "using": { "foreign_key_constraint_on": "editor_id" } },
+              { "name": "lost", "using": {} }
+            ],
+            "array_relationships": [
+              {
+                "name": "tags",
+                "using": {
+                  "manual_configuration": {
+                    "remote_table": { "schema": "labels", "name": "tag" },
+                    "column_mapping": { "id": "article_id" },
+                    "insertion_order": "after_parent"
+                  }
+                }
+              },
+              {
+                "name": "revisions",
+                "using": {
+                  "foreign_key_constraint_on": {
+                    "columns": ["b", "a"],
+                    "table": "revision"
+                  }
+                }
+              },
+              {
+                "name": "nowhere",
+                "using": { "manual_configuration": { "column_mapping": { "id": "id" } } }
+              }
+            ]
+          },
+          { "table": { "schema": "labels", "name": "tag_kind" }, "is_enum": true }
+        ]
+      }
+    ]
+  }
+}

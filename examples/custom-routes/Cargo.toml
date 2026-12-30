@@ -10,7 +10,7 @@ description = "A server of your own: Postrust's API with routes you add beside i
 # Not a member of the repository's workspace -- see `exclude` in ../../Cargo.toml.
 # This is what a project of yours looks like: a crate that depends on
 # postrust-server rather than a fork of it. In your own Cargo.toml, replace each
-# `path` with the version from crates.io, e.g. `postrust-server = "3"`.
+# `path` with the version from crates.io, e.g. `postrust-server = "4"`.
 
 [dependencies]
 postrust-server = { path = "../../crates/postrust-server" }

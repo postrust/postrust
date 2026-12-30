@@ -7,7 +7,7 @@ keywords = ["proxy", "load-balancer", "tls", "acme", "http"]
 # Deliberately NOT `version.workspace = true`. The rest of the workspace is
 # heading for 1.0.0; this crate is not, and a shared version number would
 # promise a stability this crate cannot keep. See docs/stability.md.
-version = "2.0.3"
+version = "3.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -120,6 +120,10 @@ postrust-core.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+# Certificates for the TLS backends in tests/, made as they are needed: a right
+# name, a wrong one, one that has expired. The same version instant-acme uses,
+# on the same crypto provider, so nothing is added to the tree.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 # The database-backed tests in tests/ connect and assert on raw rows, so they
 # need these in their own right rather than through the library.

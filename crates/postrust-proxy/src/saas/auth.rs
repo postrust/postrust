@@ -125,8 +125,12 @@ impl SaasAuthLayer {
     /// JWTs must carry `aud` = [`DEFAULT_JWT_AUDIENCE`] unless
     /// [`with_jwt_audience`](Self::with_jwt_audience) says otherwise.
     ///
+    /// An empty secret is no secret: a token signed with one is a token anyone
+    /// can sign, so JWTs are then refused as they are when none is given.
+    ///
     /// [`DEFAULT_JWT_AUDIENCE`]: crate::saas::options::DEFAULT_JWT_AUDIENCE
     pub fn new(pool: PgPool, jwt_secret: Option<String>) -> Self {
+        let jwt_secret = jwt_secret.filter(|secret| !secret.is_empty());
         Self {
             pool,
             jwt_secret,
@@ -559,6 +563,19 @@ mod tests {
         let context = validate_jwt(&token, &layer).await.expect("valid token");
         assert!(context.scopes.is_empty(), "got {:?}", context.scopes);
         assert!(!context.can_read("domains"));
+    }
+
+    /// S4: an empty secret is not a secret, so a token signed with one is
+    /// refused rather than verified.
+    #[tokio::test]
+    async fn an_empty_secret_verifies_nothing() {
+        let token = sign(&valid_claims(), "");
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let layer = SaasAuthLayer::new(pool, Some(String::new()));
+        assert!(matches!(
+            validate_jwt(&token, &layer).await,
+            Err(AuthError::JwtNotConfigured)
+        ));
     }
 
     fn context(scopes: &[&str]) -> AuthContext {

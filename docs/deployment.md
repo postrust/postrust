@@ -1,94 +1,19 @@
 # Deployment
 
-Deploy Postrust to various environments. This guide covers deploying both the standard Postrust server and customized versions with custom routes.
+Postrust is one stateless process: give it a database URL and run as many copies
+as you need.
 
-## Building with Custom Routes
+| Where | Start with |
+|---|---|
+| Anywhere containers run | [Docker](#docker) |
+| Kubernetes | [The Helm chart](#helm-chart) |
+| A virtual machine | [systemd](#standalone-server) |
+| Serverless, with GraphQL | [AWS Lambda](#aws-lambda) |
+| At the edge, REST only | [Cloudflare Workers](./workers.md) |
+| A hosted platform | [Fly.io](#flyio), [Railway](#railway), [Render](#render), [DigitalOcean](#digitalocean-app-platform) |
 
-The stock `postrust` binary is built from this repository as below. If you've
-added [custom routes](./custom-routes.md), you build your own binary crate
-instead -- `cargo build --release` in that crate -- with the same features
-enabled on its `postrust-server` dependency.
-
-### Standard Build
-
-```bash
-# Build optimized binary
-cargo build --release -p postrust-server
-
-# Binary location
-./target/release/postrust
-```
-
-### Build with Admin UI
-
-```bash
-# Include admin dashboard, Swagger UI, and GraphQL
-cargo build --release -p postrust-server --features admin-ui
-```
-
-### Build Features
-
-| Feature | Description |
-|---------|-------------|
-| `default` | Core REST API |
-| `admin-ui` | Admin dashboard + Swagger + GraphQL playground |
-
-## Standalone Server
-
-### Building for Production
-
-```bash
-# Build optimized binary
-cargo build --release -p postrust-server
-
-# Binary location
-./target/release/postrust
-```
-
-### Running with systemd
-
-Create `/etc/systemd/system/postrust.service`:
-
-```ini
-[Unit]
-Description=Postrust REST API Server
-After=network.target postgresql.service
-
-[Service]
-Type=simple
-User=postrust
-Group=postrust
-WorkingDirectory=/opt/postrust
-ExecStart=/opt/postrust/postrust
-Restart=always
-RestartSec=5
-
-# Core Environment
-Environment=DATABASE_URL=postgres://user:pass@localhost:5432/mydb
-Environment=PGRST_DB_ANON_ROLE=web_anon
-Environment=PGRST_JWT_SECRET=your-secret-key
-Environment=PGRST_LOG_LEVEL=info
-
-# Custom Routes Environment (for webhooks, etc.)
-Environment=STRIPE_WEBHOOK_SECRET=whsec_...
-Environment=GITHUB_WEBHOOK_SECRET=...
-
-# Security
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and start:
-
-```bash
-sudo systemctl enable postrust
-sudo systemctl start postrust
-sudo systemctl status postrust
-```
+Whichever it is, `DATABASE_URL`, `PGRST_DB_SCHEMAS`, `PGRST_DB_ANON_ROLE` and
+`PGRST_JWT_SECRET` are what it needs. See [Configuration](./configuration.md).
 
 ## Docker
 
@@ -96,11 +21,12 @@ Images are published to Docker Hub, in two variants of each build:
 
 | | |
 |---|---|
-| `postrust/postrust:3.5.0` | Debian base |
-| `postrust/postrust:3.5.0-alpine` | Alpine base -- much smaller |
+| `postrust/postrust:5.1.0` | Debian base |
+| `postrust/postrust:5.1.0-alpine` | Alpine base -- much smaller |
 
 `latest` and `latest-alpine` track the newest stable release and never a
-prerelease. `1.0` follows the newest patch of that minor.
+prerelease. A minor tag such as `4.0` follows
+the newest patch of that minor.
 
 Debian is the default because it is the variant the published throughput
 figures were measured on. The Alpine image is a musl build of the same source;
@@ -116,7 +42,7 @@ docker run -d \
   -e DATABASE_URL="postgres://user:pass@host:5432/db" \
   -e PGRST_DB_ANON_ROLE="web_anon" \
   -e PGRST_JWT_SECRET="your-secret-key" \
-  postrust/postrust:latest
+  postrust/postrust:5.1.0
 ```
 
 ### Building Your Own Image (with Custom Routes)
@@ -219,7 +145,7 @@ services:
       retries: 5
 
   postrust:
-    image: postrust/postrust:latest
+    image: postrust/postrust:5.1.0
     depends_on:
       postgres:
         condition: service_healthy
@@ -232,6 +158,57 @@ services:
 
 volumes:
   postgres_data:
+```
+
+## Standalone Server
+
+Download a binary from the
+[Releases page](https://github.com/postrust/postrust/releases), or
+[build one](#building-from-source).
+
+### Running with systemd
+
+Create `/etc/systemd/system/postrust.service`:
+
+```ini
+[Unit]
+Description=Postrust REST API Server
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=postrust
+Group=postrust
+WorkingDirectory=/opt/postrust
+ExecStart=/opt/postrust/postrust
+Restart=always
+RestartSec=5
+
+# Core Environment
+Environment=DATABASE_URL=postgres://user:pass@localhost:5432/mydb
+Environment=PGRST_DB_ANON_ROLE=web_anon
+Environment=PGRST_JWT_SECRET=your-secret-key
+Environment=PGRST_LOG_LEVEL=info
+
+# Custom Routes Environment (for webhooks, etc.)
+Environment=STRIPE_WEBHOOK_SECRET=whsec_...
+Environment=GITHUB_WEBHOOK_SECRET=...
+
+# Security
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start:
+
+```bash
+sudo systemctl enable postrust
+sudo systemctl start postrust
+sudo systemctl status postrust
 ```
 
 ## AWS Lambda
@@ -247,6 +224,9 @@ security policy reads. Two things a Lambda cannot do are left out:
 - **`PGRST_DB_CHANNEL_ENABLED`.** A sandbox is frozen between invocations, so a
   `LISTEN` for schema reloads would be asleep when the `NOTIFY` arrived. A new
   deployment, or a cold start, loads the schema afresh.
+
+For the same reason `PGRST_DB_DIRECT_URI` is not connected to there: it is for
+listening. It is checked for its form, and a plugin can use it.
 
 The schema cache is loaded once per sandbox, in the init phase, so a warm
 invocation does not pay for it and a database that cannot be reached fails the
@@ -421,7 +401,7 @@ spec:
     spec:
       containers:
       - name: postrust
-        image: postrust/postrust:latest
+        image: postrust/postrust:5.1.0
         ports:
         - containerPort: 3000
         env:
@@ -446,13 +426,13 @@ spec:
             cpu: "500m"
         livenessProbe:
           httpGet:
-            path: /
+            path: /_/health
             port: 3000
           initialDelaySeconds: 5
           periodSeconds: 10
         readinessProbe:
           httpGet:
-            path: /
+            path: /_/ready
             port: 3000
           initialDelaySeconds: 5
           periodSeconds: 5
@@ -504,13 +484,16 @@ spec:
 
 ### Helm Chart
 
-The chart lives in this repository at `charts/postrust`. It creates a Deployment,
+The chart is not in a Helm repository. Install it from a clone of this one, where
+it is `charts/postrust`. It creates a Deployment,
 a Service and a Secret for the connection string, sets `PGRST_SERVER_HOST` so the
 Service can reach the container, and points the readiness probe at `/_/ready`,
 which checks the database rather than only the process. See
-`charts/postrust/README.md` for the full list of values.
+[its README](../charts/postrust/README.md) for the full list of values.
 
 ```bash
+git clone https://github.com/postrust/postrust.git && cd postrust
+
 # Install
 helm install postrust ./charts/postrust \
   --set database.url="postgres://..." \
@@ -527,6 +510,26 @@ The REST API runs in a Worker, reaching PostgreSQL through Hyperdrive, with
 the same request pipeline and the same per-request role and claims as the
 server. GraphQL is not available there. Setup, configuration, the schema cache
 in KV, measured costs and limits are in [workers.md](workers.md).
+
+## Building from source
+
+Rust 1.94 or later. The binary is `target/release/postrust`.
+
+```bash
+cargo build --release -p postrust-server --features admin-ui,otel
+```
+
+| Feature | Adds |
+|---------|------|
+| `admin-ui` | The admin dashboard, Swagger UI, Scalar and the GraphQL playground at `/admin` |
+| `otel` | OpenTelemetry export, and Prometheus metrics on the admin port |
+| `compat-key-order` | JSON keys in the order `select` gives them. See [Key ordering](configuration.md#key-ordering-a-build-time-choice) |
+
+The published images have `admin-ui` and `otel`. REST and GraphQL need no feature.
+
+If you have added [custom routes](./custom-routes.md) or
+[plugins](./plugins.md), build your own binary crate instead, with the same
+features on its `postrust-server` dependency.
 
 ## Reverse Proxy
 
@@ -575,9 +578,16 @@ api.example.com {
 ### Health Check Endpoint
 
 ```bash
-curl http://localhost:3000/
-# Returns OpenAPI spec if healthy
+curl http://localhost:3000/_/health   # is the process up
+# {"status":"ok","version":"5.1.0"}
+
+curl http://localhost:3000/_/ready    # can it also reach the database
+# {"ready":true,"database":true}
 ```
+
+Use the first for liveness and the second for readiness. With
+`PGRST_ADMIN_SERVER_PORT` set, `/live` and `/ready` answer on that port too, so a
+probe need not reach the API.
 
 ### Prometheus Metrics
 
@@ -608,8 +618,8 @@ open `auth`, `plan`, `db.query` and `render` spans beneath it, at debug. The
 `db.query` span carries `db.system`, `db.operation.name` (`select`, `insert`,
 `update`, `delete`, `call`) and `db.collection.name`; set
 `PGRST_OTEL_DB_STATEMENT=true` to add the main statement as `db.query.text`.
-The statement is parameterized, so request values are not in it, but table,
-column and function names are.
+The statement is parameterized, so most request values are not in it, but table,
+column and function names are; [observability](observability.md) has the rest.
 
 **Request id.** A client's `x-request-id` is used when it is one value of at
 most 128 visible ASCII characters; otherwise the server makes a UUID. Either
@@ -982,39 +992,7 @@ deploy:
     - main
 ```
 
-## Production Checklist
+## Production checklist
 
-### Security
-
-- [ ] Use HTTPS/TLS in production
-- [ ] Set strong `PGRST_JWT_SECRET` (min 32 characters)
-- [ ] Configure proper CORS settings
-- [ ] Enable Row Level Security (RLS) on all tables
-- [ ] Use connection pooling (PgBouncer or built-in)
-- [ ] Set appropriate `PGRST_DB_MAX_ROWS` limit
-- [ ] Validate webhook signatures
-
-### Performance
-
-- [ ] Set appropriate `PGRST_DB_POOL_SIZE` (10-50 typically)
-- [ ] Enable response compression
-- [ ] Configure CDN for static responses
-- [ ] Set up database indexes
-- [ ] Monitor slow queries
-
-### Reliability
-
-- [ ] Configure health checks (`/_/health`, `/_/ready`)
-- [ ] Set up automated restarts
-- [ ] Configure log aggregation
-- [ ] Set up alerts for errors/downtime
-- [ ] Enable database backups
-- [ ] Test disaster recovery
-
-### Monitoring
-
-- [ ] Application logs → CloudWatch/Datadog/Loki
-- [ ] Database metrics → RDS Insights/pganalyze
-- [ ] HTTP metrics → Prometheus/Grafana
-- [ ] Error tracking → Sentry
-- [ ] Uptime monitoring → UptimeRobot/Pingdom
+Before real traffic, work through the
+[Production checklist](./production-checklist.md).

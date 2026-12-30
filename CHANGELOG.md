@@ -13,6 +13,1199 @@ releases are described by their tags and the pull requests behind them.
   generated type name would start with it gets a `t_` prefix instead, so the
   scalar cannot replace that table's object type.
 
+## 5.1.0
+
+Thirteen pull requests by @thisismydesign, all about REST. **Take this release if
+you serve REST and let clients filter by text**: a `$` and a number in a `like`
+pattern could make an update or a delete reach the wrong rows. The rest brings
+embeds, ordering, types and functions' rows much closer to PostgREST.
+
+**This is a minor release with breaking changes in it**, which
+[stability.md](docs/stability.md) says take a major one. It is an exception, made
+once and on purpose: the fixes are for answers that were wrong, and few programs
+are touched by what breaks. A few requests that were answered are refused, and
+three Rust structs have new fields. Both are listed below.
+
+`postrust-proxy` and `postrust-worker` are unchanged, at 3.0.0 and 2.0.0. A
+Worker built again takes the REST fixes with `cargo update`.
+
+### Upgrading
+
+Change the tag, or run `cargo update`. Then:
+
+**REST: requests that are refused now, as in PostgREST**
+
+- **`order` takes a column, and no longer a name that only the `select` gives.**
+  `select=total:amount.sum()&order=total` and `select=x:name&order=x` are 400. To
+  sort by an aggregate, ask a view for it.
+- **A filter on the name of an embed asks only whether it matched**, with
+  `is.null` and `not.is.null`. `clients=eq.1` was dropped and is 400;
+  `clients=is.not_null` worked and is 400: write `not.is.null`. To filter the
+  embed's rows, name its column, `clients.id=eq.1`.
+- **A column that is not there is refused** in the `select`, the filters and the
+  `order` of a function that returns a composite type. It was ignored.
+
+**REST: answers that are written differently**
+
+- A `real` is `0.1` where it was `0.10000000149011612`. A `timetz`, an aggregate
+  over an array, an enum, an `interval` or `money`, and such fields in the rows
+  of a function, have a value where they were null.
+- A field of `RETURNS TABLE` whose type is a domain with a data representation
+  is written as the domain is, and not by the representation.
+
+**Rust**
+
+- **Update all the crates together**, with `cargo update`. `postrust-engine` and
+  `postrust-graphql` 5.0.0 do not compile with `postrust-core` 5.1.0. To stay on
+  5.0.0, pin every one of them with `=`.
+- `postrust_core::plan::CoercibleSelectField` has two new fields, `native` and
+  `carries_order`; `postrust_core::plan::ReadPlan` has `conditions`; and
+  `postrust_core::schema_cache::Column` has `qualified_type` and `foreign_type`.
+  A struct literal has to name them.
+- `LogicTree::names_only` is gone. `tests_embed` says whether a tree asks after
+  an embed at all.
+
+### Fixed
+
+- **A `$` and a number in a `like` pattern, a JSON key or a column's name is
+  left as it is.** The number was counted on with the statement's parameters, so
+  `PATCH /items?v=like.*$1` looked for values that end in `$2`, and one filtered
+  by a column `a$1` read the column `a$2` where there is one: either updated the
+  wrong rows. A read or a `DELETE` with another filter before it did the same.
+  Patterns have been affected since 3.4.0, keys and names in every release up to
+  5.0.0, and are fixed in 4.0.3 too. If rows may have been changed by one, look
+  in your access log for a `PATCH` or `DELETE` with a `$` and a digit in any of
+  the three.
+- **The OpenAPI document of a large schema takes less memory and time.** For
+  5,000 tables one request took 2.5 GB and 6 seconds; it takes 450 MB and one
+  second. The query also looked each column's domain up in a list of all of
+  them.
+- **A request's role needs no right to `information_schema` to get the
+  document.** It was refused, with `42501` in compatibility mode.
+- **The document has the columns the schema cache has.** One added since the
+  cache was loaded, or that no role may use, was listed, and refused when asked
+  for. PostgREST does list the latter. Of two foreign keys
+  on one column it names the one PostgREST does.
+- **A `PGRST_OPENAPI_SERVER_PROXY_URI` that is not an absolute URL is warned
+  about** at start-up. The document at the root cannot use it.
+- **`order` sorts by the column, not by what the answer has under its name.** An
+  enum that was also selected, `select=*` included, sorted by its letters rather
+  than in the enum's own order, and an array by its length first. With
+  `select=id:name&order=id` the rows came ordered by name.
+- **An insert that asks for nothing back takes no right to read.** The primary
+  key was returned all the same, so a role with `INSERT` alone, or one that a
+  row security policy lets insert and not select, was refused with `42501`.
+  `return=representation`, `return=headers-only` and `merge-duplicates` still
+  read what they need.
+- **A write whose `select` names an embed is carried out where no rows are
+  asked for.** It was 400 `42601`.
+- **A query with an empty part, `?id=eq.1&`, is read.** It was refused with 400
+  `PGRST100`, and on a function with 404 `PGRST202`.
+- **A cast or a JSON path on a column of an embed is applied**, in
+  `clients(id::text,settings->theme)`. It was ignored without an error, and the
+  whole column was answered under its own name. Beside a `*` it still is, and
+  an aggregate in an embed is still ignored.
+- **An embed is joined on the column itself**, not on what the answer has under
+  its name. `select=client_id:name,clients(*)` and `select=client_id::text,clients(*)`
+  failed, and so did an embed by a key that is an enum or has a data
+  representation of its own.
+- **An embed over a function is that of the overload which is called.** It was
+  looked up by the first of the name, and could be refused.
+- **Rows are ordered and paged after the embeds have had their say.** With
+  `clients!inner(*)` PostgreSQL may answer by a join, and the order of the rows
+  was then lost. With `clients=is.null` the page was taken first, and came out
+  short. Over a function, and in the answer of a write, `!inner` was applied to
+  the page as well, and `order=clients(name)` was read as the row's own column.
+- **A filter on the name of an embed is no longer left out** unless it is
+  `is.null`. With `select=*,clients(*)`, `clients=eq.1` was dropped, and every
+  row answered. It is a filter on a column, and refused where the table has none
+  of that name, as in PostgREST. `is.null` on a spread, `...clients()`, was
+  dropped too. So `clients=is.not_null`, which did ask after the embed, is about
+  a column: write `not.is.null`. Where a column and an embed share a name,
+  `is.null` is about the embed alone.
+- **`or` and `and` take an embed and a column together**, as in
+  `or=(clients.is.null,name.eq.x)`. They were refused.
+- **`select=*,clients()&clients.id=eq.1` does not fail after the same request
+  without the filter.** It answered 503, `08P01`, from the connection that had
+  served the other one.
+- **The rows a write answers with can be ordered by a computed column.** It
+  failed. Beside an embedded computed relationship it still does.
+- **A `select` of a computed relationship alone answers with it alone**, and not
+  with every column of the table beside it.
+- **A media type that the schema renders is given the columns that were asked
+  for.** Those selected to join an embed were passed on as well.
+- **A `time with time zone` is answered**, `"03:04:05+02"`. It was null.
+- **A `real` has its own digits**, `0.1` where it was `0.10000000149011612`, and
+  a `NaN` in one is `"NaN"` where it was null.
+- **`max`, `min`, `sum` and `avg` answer over an array, an enum, an `interval`
+  and `money`**, cast or not, and over a `real` with a `NaN` or an infinity in
+  it. They gave null.
+- **A filter on a `PATCH`, `PUT` or `DELETE` compares as the column's type**, as
+  on a `GET`. On a `timestamp`, a `time`, an array, an enum or a
+  `double precision` it compared with text, and was refused. On a `citext`, or
+  another type that casts to text, it was compared as text: `DELETE
+  /t?name=eq.ABC` now also finds `abc`, as the `GET` does.
+- **A column of a type in any schema can be written and filtered** over REST,
+  also where the type's name takes quotes, `"OrderStatus"`. Only the bare name
+  was used, so a type that is not on the request's `search_path` was not found.
+  To write one takes `USAGE` on its schema, to filter by one does not.
+- **A filter on an array of `char(n)` or `bit(n)` works.**
+- **A `like` pattern with a NUL in it is 400** where it was 503.
+- The statement in a trace, with `PGRST_OTEL_DB_STATEMENT`, holds the values of
+  filters on some types, as it has held `like` patterns and JSON keys. The
+  documentation said that it holds none, and says which now.
+- **A function's rows are read as a table's whatever row type it returns**: a
+  composite type, a table in a schema that is not exposed or that no role of the
+  API may use, a partition, or a table whose name takes quotes. A field of a type
+  this server does not decode itself, an array say, was null in them, and
+  `select`, filters and `order` were ignored.
+- **A field of a function's rows is written as its type writes it.** One of a
+  domain with a data representation was written by that, for `RETURNS TABLE`,
+  which PostgREST does for the columns of a table alone.
+- **The rows of a function can be aggregated** by its other columns.
+
+## 5.0.0
+
+A plugin API, and what was built on it: Hasura metadata read directly, event
+and cron triggers, actions, remote schemas, a storage plugin and an audit log.
+GraphQL moves much closer to Hasura -- `_stream` subscriptions, the allowlist,
+webhook authentication, Hasura's JWT configuration, `validate_input`, and
+roles granted privileges by column. Two REST changes are by @thisismydesign: a
+CSV response holds PostgreSQL's own spelling of a value, and the root can serve
+PostgREST's OpenAPI document. Two settings are for running Postrust as a service
+for others: a direct URI beside a pooler, and a refusal to send requests to
+private addresses.
+
+It has everything in 4.0.2, and with it every security fix below. **Anyone on
+4.0.1 or earlier who serves GraphQL should take this release or 4.0.2.**
+
+**The plugin crates are not published to crates.io.** `postrust-events`,
+`postrust-actions`, `postrust-remote-schema`, `postrust-storage`,
+`postrust-audit` and `postrust-hasura-metadata` are built from this repository,
+at its tag, and are versioned on their own: semver does not cover them yet. The
+API they are written against, `postrust_server::Plugin`, is part of
+`postrust-server` and is covered by its semver.
+
+Released beside it: `postrust-proxy` 3.0.0, described below, and
+`postrust-worker` 2.0.0, which answers REST as this release does.
+
+### Upgrading
+
+From 4.x, change the tag or the version, after reading what applies to you
+here. From 4.0.1 or earlier, read the notes of the releases between as well.
+From 5.0.0-alpha.1, nothing has to change.
+
+**REST**
+
+- **CSV values are spelled as PostgreSQL spells them**: `t` and not `true`,
+  `{x,y}` and not `["x","y"]`, `2026-01-02 03:04:05+00` and not
+  `2026-01-02T03:04:05+00:00`. Change what reads them.
+- **A `numeric` keeps its own scale in JSON**: `12.50` where it was `12.5000`.
+  The number is the same; a comparison of bytes, a snapshot or an ETag of your
+  own is not.
+- **The OpenAPI document is off.** To serve it, set `PGRST_OPENAPI_ROOT=true`;
+  read [configuration.md](docs/configuration.md#openapi) on whom it tells what.
+
+**GraphQL**
+
+- **Convert Hasura metadata again** with this release's converter. A document
+  converted earlier lacks the name of a function's session argument, and with
+  `PGRST_GRAPHQL_TRACKED_ONLY` it withholds functions it does not name.
+- **What converting again turns on.** `backend_only` on an update or a delete
+  permission is enforced: such a call needs `x-hasura-use-backend-only-permissions:
+  true` and the admin secret. `query_root_fields` and `subscription_root_fields`
+  are honoured, so a root field a role was not given in Hasura is gone from its
+  schema.
+- **A role's schema has only what its database role is granted**, with a
+  permission document or without. A table, a column or a mutation without the
+  grant is "not found in type" where it was "permission denied", and is missing
+  from introspection: generate client code as a role that has the grants. Reload
+  any schema cache you store; one from 4.x has no column privileges in it.
+- **Set `allow_aggregations: true`** for a role that aggregates through a
+  relationship or a function; without it those fields are gone.
+- **A null compared with a column is refused**, so a variable a client forgets to
+  set is an error and not an empty answer. Ask with `_is_null`.
+- **A column a permission presets is not in that role's write inputs.** Stop
+  sending it.
+- **Array columns are filtered with `String_array_comparison_exp`** and its like.
+  Rename the type where a client declares a variable of it.
+- **A function outside the default schema is named after its schema**:
+  `crm_find_notes`, where it was `find_notes`.
+- **A subscription has one root field.** Split one that has two.
+- **Some refusals carry another `extensions.code`**, Hasura's. Check a client that
+  switches on it.
+
+**Worker**
+
+- **`postrust-worker` is 2.0.0** for the REST changes above. No setting or binding
+  changes.
+
+**Tokens**
+
+- **A PEM block in `PGRST_JWT_SECRET` stops the server from starting.** Give the
+  key as a JWK or a JWKS URL.
+
+**Rust**
+
+- **`postrust_core::Error` has a new variant**, `RootMetadataDisabled`, which an
+  exhaustive `match` has to name.
+- **The published `postrust-server` has no `hasura-metadata` feature**, since the
+  crate behind it is not published. Build from this repository to read Hasura
+  metadata at start-up, or convert it with `scripts/hasura-names.py`.
+
+### Security
+
+- **A null under `_cast` is refused, and an upsert does not reach a
+  `backend_only` update.** `{meta: {_cast: {String: null}}}` was read as no
+  condition, and a role whose update permission is for a backend alone could
+  still overwrite rows with an insert's `on_conflict`. Both are open in
+  5.0.0-alpha.1, and closed in 4.0.2.
+- **A null where a filter condition belongs is refused.** In a GraphQL
+  `where`, a null in place of an expression -- `where: {owner: null}`,
+  `{_not: null}`, a member of `_and` or `_or`, `{tasks_aggregate: null}`, or
+  a variable nobody set in any of those places -- was read as no condition,
+  and `{_is_null: null}` as `IS NOT NULL`. On an update or a delete, no
+  condition is every row the caller may write: `delete_project(where:
+  {owner: null})` deleted them all. It affected every release with the
+  GraphQL API, up to 4.0.1, and stayed within what the caller's role could
+  already write. Each is now a `validation-failed` error, as in Hasura. A
+  read whose whole `where` is null is unchanged: it is a read with no
+  `where`.
+- **`_not` over an `_or` with an empty member matches no row.**
+  `{_not: {_or: [{}]}}` matched every row, where Hasura matches none; in a
+  permission's filter that is the whole table. An `_or` with an empty member
+  is still read more strictly than Hasura outside a `_not`.
+
+- **A function's session argument is the server's, whatever it is called.**
+  Hasura's `session_argument` may name any `json` argument. Only one called
+  `hasura_session` was filled from the caller's session; any other was an
+  argument of the GraphQL field, so a client could write there the session
+  the function trusts and be answered as another user. It affected servers
+  given Hasura metadata that sets `session_argument` to another name on a
+  tracked function or a computed field, in every release that reads such
+  metadata, up to 4.0.1; the role's own row filter still applied to what
+  came back. The document now carries the name
+  (`functions["schema.fn"].session_argument`), both converters write it,
+  and the argument is filled by the server and absent from the schema.
+  **Convert Hasura metadata again** to pick it up.
+- **`backend_only` is read on an update and a delete permission.** It was
+  read on an insert alone, so a role's backend-only update or delete was
+  open to any caller speaking as that role, without the admin secret. The
+  converters warned of it and strict mode refused to start. It affected
+  servers with a permission document converted from Hasura metadata using
+  the flag on those writes, up to 4.0.1.
+- **The computed field of a table a role cannot read is not a root field.**
+  A function taking a table's row was recognised as that table's computed
+  field only among the tables a role's schema shows, so for a role with no
+  permission on the table it was served as a query field whose argument is
+  a row the client writes out. The rows it returned were still filtered by
+  the role's permission on their own table.
+- **`PGRST_GRAPHQL_TRACKED_ONLY` covers functions, and roles.** A function
+  returning rows of a table is served to every role that may read that
+  table, tracked in Hasura or not; with the setting on, only a function the
+  document names under `functions` is served, to a role as to an
+  administrator. A document converted before this release names only the
+  functions something was said about: convert it again before relying on
+  the setting. Without the setting nothing changes, and
+  [configuration.md](docs/configuration.md) now says what is served.
+
+- **A PEM block as the JWT secret is refused at start-up.** A PEM public key
+  or certificate in `PGRST_JWT_SECRET` -- the form Hasura's `key` takes --
+  was used as an HS256 secret, so anyone holding the public key could sign a
+  token the server believed. It affected only servers configured that way,
+  in every release up to 4.0.1. Such a server now does not start, and says
+  to give the key as a JWK or a JWKS URL.
+- **A reserved session variable spelled with an underscore is dropped.** An
+  `x-hasura-admin_secret` header or claim was kept as a session variable
+  (holding whatever the caller sent, not the server's secret) and shown to
+  SQL as `x-hasura-admin-secret`.
+- **`allow_aggregations` is enforced on every route to an aggregate.** A
+  GraphQL role whose select permission on a table does not set
+  `allow_aggregations` could still aggregate that table's rows through a
+  relationship's `<name>_aggregate` field, an aggregate predicate in `where`,
+  or the `<function>_aggregate` field of a function returning its rows; only
+  the table's own `<table>_aggregate` root was withheld. It affected servers
+  with a permission document (`PGRST_GRAPHQL_METADATA` or
+  `PGRST_GRAPHQL_NAMES`) in which a role could select from such a table and
+  reach it by a to-many relationship or such a function, in every release
+  that has the permission layer, up to 4.0.1. The aggregates covered only rows
+  and columns the role could already read. Those fields are now absent from
+  the role's schema: a client that relied on them needs
+  `allow_aggregations: true`. Ordering by a relationship's aggregate stays
+  available without it, as in Hasura.
+
+- **`{"_not": {}}` matches no row.** The negation of an expression that
+  constrains nothing was left out of the query, so it matched every row, in a
+  `where` and in a permission's filter alike. Hasura reads it as no row, and
+  so does this now.
+
+### Added
+
+- **`PGRST_DB_DIRECT_URI`, a second URI for what has to keep its connection.**
+  Behind a pooler in transaction mode, such as PgBouncer, a `LISTEN` is accepted
+  and hears nothing, so schema reloads never came, and subscriptions and event
+  triggers waited for a poll. With this set, those three listen on a small pool
+  of its own, and queries stay on `PGRST_DB_URI`. One that does not connect stops
+  the start. Plugins reach it with `AppState::session_pool`, and a
+  `postrust_events::Worker` run by itself is given it with `listen_on`. See
+  [configuration.md](docs/configuration.md#behind-a-connection-pooler).
+- **`PGRST_OUTBOUND_DENY_PRIVATE` refuses requests to addresses that are not
+  public**: loopback, private, link-local with the cloud's metadata service,
+  carrier-grade NAT, and the IPv6 forms of them. It covers event and cron
+  triggers, actions, remote schemas, the authentication webhook,
+  `validate_input`, JWKS URLs and the storage plugin's object store, and is
+  enforced on the address connected to, so a name that changes what it resolves
+  to does not get past it. `HTTP_PROXY` and its like are not used while it is on.
+  See [configuration.md](docs/configuration.md#outbound-requests), which also
+  says what it does not cover.
+- **`postrust_server::outbound::Client`**, for a plugin's own requests to be held
+  to that setting.
+- **The OpenAPI document PostgREST serves at its root.** Swagger 2.0, one path
+  per relation and function the caller's role may use, equal to PostgREST 16.1's
+  as JSON on its own fixture schema. It names tables, columns and comments to
+  whoever asks, so it is served only with **`PGRST_OPENAPI_ROOT=true`**, in
+  either mode; PostgREST serves it unless told not to. It is then the answer to
+  `GET /` in compatibility mode, and to `GET /api` in default mode when `Accept`
+  names `application/openapi+json`. The Worker serves it too. Without the
+  setting the root answers as it did.
+- **`PGRST_OPENAPI_MODE` applies to it.** `disabled` is 404 `PGRST126` where the
+  document would have been. `ignore-privileges` lists what other roles may use
+  as well.
+- **`PGRST_OPENAPI_SECURITY_ACTIVE`** adds the JWT to the document's
+  `securityDefinitions`.
+- **GraphQL: `<table>_stream` subscriptions.** `subscription {
+  event_stream(batch_size: 10, cursor: {initial_value: {id: 0}}) { id } }`
+  answers with the rows past the cursor, a batch at a time, and each batch
+  moves the cursor to its last row: nothing is sent twice, and a row changed
+  behind the cursor is not sent again. `ordering: DESC` reads downwards and
+  `where` narrows, under the table's select permission and row limit. The
+  arguments and input types are Hasura's; as there, a cursor is on one
+  column. `subscription_root_fields` naming `select_stream` now decides
+  whether a role has it. A custom name for the root is still not read: it is
+  `<table>_stream`.
+- **GraphQL: a function returning one row is a root field.** `RETURNS
+  project`, where there was only `RETURNS SETOF project`: the field is that
+  row or null, not a list, with `<name>_aggregate` beside it where the role
+  may aggregate. A function that returns no row answers null rather than a
+  row of nulls, and the returned table's permissions apply as they do to a
+  set.
+- **GraphQL: a function of the query root can be subscribed to.**
+  `subscription { search_projects(args: {search: "o"}) { id } }`, and its
+  aggregate, as in Hasura. It is woken by writes to the table its rows are
+  of and by the refresh interval, which is what catches a function reading
+  anything else.
+- **GraphQL: `@cached` on a query is accepted and ignored**, as Hasura's
+  community edition does, rather than refused as an unknown directive.
+- **GraphQL: array columns are compared with arrays.** `tags: {_contains:
+  ["red"]}`, `_contained_in`, `_eq`/`_neq` and the ordering comparisons
+  against a list, and `_in`/`_nin` against a list of lists, on any array
+  column (`text[]`, `int[]`, `uuid[]`, ...). The input is Hasura's
+  `String_array_comparison_exp`, one per element type. In a permission's
+  filter too.
+
+- **GraphQL: allowlist.** `PGRST_GRAPHQL_ENABLE_ALLOWLIST` (alias
+  `HASURA_GRAPHQL_ENABLE_ALLOWLIST`) holds every role but `admin` to the
+  operations in the metadata's new `allowlist` section; anything else is
+  answered `query is not allowed`. Read from Hasura metadata's
+  `query_collections` and `allowlist`, role scopes included. Documents are
+  compared ignoring spacing, definition order and `__typename`. See
+  [`docs/configuration.md`](docs/configuration.md#the-allowlist).
+- **GraphQL: webhook authentication.** `PGRST_HASURA_AUTH_HOOK` (alias
+  `HASURA_GRAPHQL_AUTH_HOOK`), with `PGRST_HASURA_AUTH_HOOK_MODE` `GET` or
+  `POST`: another server is sent a GraphQL caller's headers and answers with
+  its role and session variables, in Hasura's contract. It needs the admin
+  secret, which still settles a request on its own. With a hook, tokens are
+  not read on `/v1/graphql`; REST is unchanged. See
+  [`docs/configuration.md`](docs/configuration.md).
+- **Actions** (`crates/postrust-actions`, an unpublished plugin crate):
+  Hasura actions. A query or mutation field answered by an HTTP handler in
+  Hasura's contract, with custom input, object, enum and scalar types, given
+  in code or read from Hasura metadata (`actions`, `custom_types`). Open to
+  the roles an action names and to an administrator. The handler's answer is
+  checked against the declared type; its refusal reaches the client with its
+  own message and `extensions`. Asynchronous actions queue a call in the
+  mutation's own transaction (table `postrust.action_log`, applied by the
+  operator), return its id, and are made by a background worker; the result
+  is read through a query field by the session that made the call, or an
+  administrator, and followed through a subscription field of the same name. Actions with a
+  request or response transform are left out and listed, never run in a
+  changed way. See the crate's README for the
+  differences from Hasura.
+- **Audit log plugin** (`postrust-audit`, unpublished): a row in
+  `postrust.audit_log` for every write the API answers -- REST, and GraphQL
+  mutations over HTTP (each part of a batch) and over a WebSocket -- with who
+  made it, what it was called, how it ended and how long it took. Reads too
+  with `.reads(true)`, and old rows deleted with `.keep_for`. Never the body,
+  variables, query string, token or secret. Best effort: rows wait in a
+  bounded queue and are dropped, counted and logged when it is full. See the
+  crate's README for what is not logged.
+- **Metrics for event triggers and actions.** With their `otel` feature,
+  `postrust-events` and `postrust-actions` record deliveries, calls,
+  durations, backlogs, deletions and abandoned calls, exported with the
+  server's own over OTLP and at `/metrics`. Call
+  `postrust_server::otel::init_metrics` before building the application.
+- **A request the database refuses for want of a privilege says so over
+  REST.** The 401 or 403 carried "Database error"; it now says "Permission
+  denied", with a hint to name the readable columns in `select` where the
+  role is granted by column (only where a table or view was refused, not a
+  row a policy turned away). What the database named is still only logged.
+- **The auth hook's `Expires` header is read.** A hook that said how long
+  its answer holds with `Expires` and no `Cache-Control: max-age` was not
+  heard, so a WebSocket it had authenticated kept that identity for as
+  long as it stayed open. It now ends at the time named.
+- **A table with no columns no longer takes GraphQL down.** `CREATE TABLE t
+  ()` in an exposed schema left the server with no GraphQL schema at all
+  ("Type "t" not found"); the table is now left out and the rest served.
+- **The schema cache is read from one snapshot.** Its catalog queries each
+  saw the database as it was at their own moment, so a table created or
+  dropped while the cache loaded could be half there: now and then that
+  was the same failure as above, at start-up or on a reload.
+- **A token for a role the database has none of is told so.** The 401 it
+  got carried `PGRST500` and "Database error"; it now carries `PGRST505`
+  and says that the token's role is not one the server has.
+- **Hasura's JWT configuration.** `HASURA_GRAPHQL_JWT_SECRET` and
+  `HASURA_GRAPHQL_JWT_SECRETS` are read: PEM public keys and certificates,
+  `jwk_url`, `claims_namespace`, `claims_namespace_path`, `claims_format`
+  (`stringified_json`), `claims_map`, `audience`, `issuer`, `allowed_skew`
+  and `header` (a cookie or a custom header). A key verifies only the
+  algorithm its `type` names. A `PGRST_JWT_*` setting that disagrees stops
+  the server from starting. With a Hasura secret, a token without Hasura
+  claims is refused over REST as well.
+- **The role claim can be a path.** `PGRST_JWT_ROLE_CLAIM_KEY` takes
+  PostgREST's path syntax, including quoted names, so the database role can
+  come from inside the Hasura namespace (as Nhost Auth's tokens need):
+  `."https://hasura.io/jwt/claims"."x-hasura-default-role"`. A key that
+  starts with `.`, `$.` or `$[` is now read as a path, and one that does not
+  parse stops the start; `.role` now finds the `role` claim.
+- **`PGRST_JWT_ALLOWED_SKEW`, `PGRST_JWT_TYP`** (an allow-list for the
+  token's `typ` header, off by default) **and a JSON array in
+  `PGRST_JWT_AUD`**, which must be a valid array if it starts with `[`.
+- **A relationship can be asked for more than once in a GraphQL selection.**
+  `printed: books(where: ..)` beside `gone: books(where: ..)`, or `books`
+  named by two fragments with different fields, answered "non-null types
+  require a return value" or lost fields: every reading was kept under the
+  relationship's name. Each alias is now a reading of its own, and
+  selections under one name add up, those of an `_aggregate` included.
+- **A permission document that itself needs an ungranted column says so.**
+  A `filter` or `check` comparing a column the database role may not
+  SELECT, or a `set` preset writing one it may not write, is warned of at
+  start-up and at the role's first request, as ungranted `columns` are.
+- **GraphQL works for roles granted privileges by column.** Queries list
+  the columns the role may read instead of `SELECT *`, and `GRANT INSERT
+  (..)` / `GRANT UPDATE (..)` now give the role its mutations, with only
+  those columns. Each database role's schema shows what it is granted, so
+  an ungranted table or column answers "not found in type" and no longer
+  "permission denied"; a permission document is intersected with those
+  grants, with a warning where it allows more. The schema cache now records
+  column privileges: reload any stored snapshot. A role created after the
+  cache loaded has only PUBLIC's grants until a reload.
+- **The rate-limit example limits by verified caller.** It keyed on a hash
+  of the unverified `Authorization` header; it now counts each user in an
+  `admit` gate, after authentication, and keeps a looser limit by address
+  in its plain layer for requests that never get that far. A gate's
+  refusal over a WebSocket is now tested: the operation gets the error and
+  the connection stays open.
+- **Storage plugin** (`postrust-storage`, unpublished): files in an
+  S3-compatible store, with their rows in `storage.files`. A caller uploads,
+  downloads and deletes by presigned URL if their role may insert, select
+  and delete the row: the plugin asks the server's own GraphQL endpoint as
+  the caller, so the permission document decides. Bytes do not pass through
+  the server. Serving the `storage` schema also serves the table over REST,
+  where a permission document's filters do not apply: the README has the
+  row-level security to add. Tested against RustFS only.
+- **Identity providers guide** (`docs/auth-providers.md`) and a runnable
+  example (`examples/auth-bridge`): Nhost Auth, Supabase Auth and Keycloak in
+  front of Postrust, each checked end to end by the example's `verify.sh`.
+- **Plugins: `postrust_server::observe::admit`** lets a plugin's layer refuse
+  an operation by its verified caller before it runs -- a limit for each
+  role or user -- over REST, for each part of a GraphQL batch, and for each
+  operation over a WebSocket.
+- **Plugins: `postrust_server::observe`** tells a plugin's layer what each
+  operation of a request turned out to be: the verified caller (roles,
+  `sub`, user id, whether the admin secret was given; no credential), the
+  GraphQL operation's name and root fields, the outcome and the duration.
+  A request nobody observes pays for a lookup.
+- **Plugins: `SchemaExtender::rows_field`** makes a field of a plugin's own
+  object type that is answered with a table's rows, joined on columns and
+  read under the caller's permissions on the table. Action object types use
+  it for Hasura's `relationships` (`TableRelationship`), read from metadata
+  as well. The objects one selection is resolved on are read in one query,
+  in which each has its own rows, so `limit` and `order_by` hold for each;
+  this covers action relationships and remote-to-table relationships.
+  `Rows::Aggregate` answers with the table's aggregate type instead.
+- **Remote schemas: relationships from a remote's type to a remote's query
+  field** (`RemoteToRemoteRelationship`, Hasura's `to_remote_schema`), to
+  another remote or the same one, read from metadata as well. The objects of
+  one operation are looked up together.
+- **Remote schemas: relationships from a remote's type to a table**
+  (`RemoteTypeRelationship`, Hasura's `to_source`), read from metadata as
+  well. The fields joined on are asked of the remote whether or not the
+  client selects them, and are not in the client's answer. An array
+  relationship from metadata has its `<name>_aggregate` beside it
+  (`RemoteTypeRelationship::aggregate` in code), for a role that may
+  aggregate the table.
+- **Actions: request and response transforms** (Hasura's REST connectors,
+  versions 1 and 2), in code and read from metadata, for synchronous and
+  asynchronous actions. Templates are Kriti, in the new `postrust-kriti`
+  crate. A URL template that uses `$base_url` has to stay at the handler's
+  host, which is stricter than Hasura.
+- **Event triggers and cron triggers: request and response transforms**,
+  in code and read from metadata, sharing the actions' code in the new
+  `postrust-webhook-transform` crate. A request template that fails makes
+  the event dead at once; a one-off scheduled event with a transform is
+  refused.
+- **The Python converter reads what the Rust one does of commands and
+  introspection**: every bulk kind, nested; `track_table` given
+  `{schema, name}`; `graphql_schema_introspection` in an export or a
+  directory; and a note for each command that is not applied.
+- **Metadata converters read the allowlist from commands**
+  (`create_query_collection`, `add_query_to_collection`,
+  `add_collection_to_allowlist` and those that take away), and the Python
+  script refuses input that is not metadata instead of printing an empty
+  document.
+- **Plugins: a `rows_field` below a mutation reads in the mutation's
+  transaction**, so it sees what was written and takes no second connection.
+- **Actions: an inherited role has the actions of its roles** when read
+  from Hasura metadata.
+- **Actions pass on a handler's `Set-Cookie`**, and a plugin's resolver can
+  set response headers (`append_http_header`) on an operation that succeeds.
+- **Plugins: `SchemaExtender::subscription_field`** adds a field to the
+  subscription root, answered by a stream of the plugin's own. Asynchronous
+  actions use it for their subscription field.
+- **Plugins: `SchemaExtender::scalar`** names a scalar the schema may have
+  already (`uuid`, `timestamptz`), adding it only where it is missing. An
+  error marked `postrust_graphql::hasura::EXTENSIONS_VERBATIM` keeps all of
+  its `extensions` in the answer, for a refusal that is another server's.
+- **Plugins.** `postrust_server::Plugin`, added with `Builder::plugin`: routes,
+  a layer around the whole application, a start-up check, background work and
+  a schema reload hook and GraphQL root fields of its own (never in place of
+  a table's, and never for a role the metadata does not name), compiled into
+  a binary of your own. See
+  [docs/plugins.md](docs/plugins.md) and `examples/plugin-rate-limit`.
+- **Hasura metadata read directly.** With the server's `hasura-metadata`
+  feature, `PGRST_GRAPHQL_HASURA_METADATA` reads an export, a metadata
+  directory or `hdb_catalog.hdb_metadata` at start-up, in place of converting
+  it with `scripts/hasura-names.py` first.
+  `PGRST_GRAPHQL_HASURA_METADATA_STRICT` refuses metadata that asks for
+  something this server does not enforce. Inherited roles are resolved into
+  ordinary per-role permissions when the metadata is read. Where Hasura would
+  show a column in some rows and null in others, the role is given the
+  columns every parent grants and a warning says what was withheld: the
+  result is never looser than Hasura's. `scripts/hasura-names.py` converts
+  inherited roles, and the allowlist, by the same rules.
+- **Remote schemas**, in the new unpublished `postrust-remote-schema` crate,
+  a plugin: another GraphQL server's query and mutation fields appear in this
+  server's schema and are forwarded to it, with an optional type prefix,
+  suffix and namespace. For an administrator only unless roles are listed.
+  No client header and no session variable is forwarded; redirects are not
+  followed; answers are bounded in time and size. A role may instead be
+  given a part of the remote, as an SDL subset with `@preset` arguments taken
+  from a fixed value or a session variable, and remotes can be read from
+  Hasura's metadata; what cannot be carried over faithfully
+  (`forward_client_headers`, name mappings) is refused rather than dropped.
+  A remote can be sent the caller's session variables as headers and the
+  client's own request headers, each only when asked for (remotes read from
+  Hasura metadata get Hasura's behaviour); a client's own `x-hasura-*`
+  headers are never passed on. A table can be given a relationship to a
+  remote's query field, with arguments taken from the row's columns: the rows
+  of one request are looked up in one remote request, never shared between
+  requests, and a row with a null in a bound column is answered null without
+  asking. A remote's errors carry the code `remote-schema-error`. No
+  subscriptions to a remote.
+- **`PGRST_GRAPHQL_TRACKED_ONLY`** serves an administrator only the tables
+  the GraphQL metadata names, as Hasura serves only what it tracks. Off by
+  default.
+- **`query_root_fields` and `subscription_root_fields`** on a select
+  permission are honoured: a root field left out is absent from that role's
+  schema. With federation on, a role without `select_by_pk` on the query root
+  cannot resolve the table through `_entities` either, which is stricter than
+  Hasura.
+- **Event triggers**, in the new unpublished `postrust-events` crate: row
+  changes delivered to webhooks at least once from an outbox table, in
+  Hasura's payload shape, with retries, administrator-only routes to inspect
+  and redeliver, and optional retention. Needs PostgreSQL 13 or later.
+  Cron triggers fire once per slot across any number of servers, with
+  Hasura's five-field schedules, payload and tolerance. One-off scheduled
+  events are off unless asked for, since they let an administrator have the
+  server call any address it can reach; an event may name only the
+  environment variables the operator offered. `{{NAME}}` in a webhook
+  address or a header value is filled in from the environment, and a missing
+  variable stops the start. A failed delivery's `Retry-After` (whole seconds)
+  is honoured, capped at 24 hours and at 100 attempts beyond the configured
+  retries. A trigger with `enable_manual` can be invoked by an administrator
+  (`POST /_/events/invoke`) where the server turns that on.
+- **Plugins can add a field to a table's rows** (`TableField`), answered from
+  columns of the row. A role gets it only if it can read the table and every
+  column the field requires.
+- **`validate_input` on GraphQL write permissions.** An insert, update or
+  delete permission may name a webhook that is asked before the write, with
+  Hasura's payload and Hasura's reading of the answer; a refusal carries the
+  webhook's message and anything else refuses the write without detail. It is
+  read from the metadata document and from Hasura's own metadata, where it
+  used to be reported as unsupported. With several root fields in one mutation
+  a webhook is asked when its field is reached rather than before the
+  transaction starts, which differs from Hasura. See
+  [configuration](docs/configuration.md).
+
+### Changed
+
+- **A CSV response holds the values as PostgreSQL writes them**, which is what
+  PostgREST sends: `t` where it had `true`, `{x,y}` where it had `["x","y"]`,
+  and `2026-01-02 03:04:05+00` where it had `2026-01-02T03:04:05+00:00`.
+  PostgreSQL cannot read an array written as JSON, so a table with one could be
+  exported and not imported. A `NaN` and a `timetz` were empty. A program that
+  reads this CSV and looks for `true` has to look for `t`.
+- **A `numeric` has the decimals PostgreSQL shows** in JSON: `12.50` where it
+  was `12.5000`, and `1e20` in full where it was `1e+20`.
+- **GraphQL: a refusal carries the code Hasura gives it.** Text where a
+  number belongs (`where: {id: {_eq: "one"}}`, or `"x"` for an `$id: Int!`)
+  is `data-exception` with PostgreSQL's words, `invalid input syntax for type
+  integer: "one"`, where it was `validation-failed`. A function called
+  without an argument it needs is `not-supported`, `Non default arguments
+  cannot be omitted`. An object in a `json` column's `_in` is
+  `data-exception`, where it was `postgres-error`. A client that switches on
+  `extensions.code` sees the change.
+- **GraphQL: a null for a column that takes none is refused before the
+  database is asked.** `insert_project(objects: [{title: null}])` and
+  `_set: {title: $unset}` are `validation-failed`, `unexpected null value for
+  type 'String'`, where they were PostgreSQL's `Not-NULL violation` coded
+  `constraint-violation`. Nothing was written either way.
+- **GraphQL: a view has no `_by_pk` root where Hasura's metadata says what is
+  served** (`PGRST_GRAPHQL_TRACKED_ONLY`). The key was worked out from the
+  view's tables, and Hasura has no such field. Without that setting the root
+  is still there.
+- **An array column is filtered with `<type>_array_comparison_exp`, not its
+  element's comparisons.** `tags text[]` was given `String_comparison_exp`:
+  a client naming that type in a variable for an array column names
+  `String_array_comparison_exp` now, and `_like` and the other text patterns
+  are no longer offered where they could never run. Text where the list goes
+  (`tags: {_eq: "{a,b}"}`) is still read as PostgreSQL's text for an array.
+- **A null compared with a column is refused** in a GraphQL `where`:
+  `{id: {_eq: null}}`, `{title: null}`, and `{id: {_eq: $id}}` with `$id`
+  never set are `validation-failed` errors, as in Hasura. They matched no
+  row, so a query answered nothing and a delete removed nothing, and neither
+  said that a variable had been forgotten. `_is_null` is how null is asked
+  about. Only what a client writes is checked: a permission's filter is
+  read as it was.
+- **A column a permission presets is no longer in that role's write
+  inputs.** With `set: {owner_id: "X-Hasura-User-Id"}` on a role's insert or
+  update permission, `owner_id` is not a field of its `_insert_input`,
+  `_set_input` or `_inc_input`, as in Hasura. It was offered and what was
+  sent for it was dropped without a word, so a client that set it was told
+  the write went as written. Such a request is now a `validation-failed`
+  error.
+- **A subscription with two root fields is refused**
+  (`subscriptions must select one top level field`), as the specification
+  and Hasura have it. The two were answered one at a time under one
+  operation id, each message holding half of what was asked for.
+- **A GraphQL function that writes has no `<name>_aggregate`** on the
+  mutation root. Hasura has none, and it was a second way to call the
+  function.
+- **A relationship that is a function is not offered as a nested insert.**
+  It has no key to write the new row under: a row inserted through one was
+  inserted attached to nothing.
+- **A GraphQL function outside the default schema is named after its
+  schema**: `crm.find_notes` is the field `crm_find_notes`, as it is in
+  Hasura and as a table there already was. It was `find_notes`, which a
+  `public.find_notes` beside it also wanted, and only one of the two was
+  served. A client calling such a function by its bare name has to use the
+  new one.
+- **A plugin's GraphQL field that cannot be added stops start-up.** A name
+  clash in the unrestricted schema used to be logged and leave the server
+  running without GraphQL.
+- **The GraphQL metadata document is read again on a schema reload**, so a
+  permission changed in a file `PGRST_GRAPHQL_METADATA` names takes a
+  `NOTIFY` and not a restart. A document that can no longer be read leaves the
+  previous one in force. When it changed, subscriptions already open are
+  ended with a last `access-denied` message, so none goes on being answered
+  under a permission that was taken away; the client subscribes again.
+- **A role with no update permission sees `_PLACEHOLDER` as the only member of
+  `<table>_update_column`**, as in Hasura. An upsert naming a real column was
+  refused before with `permission-error` and is now a validation error;
+  `update_columns: []` still does nothing on conflict. The refusal for an
+  operation a role lacks the grant for names that grant, where it said
+  "no permission to read" whatever was missing.
+- **`allow_upsert` in Hasura metadata is dropped without a warning** by both
+  converters. It is not a field of Hasura's insert permission; overwriting on
+  conflict is governed by the update permission.
+
+### Fixed
+
+- **GraphQL compares a `numeric` with every digit it is given.** A number that
+  is not a 64-bit integer was sent as a double, so `{_eq: 20000000000000000002}`
+  matched every amount near it. **An update or a delete meant for one row could
+  change others**, within what the caller's role may write; a permission's
+  `filter` holding such a number passed rows it should have withheld; and a
+  `_by_pk` or a function argument could find nothing. It affected
+  `where`, keys, function arguments, permission filters and a stream's cursor,
+  for numbers with more digits than a double has, about 15. The same number
+  written as a string was exact, as was REST. It is fixed in 4.0.2 too.
+- **A `_stream` reads on when a row limit is below its `batch_size`.** With a
+  permission's `limit` or `PGRST_DB_MAX_ROWS` the smaller, each batch waited for
+  the next change or refresh, though there were rows left to send.
+- **A function returning one value answers a CSV request in compatibility
+  mode.** The body was empty. The column is `pgrst_scalar`, as in PostgREST.
+- **GraphQL: a `numeric` keeps every digit.** `_set: {budget:
+  12345678901234567890.123456789}` was stored as `12345678901234600000`: a
+  number was bound as a double. And a value stored exactly was still read
+  back through one. Both are now the digits that were written, in the
+  document or in a variable.
+- **GraphQL: text is read as the type of where it is written, in more
+  places.** An array column takes PostgreSQL's text for an array when written
+  (`numbers: "{5,6}"`), as it did when compared. A variable declared `Int`,
+  `Float` or `Boolean` takes text that spells one (`{"id": "1"}`), as a value
+  in the document did. `_in: "1"` is a list of one.
+- **A subscription to a row that is not there answers `null` and goes on.**
+  `subscription { task_by_pk(id: 7) { id title } }` for a row that did not
+  exist, or that the role may not read, failed with `internal: non-null
+  types require a return value` and ended. It is now `{"task_by_pk": null}`,
+  followed by the row if it appears and `null` again if it goes.
+- **A fractional number in a GraphQL variable is accepted for a typed
+  column.** `{"x": 0.5}` for `$x: Float!` was refused with `Invalid value
+  for argument ..., expected type "Float"`: with the arbitrary-precision
+  JSON this server reads, a fractional number reached validation as an
+  object holding its digits. Whole numbers, numbers written in the document,
+  and `json`/`jsonb` variables were unaffected, which is how it went unseen.
+  The number keeps the digits it was written with, `1.50` included.
+- **A delete's `returning` no longer lists what the delete cascaded to.**
+  `delete_project(...) { returning { id tasks { id } } }` answered the tasks
+  that `ON DELETE CASCADE` had just removed with their project: the
+  relationships were read in the statement that deleted the rows, which sees
+  the database as it was before it ran. They are now read after the delete,
+  in the same transaction, as an update's `returning` already was. A delete
+  that asks for no relationship or computed field is one statement, as
+  before.
+- **A variable declared `float8`, `smallint` or `bpchar` is accepted.**
+  Those are Hasura's names for types this schema calls `Float`, `Int` and
+  `String`, and what a client written against Hasura declares:
+  `query ($x: float8!)` named a type that did not exist.
+- **A function whose every argument has a default is called without
+  `args`.** `args` was required wherever the function took anything, so
+  `{ my_tasks { id } }` was refused.
+- **One expression where `_and` or `_or` takes a list is a list of one**,
+  the coercion GraphQL gives a list input: `where: {_or: {id: {_eq: 1}}}`
+  was refused.
+- **`insert_x(objects: [])` writes nothing and answers `affected_rows: 0`**,
+  as Hasura does. It was an error, which a client that builds the list from
+  what it has to save met whenever it had nothing.
+- **A relationship that is a function is handed the session in a filter.**
+  With a session argument of its own name, `where: {own: {...}}`, an
+  aggregate condition over it and an ordering by it called the function
+  without the session and failed; selecting it already worked.
+- **A function's aggregate can be ordered.** `search_aggregate(order_by:
+  {id: desc})` answered `invalid reference to FROM-clause entry`.
+
+- **A root aggregate reads `distinct_on`.** `project_aggregate(distinct_on:
+  status)` counted every project, and listed every one under `nodes`; the
+  argument was offered and ignored. A relationship's aggregate already read
+  it.
+- **A document refused before it is run is `validation-failed`.** A required
+  argument left out, a selection with no fields, two fields answering under
+  one name, an unknown directive and the like carried the code
+  `postgres-error`, though no statement was sent. A client that switches on
+  the code now sees what Hasura sends.
+
+- **A write to a table with a `uuid` key is answered.** Where the written
+  rows are read again -- a `returning` with a relationship or a computed
+  field, or a table with a renamed column -- the key was compared as text,
+  `uuid = text` is not a comparison PostgreSQL has, and the write was rolled
+  back.
+- **A `json` or `jsonb` column can be compared with a document.**
+  `where: {meta: {_eq: {kind: "b"}}}` answered `operator does not exist:
+  jsonb = text`.
+- **A parent row a role is not shown is `null`.** A to-one relationship over
+  a `NOT NULL` foreign key was declared non-null, so one row whose parent
+  the role's permission keeps back failed the whole query with "non-null
+  types require a return value". It is nullable in the schema of a role
+  whose select permission on the parent has a filter, as Hasura answers it.
+
+- **A number sent after a number of another kind is the number stored.** The
+  same statement sent on one connection with a whole number and then a
+  fraction -- `total: 5` and then `total: 5.5` in the same GraphQL mutation,
+  or the same REST filter -- reused the statement prepared for the first,
+  and PostgreSQL read the second value's bytes as the first one's type: 5.5
+  was stored as 4617878467915022336, and a filter compared with a number
+  nobody sent. Some such requests failed instead ("insufficient data left in
+  message"). It affected the server (not the Worker), wherever one statement
+  text carried values of different JSON types, in the releases built on
+  sqlx 0.9. A statement is now prepared once for each set of types it is
+  sent.
+- **Hasura metadata from a running Hasura loads in the plugins.** A remote
+  schema URL or header with a `{{VARIABLE}}` inside other text, an action
+  relationship naming a source other than `default`, and an event trigger
+  with `columns` on an insert or a delete each stopped a plugin loading an
+  export; the last now sends the whole row, as Hasura does.
+
+## 5.0.0-alpha.1
+
+The prerelease of 5.0.0. Its notes are 5.0.0's, without
+`PGRST_DB_DIRECT_URI`, `PGRST_OUTBOUND_DENY_PRIVATE`, and the first entry under
+Security and the first two under Fixed.
+
+## postrust-proxy 3.0.0
+
+The proxy applies changes in its database while it runs, speaks TLS to its
+backends, and serves the tenants in its database, which it never did before.
+Fields added to public types make this a major version of `postrust-proxy`.
+Nothing outside it changes.
+
+### Upgrading
+
+- **Apply the migrations before starting the new version**:
+  `20261227000001_proxy_live_reload.sql` adds columns it reads and the triggers it
+  listens to. The old version runs on the migrated tables. All of the crate's
+  migrations are needed wherever `DATABASE_URL` is set and
+  `server.database_config` is on, with tenants or without.
+- **Tenants' domains start being served.** Up to 2.1.0 the proxy did not read the
+  `proxy_domain_*` tables, though docs/saas-domains.md said it did at start-up. If
+  there are active tenants with verified, enabled domains in yours, look at them
+  first.
+- **A change to `proxy_routes`, `proxy_upstreams` or `proxy_upstream_backends`
+  takes effect at once**, where it used to wait for a restart. Make a change of
+  several rows in one transaction.
+- **An `https` backend that always answered 502 is now connected to**, with its
+  certificate verified. One with a private certificate needs `tls.ca_file`.
+- **Health checks use the protocol requests do.** A backend declared
+  `http_version = "h2c"` was checked over HTTP/1.1.
+- **Rust**: `Route` has a new field `tenant_id`; `Upstream` has `tenant_id`;
+  `Backend` has `tls` and `public_only`; `BackendRequest` has `tls`; and
+  `DomainBackend` and `CreateBackendRequest` have `tls_server_name`. Code that
+  builds one with a struct literal has to name them.
+
+### Added
+
+- **Live reload.** Routes, upstreams, backends, tenants and domains changed in the
+  database are applied without a restart and without dropping a request or a
+  WebSocket, by every proxy on that database, whoever wrote the row. It is driven
+  by `LISTEN`/`NOTIFY`, with a poll behind it every
+  `server.config_poll_interval_secs` (30). A configuration that cannot be used
+  leaves the last good one serving, and one tenant's bad row holds up only that
+  tenant. In Rust it is `reload::DatabaseReloader`. See
+  [proxy.md](docs/proxy.md#live-reload).
+- **TLS to backends.** `scheme = "https"` works for requests, WebSockets and health
+  checks. The certificate is always verified, against the public roots or a
+  backend's own `tls.ca_file`, and for its address or `tls.server_name`.
+  `http_version = "h2"` negotiates HTTP/2. A tenant's backend may set
+  `tls_server_name`; it cannot name a CA file. See
+  [proxy.md](docs/proxy.md#tls-to-a-backend).
+- **Tenants' domains are served**, while the tenant is active and the domain
+  enabled and verified. A tenant's backend is connected to only at a public
+  address, checked on every connection after the name is resolved, unless
+  `server.allow_private_tenant_backends` is set.
+
+### Fixed
+
+- **A request that comes back to the proxy is refused with 508** once it has been
+  forwarded four times, counted in the `CDN-Loop` header. A tenant whose backend
+  was its own domain could otherwise use up every connection with one request.
+- **A changed rate limit applies to clients already being counted.** Each kept the
+  limit it was first seen under for as long as it kept sending.
+
+## 4.0.3
+
+One fix, by @thisismydesign. **Anyone on 4.x who serves REST should upgrade.**
+
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a
+Worker built again takes the fix with `cargo update`.
+
+### Upgrading
+
+Change the tag, or run `cargo update`. Nothing else has to change.
+
+### Fixed
+
+- **A `$` and a number in a `like` pattern, a JSON key or a column's name is
+  left as it is.** The number was counted on with the statement's parameters, so
+  `PATCH /items?v=like.*$1` looked for values that end in `$2`, and one filtered
+  by a column `a$1` read the column `a$2` where there is one: either updated the
+  wrong rows. A read or a `DELETE` with another filter before it did the same.
+  Patterns have been affected since 3.4.0, keys and names in every release up to
+  4.0.2. If rows may have been changed by one, look in your access log
+  for a `PATCH` or `DELETE` with a `$` and a digit in any of the three.
+
+## 4.0.2
+
+Security fixes, and two faults in how numbers reach PostgreSQL. **Anyone serving
+GraphQL should upgrade, and so should anyone whose `PGRST_JWT_SECRET` is a PEM
+block.** Each finding below affects 4.0.1 and earlier. A GraphQL delete or update
+whose `where` was a variable nobody set reached every row the role may write, one
+meant for a single `numeric` value could reach its neighbours, and a number could
+be stored as another.
+
+These are the fixes of 5.0.0 that apply to 4.x and matter most.
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0; a
+Worker built again takes the JWT fix with `cargo update`.
+
+### Upgrading
+
+Change the tag, or run `cargo update`. No Rust API is removed or changed. Then:
+
+- **Convert Hasura metadata again**, with this release's
+  `scripts/hasura-names.py`, if it uses `backend_only` on an update or a delete,
+  or a `session_argument` that is not called `hasura_session`. An earlier
+  converter left both out of the document, so upgrading the server alone does
+  not close those two. In a document written by hand, add
+  `"backend_only": true` to the permission, and
+  `"functions": {"schema.fn": {"session_argument": "claims"}}`.
+- **A `PGRST_JWT_SECRET` that is a PEM block stops the server from starting.**
+  Give the key as a JWK, or set `PGRST_JWT_JWKS_URL`. Anybody who had the public
+  key could sign tokens, so treat that server's past tokens as unproven.
+- **Set `allow_aggregations: true`** for a role that aggregates through a
+  relationship, a filter on one, or a function. Without it those fields are no
+  longer in the role's schema.
+- **A null inside a GraphQL `where` is an error** where an expression belongs:
+  `{owner: null}`, `{_not: null}`, `{_is_null: null}`, or a variable left unset
+  in one of those places. A client that sends one to mean "no filter" has to
+  leave the key out. The same null in a permission's `filter` or `check` makes
+  every request under that permission fail: look for one before upgrading.
+- **An insert that overwrites on conflict is refused** where the role's update
+  permission is `backend_only`, unless a backend asks.
+
+If rows may have been changed or deleted this way, look for `update_` and
+`delete_` mutations whose `where` was null, or held a null or an unset variable,
+or compared a `numeric` with a number of more than 15 digits. A fraction stored
+as a whole number is a very large one, such as 4617878467915022336 for 5.5.
+
+### Security
+
+- **A null where a filter condition belongs is refused.** In a GraphQL `where`,
+  a null in place of an expression was read as no condition: `{owner: null}`,
+  `{_not: null}`, a member of `_and` or `_or`, `{tasks_aggregate: null}`,
+  `{meta: {_cast: {String: null}}}`, or a variable nobody set in any of those
+  places. `{_is_null: null}` was read as `IS NOT NULL`. On an update or a delete,
+  no condition is every row the caller may write:
+  `delete_project(where: {owner: null})` deleted them all, and so did
+  `delete_project(where: $where)` with `$where` unset, for a role whose
+  permission has a filter. It stayed within what the caller's role could
+  already write. Each is now a `validation-failed` error, as in Hasura. A read
+  whose whole `where` is null is unchanged: it is a read with no `where`.
+- **A PEM block as the JWT secret is refused at start-up.** A PEM public key or
+  certificate in `PGRST_JWT_SECRET` -- the form Hasura's `key` takes -- was used
+  as an HS256 secret, so anyone holding the public key could sign a token the
+  server believed. It affected only servers configured that way.
+- **`backend_only` is read on an update and a delete permission.** It was read
+  on an insert alone, so a role's backend-only update or delete was open to any
+  caller speaking as that role, without the admin secret. An insert with
+  `on_conflict` that overwrites a row is an update, and is refused with it.
+- **A function's session argument is the server's, whatever it is called.**
+  Hasura's `session_argument` may name any `json` argument. Only one called
+  `hasura_session` was filled from the caller's session; any other was an
+  argument of the GraphQL field, so a client could write there the session the
+  function trusts and be answered as another user. The role's own row filter
+  still applied to what came back. The document now carries the name, the
+  converter writes it, and the argument is filled by the server and absent from
+  the schema.
+- **`allow_aggregations` is enforced on every route to an aggregate.** A role
+  without it on a table could still aggregate that table's rows through a
+  relationship's `<name>_aggregate` field, an aggregate predicate in `where`, or
+  the `<function>_aggregate` field of a function returning them; only the
+  table's own root was withheld. The aggregates covered only rows and columns
+  the role could already read. Ordering by a relationship's aggregate stays
+  available without it, as in Hasura.
+- **`_not` over nothing matches no row.** `{_not: {}}` was left out of the query
+  and `{_not: {_or: [{}]}}` matched every row, in a `where` and in a
+  permission's filter alike. Hasura matches none for either, and so does this
+  now. An `_or` with an empty member is still read more strictly than Hasura
+  outside a `_not`.
+- **A reserved session variable spelled with an underscore is dropped.** An
+  `x-hasura-admin_secret` header or claim was kept as a session variable
+  (holding whatever the caller sent, not the server's secret) and shown to SQL
+  as `x-hasura-admin-secret`.
+- **The computed field of a table a role cannot read is not a root field.** For
+  a role with no permission on the table, a function taking that table's row was
+  served as a query field whose argument is a row the client writes out. The
+  rows it returned were still filtered by the role's permission on their own
+  table.
+
+### Fixed
+
+- **GraphQL compares a `numeric` with every digit it is given.** A number that is
+  not a 64-bit integer was sent as a double, so `{_eq: 20000000000000000002}`
+  matched every amount near it. **An update or a delete meant for one row could
+  change others**, within what the caller's role may write; a permission's
+  `filter` holding such a number passed rows it should have withheld; and a
+  `_by_pk` or a function argument could find nothing. It affected numbers with
+  more digits than a double has, about 15, in `where`, keys, function arguments
+  and what is written. The same number written as a string was exact, as was
+  REST. A `_by_pk` or a write answers with every digit too, where a double would
+  lose some.
+- **A number sent after a number of another kind is the number stored.** The same
+  statement sent on one connection with a whole number and then a fraction --
+  `total: 5` and then `total: 5.5` in the same GraphQL mutation -- reused the
+  statement prepared for the first, and PostgreSQL read the second value's bytes
+  as the first one's type: 5.5 was stored as 4617878467915022336, and a filter
+  compared with a number nobody sent. Some such requests failed instead
+  ("insufficient data left in message"). It affected the server, not the Worker,
+  in the releases built on sqlx 0.9, from 3.0.0. A statement is now prepared once
+  for each set of types it is sent.
+
+## 4.0.1
+
+Three REST fixes, all by @thisismydesign. **Anyone with a column whose name
+begins with `_` should upgrade**: a `PATCH` or `DELETE` filtered only on such a
+column reached every row the caller may write, so `DELETE /t?_id=eq.1` emptied
+the table. It affects 4.0.0 and earlier. Bulk inserts from supabase-js work, and
+a CSV response quotes what it has to.
+
+`postrust-worker` and `postrust-proxy` are unchanged, at 1.4.1 and 2.1.0.
+
+### Upgrading
+
+Change the tag, or run `cargo update`: no setting and no Rust API changes. A
+client may see three answers differ:
+
+- **A query parameter that begins with `_` and is not a filter is 400
+  `PGRST100`** on a table or a view, where it was ignored. A client that adds
+  `?_=1700000000` to get past a cache, as jQuery does with `cache: false`, has
+  to stop.
+- **`on_conflict=` with a name missing is 400 `PGRST100`**, as in
+  `on_conflict=id,`.
+- **In CSV, an empty string is `""` and the text `NULL` is `"NULL"`**, and a
+  column name, an array or an object with a comma in it is quoted. A program
+  that splits lines on commas rather than reading CSV has to be changed.
+
+If rows may have been changed or deleted by a filter that was dropped, look for
+`PATCH` and `DELETE` requests in your access log whose only filters name a
+column that begins with `_`.
+
+### Added
+
+- **Release notes on GitHub are this file's**, upgrade notes included. A
+  release without an `### Upgrading` section is not published.
+
+### Fixed
+
+- **A filter on a column whose name begins with `_` is applied.** It was dropped
+  without an error, so `GET /t?_id=eq.1` returned every row, and `PATCH` and
+  `DELETE` with only such a filter changed or deleted every row. `PUT` refused
+  a key with such a name, and a filter on the rows a function returns was
+  dropped the same way.
+- **A key that begins with `_` is read like any other**, so one whose value holds
+  no operator, such as a cache-busting `?_=1700000000`, is now 400 `PGRST100`,
+  as in PostgREST. It used to be ignored. A function called with `GET` still
+  takes it for an argument.
+- **`columns` and `on_conflict` accept quoted names**, as `select` does.
+  `columns="id","name"` looked for columns whose names contain the quotes and
+  answered `PGRST204`, which made every bulk insert from supabase-js fail: it
+  quotes each name it puts there. A name that holds a comma can now be given in
+  either. A missing name in `on_conflict` is 400 `PGRST100`, as in `columns` and
+  in PostgREST.
+- **A CSV response quotes every field that needs it.** Column names, arrays and
+  objects were written as they are, so a comma inside one split the field and
+  shifted the rest of the row, and a lone carriage return ended the row. An
+  empty string is now `""`, as in PostgREST, and the text `NULL` is `"NULL"`: a
+  `text/csv` request body reads either as null when it is not quoted. PostgREST
+  leaves column names and `NULL` bare; see `docs/postgrest-conformance.md`.
+
+## 4.0.0
+
+Four REST answers move to what PostgREST gives -- a `+` in a query string, a
+JSON `null` passed to a function, a `time` of `24:00:00`, an infinite date --
+and the dependencies move past three serde_json advisories. It also closes the
+findings of a security review of 3.5.0. Most are in GraphQL under a Hasura
+permission document, where a role could write or learn about rows its
+permissions withhold. **Anyone serving GraphQL with a permission document should
+upgrade**, and so should anyone whose `PGRST_JWT_SECRET` might be set and empty.
+
+It is a major release for the Rust API, not for the HTTP one: one public enum,
+`postrust_core::plan::CallParams`, changes shape. A deployment that only runs
+the server or the image upgrades by changing the tag, after reading the list
+below. Released beside it: `postrust-worker` 1.4.1, with the same REST and
+token fixes, and `postrust-proxy` 2.1.0.
+
+### Upgrading
+
+- **`CallParams::Named` and `CallParams::Positional` hold `Option<String>`
+  values**, where they held `String`. `None` is SQL NULL. Only code that
+  builds or matches a `CallPlan`'s parameters is affected; a crate that adds
+  routes through `postrust_server::Builder` changes `"3"` to `"4"` in its
+  `Cargo.toml` and nothing else.
+- **A raw `+` in a query string is a space.** A client that sent an unescaped
+  `+` and meant a plus, as in `?phone=eq.+4412345`, has to send `%2B`.
+- **A server whose `PGRST_JWT_SECRET` is set and empty does not start.** Set a
+  secret, or unset the variable to accept no tokens. A secret shorter than 32
+  bytes still works and is warned about.
+- **A session variable given both in `https://hasura.io/jwt/claims` and as a
+  top-level claim is the one in the namespace.** It was the top-level one.
+- **`scripts/hasura-names.py` writes `"permissions": {}` for a tracked table with
+  no permissions.** Converting metadata that grants nothing used to give a
+  document with no permission layer, open to every role; now only an
+  administrator is answered. A document that is already converted does not
+  change: convert it again. To leave access to PostgreSQL's own grants, remove
+  the `permissions` keys.
+- **`postrust-proxy` health-checks its backends.** `[upstreams.health_check]` is
+  on by default and asks for `/health`, but no check was ever sent. If your
+  backends do not serve that path, set `path` or `enabled = false` before
+  upgrading.
+- **`examples/federation` needs a `PGRST_JWT_SECRET` of your own**, and it and the
+  Apollo fixture publish on `127.0.0.1` only.
+
+### Security
+
+- **`update_<table>_many` applies the update permission's `filter`.** A role
+  could update rows of a table that the filter withholds from it.
+- **An upsert that overwrites a row applies the update permission's `check`.**
+  Only the insert permission's was applied. A row the upsert adds still answers
+  to the insert check.
+- **Related rows a role may not read no longer affect what it is told.** The
+  select permission of the related table now applies to `<relation>_aggregate`
+  in a `where`, to ordering by a related row or an aggregate of related rows,
+  and to a relationship in the `where` of an update, a delete or an
+  `on_conflict`. Each let a role infer values it could not read.
+- **An empty JWT secret is refused**, in the server, the Lambda adapter, the
+  Worker and the proxy's SaaS API: anyone can sign a token with it.
+- **A top-level `x-hasura-*` claim does not replace the one in the namespace**,
+  and claims that describe the authentication, such as
+  `x-hasura-allowed-roles`, are not session variables.
+- **A JWKS that comes back with no usable key is logged as an error** saying
+  that the keys fetched before are still accepted. They are kept so that a
+  provider's mistake does not log everybody out;
+  [Keys from a JWKS URL](docs/authentication.md#keys-from-a-jwks-url) says how
+  to revoke a last key.
+- **The server warns at startup** when a permission document restricts the role
+  `admin`, which is the administrator and is never restricted; when
+  `PGRST_HASURA_UNAUTHORIZED_ROLE` is `admin`; and when it is set with no admin
+  secret, where it does nothing.
+- **`postrust-proxy` does not describe a backend to a client.** A 502 carried the
+  backend's address and the connection error; both are only logged now.
+- **`published_posts` in the starter schema is `security_invoker`**, so it no
+  longer shows anonymous callers the name and email of an inactive author. A
+  database made from `scripts/init-db.sql` keeps the old view until you run
+  `ALTER VIEW public.published_posts SET (security_invoker = true)`.
+- **serde_json 1.0.157**, past RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659. The rest of the lockfile moves to the latest compatible
+  versions with it, sqlx 0.9.1 among them. libsqlite3-sys, which is locked but
+  never built, is past RUSTSEC-2026-0459, so that entry leaves
+  `.cargo/audit.toml`.
+
+### Added
+
+- **A role with Hasura permissions can subscribe.** Its schema had no
+  subscription root, so only an administrator could, or anyone where no
+  permission document was in force. A subscription is narrowed by the same
+  permissions as the query it mirrors.
+
+### Fixed
+
+- **A GraphQL caller with a Hasura role is answered when there is no permission
+  document**, as its database role. It was refused with `permission-error`.
+- **`order_by` through a relationship takes the `_nulls_first` and `_nulls_last`
+  directions.** They were a syntax error.
+- **A `+` in a query string is read as a space**, in names and values alike,
+  as PostgREST reads it; `%2B` is still a plus. `URLSearchParams` writes
+  `select=id, name` as `select=id%2C+name`, which asked for a column named
+  `+name`. (#84)
+- **A `time` of `24:00:00` is answered as `24:00:00`**, as PostgreSQL and
+  PostgREST write it. It was answered as `00:00:00`. (#87)
+- **An infinite `date`, `timestamp` or `timestamptz` is answered as
+  `"infinity"` or `"-infinity"`**, as PostgreSQL and PostgREST write it.
+  Neither database driver could decode one before.
+- **A named RPC argument sent as JSON `null` is bound as SQL NULL**, not as
+  the empty string. PostgreSQL cannot parse `''` as `uuid`, `timestamptz` and
+  similar types, so a call PostgREST accepts used to fail with SQLSTATE 22P02.
+  A `json` or `jsonb` parameter also receives SQL NULL now, which is what
+  PostgREST's `json_to_record` produces. Non-null arguments are unchanged. (#79)
+
 ## 3.5.0
 
 A security release. It closes the findings of a runtime assessment of 3.4.0,

@@ -11,18 +11,27 @@
 extern crate jsonwebtoken12 as jsonwebtoken;
 
 mod cache;
+mod claim_path;
 mod claims;
 pub mod hasura;
+pub mod hasura_jwt;
 pub mod jwks;
 mod jwt;
 mod keys;
+mod pem;
+mod request;
 
 pub use cache::{CacheOutcome, CacheStats, JwtCache};
+pub use claim_path::check_role_claim_key;
 pub use claims::Claims;
 pub use hasura::{HasuraAuthConfig, HasuraIdentity, SecretOutcome, TokenRole};
+pub use hasura_jwt::{HasuraClaims, HasuraClaimsError};
 pub use jwks::Jwks;
 pub use jwt::validate_token;
 pub use keys::{JwtKeyError, JwtKeys, KeySet};
+pub use request::{
+    authenticate_request, ensure_keys_for, expiry_slack, token_offered, AuthFailure, TokenLocation,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -84,10 +93,31 @@ pub struct JwtConfig {
     pub keys: Option<JwtKeys>,
     /// Required audience claim
     pub audience: Option<String>,
+    /// More audiences, any of which will do. A token whose `aud` names none of
+    /// these nor [`audience`](Self::audience) is refused, unless both are
+    /// unset.
+    pub audiences: Vec<String>,
     /// The issuer a token's `iss` must name (`PGRST_JWT_ISS`). When set, a
     /// token with no `iss` is refused too.
     pub issuer: Option<String>,
-    /// Claim key containing the role
+    /// How many seconds `exp`, `nbf` and `iat` may each be off by. `None` is
+    /// what this server does of its own accord: `exp` to the second, and the
+    /// other two by 30 seconds. `Some` is the slack for all three, so it
+    /// also keeps a token alive that long past its expiry.
+    pub allowed_skew: Option<u64>,
+    /// The values a token's `typ` header may have. Empty, the default, does
+    /// not look at it. Otherwise a token with another `typ`, or none, is
+    /// refused. Compared as a media type is: without regard to case, and
+    /// `application/at+jwt` is `at+jwt`.
+    pub token_types: Vec<String>,
+    /// Where in a request the token is.
+    pub token_location: TokenLocation,
+    /// Where in a token the Hasura claims are, when a Hasura JWT secret says.
+    /// `None` reads them as this server did before it knew of one; see
+    /// [`hasura`].
+    pub hasura_claims: Option<HasuraClaims>,
+    /// Claim key containing the role; see [`check_role_claim_key`] for its
+    /// forms. A path that does not parse refuses every token.
     pub role_claim_key: String,
     /// Default role for anonymous requests
     pub anon_role: Option<String>,
@@ -96,6 +126,15 @@ pub struct JwtConfig {
     /// which points `keys` at the same set; a host then awaits
     /// [`ensure_keys`] before verifying.
     pub jwks: Option<Jwks>,
+    /// The URL `jwks` is to be made for. Only what a host fetches from: a
+    /// configuration with this and no `jwks` holds no key.
+    pub jwks_url: Option<String>,
+    /// Further configurations a token may be verified by instead of this one,
+    /// from `HASURA_GRAPHQL_JWT_SECRETS`. Which one is decided from where the
+    /// token is and its issuer. Each is
+    /// complete, with its own role claim and anonymous role; their own
+    /// `alternatives` are not looked at.
+    pub alternatives: Vec<JwtConfig>,
 }
 
 impl Default for JwtConfig {
@@ -103,10 +142,17 @@ impl Default for JwtConfig {
         Self {
             keys: None,
             audience: None,
+            audiences: Vec::new(),
+            allowed_skew: None,
+            token_types: Vec::new(),
+            token_location: TokenLocation::Authorization,
+            hasura_claims: None,
             issuer: None,
             role_claim_key: "role".to_string(),
             anon_role: None,
             jwks: None,
+            jwks_url: None,
+            alternatives: Vec::new(),
         }
     }
 }
@@ -134,13 +180,7 @@ impl JwtConfig {
 /// Every place a token is verified awaits this first: the REST pipeline, and
 /// the server's GraphQL handlers.
 pub async fn ensure_keys(auth_header: Option<&str>, config: &JwtConfig) {
-    let Some(jwks) = &config.jwks else {
-        return;
-    };
-    let Some(Ok(token)) = auth_header.map(extract_bearer_token) else {
-        return;
-    };
-    jwks.ensure_for_token(token).await;
+    ensure_keys_for(&header_alone(&auth_header), config).await;
 }
 
 /// What was wrong with a token's claims.
@@ -214,21 +254,20 @@ pub enum JwtError {
     Claim(#[from] ClaimFault),
 }
 
-/// Extract and validate JWT from Authorization header.
-pub fn authenticate(auth_header: Option<&str>, config: &JwtConfig) -> Result<AuthResult, JwtError> {
-    // If no auth header, use anonymous role if configured
-    let token = match auth_header {
-        Some(header) => extract_bearer_token(header)?,
-        None => {
-            return match &config.anon_role {
-                Some(role) => Ok(AuthResult::anonymous(role)),
-                None => Err(JwtError::NoIdentity),
-            };
-        }
-    };
+/// An `Authorization` header as the whole of a request's headers.
+fn header_alone<'a>(auth_header: &'a Option<&str>) -> Vec<(&'static str, &'a [u8])> {
+    auth_header
+        .iter()
+        .map(|value| ("authorization", value.as_bytes()))
+        .collect()
+}
 
-    // Validate token
-    validate_token(token, config)
+/// Extract and validate JWT from Authorization header.
+///
+/// Only that header: a configuration that reads its token from elsewhere
+/// finds none here. [`authenticate_request`] is given the whole request.
+pub fn authenticate(auth_header: Option<&str>, config: &JwtConfig) -> Result<AuthResult, JwtError> {
+    authenticate_request(&header_alone(&auth_header), config).map_err(JwtError::from)
 }
 
 /// Extract Bearer token from Authorization header.

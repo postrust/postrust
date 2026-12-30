@@ -1,188 +1,229 @@
-# Getting Started
+# Quickstart
 
-This guide will help you get Postrust up and running in minutes.
+Start a database and a server, read a table over REST and GraphQL, then let each
+user see only their own rows.
 
-## Prerequisites
+You need [Docker](https://docs.docker.com/get-docker/), `curl` and `openssl`, in
+a Bash-like shell. On Windows, use WSL or Git Bash.
 
-- PostgreSQL 12 or later
-- Rust 1.94+ (for building from source) or Docker
+Already have a PostgreSQL database? Any version from 12 works. Skip step 1, run
+the SQL in step 2 against it, and use its address in step 3.
 
-## Installation
-
-### Option 1: Using Docker (Recommended)
-
-The fastest way to get started is with Docker:
+## 1. Start PostgreSQL
 
 ```bash
-# Clone the repository
-git clone https://github.com/postrust/postrust.git
-cd postrust
+docker network create postrust
 
-# Development only. Credentials and the JWT secret come from an untracked
-# .env: copy the example and fill in every value first.
-cp .env.example .env
-
-# Upgrading? A postgres_data volume from before .env keeps its old superuser
-# password and has no authenticator role; recreate it (deletes local dev data):
-# docker-compose down -v
-
-# Start PostgreSQL and Postrust (both published on 127.0.0.1 only)
-docker-compose up -d
-
-# API is available at http://localhost:3000
-curl http://localhost:3000/
+docker run -d --name postrust-db --network postrust \
+  -e POSTGRES_PASSWORD=dev-only postgres:16
 ```
 
-> **Note on paths.** By default the REST API is served under `/api` (e.g.
-> `GET /api/products`). The examples in this guide use root-level paths like
-> `/products` — these work as-is with
-> [compatibility mode](compat-mode.md)
-> (`PGRST_COMPAT_MODE=true`) enabled; otherwise prefix them with `/api`.
+## 2. Create a table and roles
 
-### Option 2: Building from Source
+Postrust has no users of its own. It connects as one role, and for each request
+switches to another, whose privileges decide what the request may do.
 
 ```bash
-# Clone the repository
-git clone https://github.com/postrust/postrust.git
-cd postrust
+docker exec -i postrust-db psql -U postgres <<'SQL'
+-- What the API serves goes in a schema of its own.
+CREATE SCHEMA api;
 
-# Build in release mode
-cargo build --release
-
-# Binary is at target/release/postrust
-./target/release/postrust --help
-```
-
-### Option 3: Pre-built Binaries
-
-Download pre-built binaries from the [Releases page](https://github.com/postrust/postrust/releases).
-
-## Your First API
-
-### 1. Create a Database Table
-
-Connect to your PostgreSQL database and create a simple table:
-
-```sql
-CREATE TABLE products (
-    id SERIAL PRIMARY KEY,
-    name VARCHAR(255) NOT NULL,
-    price DECIMAL(10, 2) NOT NULL,
-    in_stock BOOLEAN DEFAULT true
+CREATE TABLE api.todos (
+  id    int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  task  text NOT NULL,
+  done  boolean NOT NULL DEFAULT false,
+  owner text
 );
 
-INSERT INTO products (name, price) VALUES
-    ('Widget', 29.99),
-    ('Gadget', 49.99),
-    ('Gizmo', 19.99);
-```
+INSERT INTO api.todos (task, done) VALUES
+  ('Install Postrust', true),
+  ('Read the quickstart', false);
 
-### 2. Create a Database Role
-
-Postrust uses PostgreSQL roles for access control:
-
-```sql
--- Create an anonymous role
+-- Requests with no token run as this role.
 CREATE ROLE web_anon NOLOGIN;
+GRANT USAGE ON SCHEMA api TO web_anon;
+GRANT SELECT ON api.todos TO web_anon;
 
--- Grant access to the products table
-GRANT USAGE ON SCHEMA public TO web_anon;
-GRANT SELECT ON public.products TO web_anon;
+-- The role Postrust connects as. It has no privileges, and may become web_anon.
+CREATE ROLE authenticator LOGIN NOINHERIT PASSWORD 'dev-only';
+GRANT web_anon TO authenticator;
+SQL
 ```
 
-### 3. Start Postrust
+## 3. Start Postrust
 
 ```bash
-# Set required environment variables
-export DATABASE_URL="postgres://user:password@localhost:5432/mydb"
-export PGRST_DB_ANON_ROLE="web_anon"
+export JWT_SECRET=$(openssl rand -hex 32)
 
-# Start the server
-./target/release/postrust
+docker run -d --name postrust --network postrust -p 3000:3000 \
+  -e DATABASE_URL=postgres://authenticator:dev-only@postrust-db/postgres \
+  -e PGRST_DB_SCHEMAS=api \
+  -e PGRST_DB_ANON_ROLE=web_anon \
+  -e PGRST_JWT_SECRET=$JWT_SECRET \
+  postrust/postrust:5.1.0
 ```
 
-### 4. Make Your First Request
+Check that it is up and can reach the database:
 
 ```bash
-# Get all products
-curl http://localhost:3000/products
-
-# Response:
-# [
-#   {"id": 1, "name": "Widget", "price": 29.99, "in_stock": true},
-#   {"id": 2, "name": "Gadget", "price": 49.99, "in_stock": true},
-#   {"id": 3, "name": "Gizmo", "price": 19.99, "in_stock": true}
-# ]
+curl http://localhost:3000/_/ready
 ```
 
-## Basic Operations
+```json
+{"ready":true,"database":true}
+```
 
-### Filtering
+If it is not, `docker logs postrust` says why.
+
+## 4. Read it over REST
+
+Tables are served under `/api`:
 
 ```bash
-# Products under $30
-curl "http://localhost:3000/products?price=lt.30"
-
-# Products in stock
-curl "http://localhost:3000/products?in_stock=eq.true"
-
-# Products matching name pattern
-curl "http://localhost:3000/products?name=like.G*"
+curl "http://localhost:3000/api/todos?done=is.false&select=id,task"
 ```
 
-### Selecting Columns
+```json
+[{"id":2,"task":"Read the quickstart"}]
+```
+
+`done=is.false` filters and `select` chooses columns. Try `order=id.desc`,
+`limit=1` or `task=ilike.*install*`. All of it is in the
+[REST API](./api-reference.md) reference.
+
+## 5. Read it over GraphQL
+
+The same table, from the same server:
 
 ```bash
-# Only get name and price
-curl "http://localhost:3000/products?select=name,price"
+curl http://localhost:3000/v1/graphql \
+  -H "Content-Type: application/json" \
+  -d '{"query": "{ todos(where: {done: {_eq: false}}) { id task } }"}'
 ```
 
-### Ordering
+```json
+{"data":{"todos":[{"id":2,"task":"Read the quickstart"}]}}
+```
+
+Open <http://localhost:3000/admin> for a GraphQL playground and Swagger UI.
+
+## 6. Give each user their own rows
+
+Anonymous callers can read and cannot write. Try it:
 
 ```bash
-# Order by price descending
-curl "http://localhost:3000/products?order=price.desc"
+curl -i http://localhost:3000/api/todos \
+  -H "Content-Type: application/json" -d '{"task": "Sneak in"}'
 ```
 
-### Pagination
+```
+HTTP/1.1 401 Unauthorized
+```
+
+Now add a role for signed-in users, and a policy that ties each row to the user
+named in the token:
 
 ```bash
-# Get first 10 products
-curl "http://localhost:3000/products?limit=10"
-
-# Get products 11-20
-curl "http://localhost:3000/products?limit=10&offset=10"
-```
-
-## Adding Authentication
-
-### 1. Set a JWT Secret
-
-```bash
-export PGRST_JWT_SECRET="your-super-secret-key-at-least-32-chars"
-```
-
-### 2. Create an Authenticated Role
-
-```sql
+docker exec -i postrust-db psql -U postgres <<'SQL'
 CREATE ROLE web_user NOLOGIN;
-GRANT USAGE ON SCHEMA public TO web_user;
-GRANT ALL ON public.products TO web_user;
+GRANT web_user TO authenticator;
+GRANT USAGE ON SCHEMA api TO web_user;
+GRANT SELECT, INSERT, UPDATE, DELETE ON api.todos TO web_user;
+
+-- A new row belongs to whoever makes the request.
+ALTER TABLE api.todos ALTER COLUMN owner
+  SET DEFAULT current_setting('request.jwt.claims', true)::json->>'sub';
+
+ALTER TABLE api.todos ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY todos_own_rows ON api.todos TO web_user
+  USING (owner = (SELECT current_setting('request.jwt.claims', true)::json->>'sub'))
+  WITH CHECK (owner = (SELECT current_setting('request.jwt.claims', true)::json->>'sub'));
+SQL
 ```
 
-### 3. Make Authenticated Requests
+A token names the role and the user. In production an
+[identity provider](./auth-providers.md) signs it. Here, sign one yourself:
 
 ```bash
-# Create a JWT token (use your preferred method)
-# Token payload: {"role": "web_user", "sub": "user123"}
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
-curl http://localhost:3000/products \
-  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIs..."
+make_token() {
+  local head body
+  head=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
+  body=$(printf '{"role":"web_user","sub":"%s","exp":%s}' "$1" "$(($(date +%s) + 3600))" | b64url)
+  printf '%s.%s.%s' "$head" "$body" \
+    "$(printf '%s.%s' "$head" "$body" | openssl dgst -sha256 -hmac "$JWT_SECRET" -binary | b64url)"
+}
+
+ALICE=$(make_token alice)
+BOB=$(make_token bob)
 ```
 
-## Next Steps
+Alice adds a row, and it is hers:
 
-- [Configuration Reference](./configuration.md) - All configuration options
-- [API Reference](./api-reference.md) - Complete API documentation
-- [Authentication](./authentication.md) - JWT and Row-Level Security
-- [Deployment](./deployment.md) - Deploy to production
+```bash
+curl http://localhost:3000/api/todos \
+  -H "Authorization: Bearer $ALICE" \
+  -H "Content-Type: application/json" \
+  -H "Prefer: return=representation" \
+  -d '{"task": "Water the plants"}'
+```
+
+```json
+[{"done":false,"id":3,"owner":"alice","task":"Water the plants"}]
+```
+
+Bob asks for the same table and does not see it:
+
+```bash
+curl http://localhost:3000/api/todos -H "Authorization: Bearer $BOB"
+```
+
+```json
+[]
+```
+
+GraphQL gives the same answers, because PostgreSQL makes the decision:
+
+```bash
+curl http://localhost:3000/v1/graphql \
+  -H "Authorization: Bearer $ALICE" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "{ todos { task owner } }"}'
+```
+
+```json
+{"data":{"todos":[{"owner":"alice","task":"Water the plants"}]}}
+```
+
+Anonymous callers now see no rows either: once row-level security is on, a role
+with no policy gets none.
+
+## Clean up
+
+```bash
+docker rm -f postrust postrust-db
+docker network rm postrust
+```
+
+## Other ways to run it
+
+| | |
+|---|---|
+| A binary | Download one from the [Releases page](https://github.com/postrust/postrust/releases) and set the same variables |
+| From crates.io | `cargo install postrust-server --features admin-ui` |
+| From source | `cargo build --release -p postrust-server` in a clone of the repository, with Rust 1.94 or later. The binary is `target/release/postrust` |
+| The repository's Compose file | `cp .env.example .env`, fill in every value, then `docker compose up -d`. For developing Postrust itself |
+| Kubernetes, Lambda, Fly.io and others | [Deployment](./deployment.md) |
+
+A binary listens on `127.0.0.1` only. Set `PGRST_SERVER_HOST=0.0.0.0` for other
+machines to reach it; the images already do.
+
+## Next steps
+
+- [Securing your API](./securing-your-api.md): grants, policies and how to test
+  them. Read this before you expose real data.
+- [How it works](./how-it-works.md): what happens to a request.
+- [REST API](./api-reference.md) and [GraphQL API](./graphql.md)
+- [Production checklist](./production-checklist.md)

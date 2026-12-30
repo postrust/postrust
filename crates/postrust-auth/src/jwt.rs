@@ -6,7 +6,8 @@
 //! to be told which. A library that folds both into "invalid token" answers a
 //! question nobody asked.
 
-use super::{AuthResult, ClaimFault, JwtConfig, JwtError, KeySet};
+use super::{AuthFailure, AuthResult, ClaimFault, JwtConfig, JwtError, KeySet};
+use crate::claim_path::RoleClaim;
 use jsonwebtoken::{decode, decode_header, Header, Validation};
 use std::collections::HashMap;
 
@@ -22,10 +23,21 @@ use std::collections::HashMap;
 /// window an attacker holding a stale token gets for free. `nbf` and `iat`
 /// describe a token that is not valid *yet*, where the same slack costs
 /// nothing and is the only remedy for a clock nobody controls.
+///
+/// [`JwtConfig::allowed_skew`] replaces it, for `exp` as well.
 const ALLOWED_SKEW: i64 = 30;
 
 /// Validate a JWT token and extract claims.
+///
+/// By `config` alone: which of its [`JwtConfig::alternatives`] a token is for
+/// depends on the request that carried it, and
+/// [`crate::authenticate_request`] settles that.
 pub fn validate_token(token: &str, config: &JwtConfig) -> Result<AuthResult, JwtError> {
+    validate(token, config).map_err(JwtError::from)
+}
+
+/// [`validate_token`], saying more about a refusal.
+pub(crate) fn validate(token: &str, config: &JwtConfig) -> Result<AuthResult, AuthFailure> {
     let keys = config.keys.as_ref().ok_or(JwtError::SecretMissing)?;
 
     // Read unverified, and used for one thing only: choosing which keys to try.
@@ -37,15 +49,40 @@ pub fn validate_token(token: &str, config: &JwtConfig) -> Result<AuthResult, Jwt
         other => other,
     })?;
 
-    let claims = verify(token, &header, &keys.current())?;
+    let mut claims = verify(token, &header, &keys.current())?;
+
+    // Believed from here on: the header is part of what was signed.
+    if !type_accepted(header.typ.as_deref(), &config.token_types) {
+        return Err(AuthFailure::TokenType);
+    }
 
     check_claims(&claims, config, now())?;
+
+    // Before anything reads them, so that everything reads the same.
+    if let Some(hasura) = &config.hasura_claims {
+        hasura.normalize(&mut claims)?;
+    }
 
     // The role decides what the request may do, so a token naming none, on a
     // server with no anonymous role, is a request with no identity at all.
     let role = role_of(&claims, config).ok_or(JwtError::NoIdentity)?;
 
     Ok(AuthResult { role, claims })
+}
+
+/// Whether a token's `typ` is one of `accepted`, or nobody asked.
+fn type_accepted(typ: Option<&str>, accepted: &[String]) -> bool {
+    // RFC 7515, 4.1.9: `application/` may be left out.
+    let bare = |typ: &str| {
+        let typ = typ.trim().to_ascii_lowercase();
+        typ.strip_prefix("application/")
+            .map(str::to_string)
+            .unwrap_or(typ)
+    };
+    accepted.is_empty()
+        || typ
+            .map(bare)
+            .is_some_and(|typ| accepted.iter().any(|accepted| bare(accepted) == typ))
 }
 
 /// Check the signature against the keys the header selects.
@@ -108,39 +145,28 @@ fn verify(
 /// the request would run as the connection's own role, the authenticator,
 /// rather than as one the token names. An empty string names no role at all,
 /// and was refused by the database with a 500.
+///
+/// A key that is a malformed path is no role either, and not the anonymous
+/// one: nobody can say what the token was meant to be. A host refuses to start
+/// on one ([`crate::check_role_claim_key`]); this is for one that did not
+/// check.
 fn role_of(claims: &HashMap<String, serde_json::Value>, config: &JwtConfig) -> Option<String> {
-    lookup_claim(claims, &config.role_claim_key)
+    let key = match RoleClaim::parse(&config.role_claim_key) {
+        Ok(key) => key,
+        Err(reason) => {
+            tracing::error!(
+                "PGRST_JWT_ROLE_CLAIM_KEY: {:?} is not a path to a claim, so every token is \
+                 refused: {reason}",
+                config.role_claim_key
+            );
+            return None;
+        }
+    };
+    key.find(claims)
         .and_then(serde_json::Value::as_str)
         .filter(|role| !matches!(*role, "" | "none"))
         .map(str::to_string)
         .or_else(|| config.anon_role.clone())
-}
-
-/// Resolve a claim key, which may name a nested claim.
-///
-/// The literal key is tried first, and a dotted path only if that misses. The
-/// order matters: a top-level claim name is allowed to contain dots, and the
-/// ones that do are exactly the ones that must not be re-read as a path --
-/// Hasura mints `https://hasura.io/jwt/claims`, and splitting that would look
-/// for a claim named `https://hasura` instead.
-///
-/// Only objects are walked. A path that runs into a string or a number stops
-/// there and finds nothing, rather than pretending the rest of the path was
-/// satisfied.
-fn lookup_claim<'a>(
-    claims: &'a HashMap<String, serde_json::Value>,
-    key: &str,
-) -> Option<&'a serde_json::Value> {
-    if let Some(value) = claims.get(key) {
-        return Some(value);
-    }
-
-    let (first, rest) = key.split_once('.')?;
-    let mut current = claims.get(first)?;
-    for segment in rest.split('.') {
-        current = current.as_object()?.get(segment)?;
-    }
-    Some(current)
 }
 
 /// The registered claims, checked in the order the contract checks them.
@@ -166,18 +192,26 @@ fn check_claims(
         }
     };
 
+    let (past, ahead) = match config.allowed_skew {
+        None => (0, ALLOWED_SKEW),
+        Some(skew) => {
+            let skew = i64::try_from(skew).unwrap_or(i64::MAX);
+            (skew, skew)
+        }
+    };
+
     if let Some(exp) = number("exp")? {
-        if now > exp {
+        if now > exp.saturating_add(past) {
             return Err(JwtError::Claim(ClaimFault::Expired));
         }
     }
     if let Some(nbf) = number("nbf")? {
-        if now + ALLOWED_SKEW < nbf {
+        if now.saturating_add(ahead) < nbf {
             return Err(JwtError::Claim(ClaimFault::NotYetValid));
         }
     }
     if let Some(iat) = number("iat")? {
-        if now + ALLOWED_SKEW < iat {
+        if now.saturating_add(ahead) < iat {
             return Err(JwtError::Claim(ClaimFault::IssuedInFuture));
         }
     }
@@ -187,9 +221,10 @@ fn check_claims(
     // token, not a token meant for somebody else. That is the difference
     // between a client fixing how it mints tokens and hunting for a setting
     // this server does not have.
-    let matches = |aud: &str| match &config.audience {
-        Some(wanted) => aud == wanted,
-        None => true,
+    let any = config.audience.is_none() && config.audiences.is_empty();
+    let matches = |aud: &str| {
+        any || config.audience.as_deref() == Some(aud)
+            || config.audiences.iter().any(|wanted| wanted == aud)
     };
     match claims.get("aud") {
         None | Some(serde_json::Value::Null) => {}
@@ -548,5 +583,107 @@ mod tests {
             ),
             Err(JwtError::Claim(ClaimFault::Expired))
         ));
+    }
+
+    /// Every boundary, on each side.
+    #[test]
+    fn a_configured_skew_applies_to_all_three_and_to_the_second() {
+        let check = |token: serde_json::Value, skew: Option<u64>, now: i64| {
+            let config = JwtConfig {
+                allowed_skew: skew,
+                ..config()
+            };
+            check_claims(&claims(token), &config, now).is_ok()
+        };
+        let exp = serde_json::json!({"exp": 1_000});
+        assert!(check(exp.clone(), Some(60), 1_060));
+        assert!(!check(exp.clone(), Some(60), 1_061));
+        assert!(check(exp.clone(), Some(0), 1_000));
+        assert!(!check(exp, Some(0), 1_001));
+        for name in ["nbf", "iat"] {
+            let token = serde_json::json!({ name: 1_000 });
+            assert!(check(token.clone(), Some(60), 940), "{name}");
+            assert!(!check(token.clone(), Some(60), 939), "{name}");
+            assert!(!check(token.clone(), Some(0), 999), "{name}");
+            // Unset, the slack there has always been.
+            assert!(check(token.clone(), None, 970), "{name}");
+            assert!(!check(token, None, 969), "{name}");
+        }
+        // Nothing overflows.
+        assert!(check(
+            serde_json::json!({"exp": 1e300}),
+            Some(u64::MAX),
+            i64::MAX
+        ));
+        assert!(check(serde_json::json!({"nbf": 1e300}), Some(u64::MAX), 0));
+    }
+
+    #[test]
+    fn any_of_several_audiences_will_do() {
+        let configured = JwtConfig {
+            audience: Some("a".into()),
+            audiences: vec!["b".into()],
+            ..config()
+        };
+        for (aud, admitted) in [("a", true), ("b", true), ("c", false), ("", false)] {
+            let token = claims(serde_json::json!({ "aud": aud }));
+            assert_eq!(
+                check_claims(&token, &configured, 0).is_ok(),
+                admitted,
+                "{aud}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_is_checked_only_when_asked_and_compared_as_a_media_type() {
+        assert!(type_accepted(None, &[]));
+        assert!(type_accepted(Some("anything"), &[]));
+        let accepted = ["at+jwt".to_string(), "application/Session+JWT".to_string()];
+        for typ in ["at+jwt", "AT+JWT", "application/at+jwt", "session+jwt"] {
+            assert!(type_accepted(Some(typ), &accepted), "{typ}");
+        }
+        for typ in [None, Some(""), Some("JWT"), Some("at"), Some("x/at+jwt")] {
+            assert!(!type_accepted(typ, &accepted), "{typ:?}");
+        }
+    }
+
+    /// The whole of it, over a signed token: `Header::new` writes `JWT`.
+    #[test]
+    fn a_token_of_another_type_is_refused() {
+        use crate::keys::SecretKey;
+        let key = jsonwebtoken::EncodingKey::from_secret(b"reallyreallyreallyreallyverysafe")
+            .secret_key()
+            .unwrap();
+        let token = jsonwebtoken::encode(
+            &Header::new(jsonwebtoken::Algorithm::HS256),
+            &serde_json::json!({"role": "r"}),
+            &key,
+        )
+        .unwrap();
+        let with = |types: &[&str]| JwtConfig {
+            token_types: types.iter().map(|t| t.to_string()).collect(),
+            ..config()
+        };
+        assert!(validate(&token, &with(&["JWT"])).is_ok());
+        assert!(matches!(
+            validate(&token, &with(&["at+jwt"])),
+            Err(AuthFailure::TokenType)
+        ));
+        assert!(validate_token(&token, &with(&["at+jwt"])).is_err());
+    }
+
+    /// Not the anonymous role, which is what a path that finds nothing gives.
+    #[test]
+    fn a_role_claim_key_that_does_not_parse_refuses_the_token() {
+        let anon = |key: &str| JwtConfig {
+            role_claim_key: key.into(),
+            anon_role: Some("web_anon".into()),
+            ..config()
+        };
+        let token = claims(serde_json::json!({"role": "r"}));
+        assert_eq!(role_of(&token, &anon(".role[")), None);
+        assert_eq!(role_of(&token, &anon(".other")), Some("web_anon".into()));
+        assert_eq!(role_of(&token, &anon(".role")), Some("r".into()));
     }
 }

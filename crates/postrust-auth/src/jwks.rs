@@ -95,7 +95,7 @@ use std::sync::{Arc, Mutex};
 use jsonwebtoken::Algorithm;
 use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::{JwtKeys, KeySet};
+use crate::{JwtKeyError, JwtKeys, KeySet};
 use address::Address;
 
 mod address;
@@ -331,6 +331,7 @@ pub struct JwksBuilder {
     refresh: Duration,
     unknown_kid_interval: Duration,
     store: Option<Box<dyn JwksStore>>,
+    setting: String,
 }
 
 impl JwksBuilder {
@@ -346,6 +347,13 @@ impl JwksBuilder {
     /// read as one second.
     pub fn refresh(mut self, interval: Duration) -> Self {
         self.refresh = interval.max(Duration::from_secs(1));
+        self
+    }
+
+    /// The setting the URL is from, for the log. Default
+    /// `PGRST_JWT_JWKS_URL`.
+    pub fn setting(mut self, name: impl Into<String>) -> Self {
+        self.setting = name.into();
         self
     }
 
@@ -378,6 +386,7 @@ impl JwksBuilder {
             inner: Arc::new(Inner {
                 url_text: url.to_string(),
                 url,
+                setting: self.setting,
                 fetch: self.fetch,
                 store: self.store,
                 keys,
@@ -418,6 +427,8 @@ struct Inner {
     url: Address,
     /// `url`, as text, for [`Jwks::url`].
     url_text: String,
+    /// The setting the URL is from.
+    setting: String,
     fetch: Box<dyn Fetch>,
     store: Option<Box<dyn JwksStore>>,
     /// The keys in force: the fixed ones and the last good fetched set.
@@ -482,12 +493,18 @@ impl Jwks {
             refresh: DEFAULT_REFRESH,
             unknown_kid_interval: UNKNOWN_KID_INTERVAL,
             store: None,
+            setting: "PGRST_JWT_JWKS_URL".into(),
         }
     }
 
     /// The keys in force, for [`crate::JwtConfig::keys`].
     pub fn keys(&self) -> &JwtKeys {
         &self.inner.keys
+    }
+
+    /// The setting the URL is from ([`JwksBuilder::setting`]).
+    pub fn setting(&self) -> &str {
+        &self.inner.setting
     }
 
     /// The URL the keys are fetched from.
@@ -664,8 +681,14 @@ impl Jwks {
             }
         }
 
+        // A provider that answers with a well-formed set and nothing to
+        // verify with has said something, where one that is down has not.
+        let mut withdrawn = false;
         let fetched = self.download().await.and_then(|(body, max_age)| {
-            self.install(&body)?;
+            self.install(&body).map_err(|e| {
+                withdrawn = matches!(e, JwtKeyError::NoUsableKeys(_));
+                FetchError::new(format!("the response is not a usable JWKS: {e}"))
+            })?;
             Ok((body, max_age))
         });
         match fetched {
@@ -691,16 +714,30 @@ impl Jwks {
                         Instant::now() + retry_after(state.consecutive_failures, state.interval);
                     state.last_success.is_some()
                 };
-                if loaded {
+                if loaded && withdrawn {
+                    // Kept, because a bad deployment at the provider answers
+                    // exactly this and would otherwise log everybody out.
+                    // Said at error, because a provider revoking its last key
+                    // answers it too, and that key is still accepted here.
+                    tracing::error!(
+                        "{}: {} answered with no usable key, and the keys \
+                         fetched before it are STILL ACCEPTED. If they were revoked, publish \
+                         a replacement key or restart this server: {e}",
+                        self.inner.setting,
+                        self.url()
+                    );
+                } else if loaded {
                     tracing::warn!(
-                        "PGRST_JWT_JWKS_URL: refreshing the keys from {} failed, keeping the \
+                        "{}: refreshing the keys from {} failed, keeping the \
                          ones fetched before: {e}",
+                        self.inner.setting,
                         self.url()
                     );
                 } else {
                     tracing::warn!(
-                        "PGRST_JWT_JWKS_URL: fetching the keys from {} failed, and no keys \
+                        "{}: fetching the keys from {} failed, and no keys \
                          from it have loaded yet, so tokens signed by them are refused: {e}",
+                        self.inner.setting,
                         self.url()
                     );
                 }
@@ -723,12 +760,11 @@ impl Jwks {
     /// Parse `body` and put it in force, unless it is what is in force
     /// already. Parsing only when it changed also keeps the warnings about
     /// keys set aside to one per change rather than one per refresh.
-    fn install(&self, body: &str) -> Result<(), FetchError> {
+    fn install(&self, body: &str) -> Result<(), JwtKeyError> {
         if self.state().body.as_deref() == Some(body) {
             return Ok(());
         }
-        let fetched = KeySet::from_jwk_json(body)
-            .map_err(|e| FetchError::new(format!("the response is not a usable JWKS: {e}")))?;
+        let fetched = KeySet::from_jwk_json(body)?;
         let count = fetched.len();
         let set = match &self.inner.fixed {
             Some(fixed) => KeySet::union(fixed, &fetched),
@@ -740,7 +776,8 @@ impl Jwks {
         state.keys = count;
         state.changes += 1;
         tracing::info!(
-            "PGRST_JWT_JWKS_URL: {count} key(s) in force from {}",
+            "{}: {count} key(s) in force from {}",
+            self.inner.setting,
             self.inner.url
         );
         Ok(())

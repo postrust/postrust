@@ -121,6 +121,9 @@ pub struct GraphQLContext {
     pub elevated: bool,
     /// The transaction every write in this operation shares. See [`SharedWrite`].
     pub write: SharedWrite,
+    /// The rows a plugin's objects are joined to, read together. See
+    /// [`crate::joined`].
+    pub(crate) joins: Arc<crate::joined::Joins>,
     /// The server's configuration, which a transaction is set up from.
     ///
     /// What [`Self::session`] reads beyond the caller: a role's own `statement_timeout` and isolation level, the server-wide
@@ -128,6 +131,16 @@ pub struct GraphQLContext {
     /// transactions are set up from, so a function or a policy sees the same
     /// thing whichever of the two called it.
     pub config: Arc<AppConfig>,
+    /// What makes the call a permission's `validate_input` asks for. `None`
+    /// refuses every write under such a permission; see [`crate::validate`].
+    pub validator: Option<crate::validate::SharedValidator>,
+    /// The headers this request came with, for an input check that asked to
+    /// be sent them. Read by nothing else.
+    pub client_headers: Arc<Vec<(String, String)>>,
+    /// The key a subscription to one row is answering under, set where the
+    /// row is not there. See `AbsentRow` beside the live queries: a stream
+    /// has no way to yield "no row", so it says so here.
+    pub(crate) absent_row: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl GraphQLContext {
@@ -141,8 +154,24 @@ impl GraphQLContext {
             hasura_role: None,
             elevated: false,
             write: Arc::new(tokio::sync::Mutex::new(None)),
+            joins: Arc::default(),
             config: Arc::new(AppConfig::default()),
+            validator: None,
+            client_headers: Arc::default(),
+            absent_row: Arc::default(),
         }
+    }
+
+    /// Make the calls a permission's `validate_input` asks for with this.
+    pub fn with_validator(mut self, validator: crate::validate::SharedValidator) -> Self {
+        self.validator = Some(validator);
+        self
+    }
+
+    /// Record the headers the request came with.
+    pub fn with_client_headers(mut self, headers: Arc<Vec<(String, String)>>) -> Self {
+        self.client_headers = headers;
+        self
     }
 
     /// Set up this request's transactions from `config`.

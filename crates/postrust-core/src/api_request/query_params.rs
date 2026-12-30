@@ -46,6 +46,8 @@ pub fn parse_query_params_with(
     // Sort parameters for canonical form
     let mut pairs: Vec<(&str, &str)> = query
         .split('&')
+        // `?id=eq.1&` asks for nothing more.
+        .filter(|pair| !pair.is_empty())
         .filter_map(|pair| {
             let mut parts = pair.splitn(2, '=');
             Some((parts.next()?, parts.next().unwrap_or("")))
@@ -59,7 +61,11 @@ pub fn parse_query_params_with(
         .join("&");
 
     for (key, value) in pairs {
-        let decoded_value = percent_decode_str(value)
+        // PostgREST reads the query string with `parseQueryReplacePlus True`:
+        // a raw `+` is a space, while `%2B` is a literal plus. URLSearchParams
+        // writes `select=id, name` as `select=id%2C+name`, so leaving `+`
+        // alone turned the second item into a column named `+name`.
+        let decoded_value = percent_decode_str(&value.replace('+', " "))
             .decode_utf8()
             .map_err(|_| Error::InvalidQueryParam(key.into()))?
             .to_string();
@@ -67,7 +73,7 @@ pub fn parse_query_params_with(
         // The key is decoded as well as the value. A filter on a JSON path
         // arrives as `data-%3E%3Eb` from any client that escapes `>`, and
         // would otherwise be looked up as a column of that literal name.
-        let decoded_key = percent_decode_str(key)
+        let decoded_key = percent_decode_str(&key.replace('+', " "))
             .decode_utf8()
             .map_err(|_| Error::InvalidQueryParam(key.into()))?
             .to_string();
@@ -121,17 +127,14 @@ pub fn parse_query_params_with(
                 };
             }
             "columns" => {
-                params.columns = Some(parse_columns(&decoded_value)?.into_iter().collect());
+                let columns = parse_name_list("columns parameter", &decoded_value)?;
+                params.columns = Some(columns.into_iter().collect());
             }
             "on_conflict" => {
-                params.on_conflict = Some(
-                    decoded_value
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .collect(),
-                );
+                params.on_conflict =
+                    Some(parse_name_list("on_conflict parameter", &decoded_value)?);
             }
-            key if !key.starts_with('_') => {
+            key => {
                 if is_rpc {
                     params.params.push((key.to_string(), decoded_value.clone()));
                 }
@@ -153,10 +156,6 @@ pub fn parse_query_params_with(
                     params.filters.push((path, filter));
                 }
             }
-            _ => {
-                // RPC parameters (anything else)
-                params.params.push((key.to_string(), decoded_value));
-            }
         }
     }
 
@@ -167,48 +166,60 @@ pub fn parse_query_params_with(
 // Select Parsing
 // ============================================================================
 
-/// Parse the `columns` parameter value.
+/// Parse the value of `columns` or `on_conflict`: names, separated by commas.
 ///
-/// A list of field names and nothing else, so the only thing that can go wrong
-/// is a name that is not there -- `?columns=` names none, and `?columns=a,,b`
-/// leaves a gap in the middle. Both were read as a field whose name is the
-/// empty string, which got as far as the schema cache and came back as
-/// "Could not find the '' column", describing a lookup the client never asked
-/// for rather than the parameter it actually wrote.
-fn parse_columns(input: &str) -> Result<Vec<String>> {
-    const EXPECTED: &str = "expecting field name (* or [a..z0..9_$])";
+/// A name may be quoted, as in `select`, and then holds whatever is between
+/// the quotes -- commas included. supabase-js quotes every name it puts in
+/// `columns` on a bulk insert.
+///
+/// A list of names and nothing else, so little can go wrong but a name that is
+/// not there -- `?columns=` names none, and `?columns=a,,b` leaves a gap in
+/// the middle. Both were read as a field whose name is the empty string. In
+/// `columns` that got as far as the schema cache and came back as "Could not
+/// find the '' column", describing a lookup the client never asked for rather
+/// than the parameter it actually wrote. `kind` is that parameter, for the
+/// error.
+fn parse_name_list(kind: &'static str, input: &str) -> Result<Vec<String>> {
+    const NAME: &str = "expecting field name (* or [a..z0..9_$])";
 
-    let mut columns = Vec::new();
-    let mut at = 0usize;
+    // What was found where something else should have been, `rest` being what
+    // is left to read there.
+    let unreadable = |rest: &str, expected: &str| Error::UnparsableQuery {
+        kind,
+        text: input.to_string(),
+        // Counting from one, at the character that was not expected -- the
+        // end of the input where there is none left.
+        column: input[..input.len() - rest.len()].chars().count() + 1,
+        expected: match rest.chars().next() {
+            None => format!("unexpected end of input {}", expected),
+            Some(found) => format!("unexpected \"{}\" {}", found, expected),
+        },
+    };
 
-    for (index, field) in input.split(',').enumerate() {
-        if index > 0 {
-            // The comma that separated this field from the last one.
-            at += 1;
+    let mut names = Vec::new();
+    let mut rest = input;
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('"') {
+            let (after, name) = parse_quoted_name(rest)
+                .map_err(|_| unreadable("", "expecting \"\\\\\" or \"\\\"\""))?;
+            names.push(name);
+            rest = after.trim_start();
+        } else {
+            let end = rest.find(',').unwrap_or(rest.len());
+            let name = rest[..end].trim_end();
+            if name.is_empty() {
+                return Err(unreadable(rest, NAME));
+            }
+            names.push(name.to_string());
+            rest = &rest[end..];
         }
-        let trimmed = field.trim();
-        if trimmed.is_empty() {
-            return Err(Error::UnparsableQuery {
-                kind: "columns parameter",
-                text: input.to_string(),
-                // Counting from one, at the character that should have begun
-                // the name -- the end of the input where there is none left.
-                column: at + 1,
-                expected: match at >= input.len() {
-                    true => format!("unexpected end of input {}", EXPECTED),
-                    false => format!(
-                        "unexpected {:?} {}",
-                        input[at..].chars().next().unwrap_or_default(),
-                        EXPECTED
-                    ),
-                },
-            });
+        match rest.strip_prefix(',') {
+            Some(after) => rest = after,
+            None if rest.is_empty() => return Ok(names),
+            None => return Err(unreadable(rest, "expecting \",\" or end of input")),
         }
-        columns.push(trimmed.to_string());
-        at += field.len();
     }
-
-    Ok(columns)
 }
 
 /// Parse the `select` parameter value.
@@ -1491,6 +1502,18 @@ fn parse_double_arrow(input: &str) -> IResult<&str, JsonOperation> {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn an_empty_part_of_the_query_asks_for_nothing() {
+        for query in ["id=eq.1&", "&id=eq.1", "id=eq.1&&select=id", "&"] {
+            let filters = query.matches("id=eq").count();
+            for is_rpc in [false, true] {
+                let params = parse_query_params(query, is_rpc).unwrap();
+                assert_eq!(params.filters_root.len(), filters, "{query}");
+                assert!(params.params.iter().all(|(name, _)| !name.is_empty()));
+            }
+        }
+    }
+
     /// A cast is one type name. Words after it are not part of the type, and
     /// a select that carries them is refused rather than written into the
     /// statement.
@@ -1887,15 +1910,44 @@ mod tests {
             } => {
                 assert_eq!(*op, FtsOperator::Fts);
                 assert_eq!(language.as_deref(), Some("english"));
-                assert_eq!(value, "search+term");
+                assert_eq!(value, "search term");
             }
             _ => panic!("Expected FTS operation"),
         }
     }
+
+    /// `_id` is an ordinary column name. A filter on one used to be recorded
+    /// as an RPC argument and otherwise dropped, so the request reached every
+    /// row -- `DELETE /t?_id=eq.1` emptied the table.
+    #[test]
+    fn a_filter_on_a_column_with_a_leading_underscore_is_a_filter() {
+        for query in ["_id=eq.1", "%5Fid=eq.1", "\"_id\"=eq.1"] {
+            let params = parse_query_params(query, false).unwrap();
+            assert_eq!(params.filters_root.len(), 1, "{query}");
+            assert_eq!(params.filters_root[0].field.name, "_id", "{query}");
+            assert!(params.filter_fields.contains("_id"), "{query}");
+        }
+        assert!(parse_query_params("_id=1", false).is_err());
+
+        let params = parse_query_params("_tags._id=eq.1", false).unwrap();
+        assert_eq!(params.filters[0].0, vec!["_tags".to_string()]);
+        assert_eq!(params.filters[0].1.field.name, "_id");
+    }
+
+    /// On a function it can be either, as any other name can.
+    #[test]
+    fn a_leading_underscore_on_rpc_is_an_argument_or_a_filter() {
+        let params = parse_query_params("_from=2&_id=eq.3", true).unwrap();
+        let candidates: Vec<_> = params.params.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(candidates, ["_from", "_id"]);
+        assert_eq!(params.filters_root.len(), 1);
+        assert_eq!(params.filters_root[0].field.name, "_id");
+    }
+
     /// `?columns=` names no field, and is reported as the parameter it is.
     #[test]
     fn an_empty_columns_parameter_is_a_parse_error() {
-        let error = parse_columns("").unwrap_err();
+        let error = parse_name_list("columns parameter", "").unwrap_err();
         assert_eq!(
             error.to_string(),
             "\"failed to parse columns parameter ()\" (line 1, column 1)"
@@ -1912,17 +1964,65 @@ mod tests {
     /// A gap in the middle is reported where the gap is, not at the end.
     #[test]
     fn a_missing_field_in_columns_is_reported_where_it_is() {
-        let error = parse_columns("a,,b").unwrap_err();
+        let error = parse_name_list("columns parameter", "a,,b").unwrap_err();
         assert_eq!(
             error.to_string(),
             "\"failed to parse columns parameter (a,,b)\" (line 1, column 3)"
         );
     }
 
+    /// Quotes delimit a name and are not part of it.
+    #[test]
+    fn a_quoted_name_is_read_without_its_quotes() {
+        let names = |input| parse_name_list("columns parameter", input).unwrap();
+        assert_eq!(names(r#""id","odd Name""#), ["id", "odd Name"]);
+        assert_eq!(names(r#""id" , name"#), ["id", "name"]);
+        assert_eq!(names(r#""a,b",c"#), ["a,b", "c"]);
+        assert_eq!(names(r#""a\"b\\c""#), [r#"a"b\c"#]);
+        // A quote opens a quoted name only at its beginning.
+        assert_eq!(names(r#"a"b,c"#), [r#"a"b"#, "c"]);
+
+        for (query, expected) in [
+            (r#"columns="b",a"#, ["a", "b"]),
+            ("columns=%22b%22%2C%22a%22", ["a", "b"]),
+        ] {
+            let columns = parse_query_params(query, false).unwrap().columns.unwrap();
+            let mut columns: Vec<_> = columns.into_iter().collect();
+            columns.sort();
+            assert_eq!(columns, expected, "{query}");
+        }
+        let params = parse_query_params(r#"on_conflict="b",a"#, false).unwrap();
+        assert_eq!(params.on_conflict.unwrap(), ["b", "a"]);
+    }
+
+    #[test]
+    fn a_name_list_that_does_not_read_is_reported_where_it_stops() {
+        for (input, column, found) in [
+            (r#""id"#, 4, "unexpected end of input"),
+            (r#""é"x"#, 4, "unexpected \"x\" expecting"),
+            ("é,", 3, "unexpected end of input"),
+            ("a, ,b", 4, "unexpected \",\" expecting field name"),
+        ] {
+            match parse_name_list("on_conflict parameter", input).unwrap_err() {
+                Error::UnparsableQuery {
+                    kind,
+                    column: at,
+                    expected,
+                    ..
+                } => {
+                    assert_eq!(kind, "on_conflict parameter");
+                    assert_eq!(at, column, "{input}");
+                    assert!(expected.starts_with(found), "{input}: {expected}");
+                }
+                other => panic!("wrong variant: {:?}", other),
+            }
+        }
+    }
+
     #[test]
     fn columns_parses_a_plain_list() {
         assert_eq!(
-            parse_columns("a, b ,c").unwrap(),
+            parse_name_list("columns parameter", "a, b ,c").unwrap(),
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
     }
@@ -1968,5 +2068,33 @@ mod tests {
             error.to_string(),
             "\"failed to parse logic tree ((,))\" (line 1, column 4)"
         );
+    }
+
+    #[test]
+    fn test_parse_select_decodes_plus_as_space() {
+        let params = parse_query_params("select=id%2C+task_type%2C+title", false).unwrap();
+        let names = params
+            .select
+            .iter()
+            .map(|item| match item {
+                SelectItem::Field { field, .. } => field.name.as_str(),
+                _ => panic!("expected field select"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["id", "task_type", "title"]);
+    }
+
+    #[test]
+    fn test_parse_query_params_decodes_plus_as_space_but_not_percent_encoded_plus() {
+        let params = parse_query_params("name=eq.a+b&tag=eq.a%2Bb", false).unwrap();
+        let values = params
+            .filters_root
+            .iter()
+            .map(|filter| match &filter.op_expr.operation {
+                Operation::Quant { value, .. } => value.as_str(),
+                _ => panic!("expected quant operation"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["a b", "a+b"]);
     }
 }

@@ -1,0 +1,20 @@
+{
+  "introspection_disabled_for": [
+    "reader"
+  ],
+  "tables": {
+    "public.memo": {
+      "declared_relationships": [],
+      "permissions": {
+        "reader": {
+          "select": {
+            "columns": [
+              "id"
+            ],
+            "filter": {}
+          }
+        }
+      }
+    }
+  }
+}

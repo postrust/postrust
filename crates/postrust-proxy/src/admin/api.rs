@@ -1,6 +1,9 @@
 //! REST API endpoints for proxy management.
 
-use crate::config::{Backend, HealthCheckConfig, LoadBalanceStrategy, Route, RouteMatch, Upstream};
+use crate::config::{
+    Backend, BackendTls, HealthCheckConfig, LoadBalanceStrategy, Route, RouteMatch, Upstream,
+};
+use crate::connect::check_backend_tls;
 use crate::ProxyState;
 use axum::{
     extract::{Path, State},
@@ -99,7 +102,20 @@ fn persistence_failed(error: crate::error::ProxyError) -> axum::response::Respon
 /// running config.
 fn invalid_backend(req: &BackendRequest) -> Option<axum::response::Response> {
     let scheme = req.scheme.as_deref().unwrap_or("http");
-    let error = crate::saas::validation::validate_scheme(scheme).err()?;
+    let error = crate::saas::validation::validate_scheme(scheme)
+        .and_then(|()| {
+            check_backend_tls(&Backend {
+                id: None,
+                address: req.address.clone(),
+                scheme: scheme.to_string(),
+                weight: 1,
+                enabled: true,
+                http_version: Default::default(),
+                tls: req.tls.clone(),
+                public_only: false,
+            })
+        })
+        .err()?;
     Some(
         (
             StatusCode::BAD_REQUEST,
@@ -160,9 +176,27 @@ pub fn admin_router() -> Router<Arc<ProxyState>> {
 
 // Route handlers
 
+// Tenants' routes and upstreams are in the running configuration as well, and
+// are not this API's: it writes to the operator's tables, so an edit here would
+// store a copy of the tenant's row there. As far as it can tell, they are not
+// there; `saas_router` is where they are managed.
+
+fn is_route(route: &Route, id: Uuid) -> bool {
+    route.tenant_id.is_none() && route.id == Some(id)
+}
+
+fn is_upstream(upstream: &Upstream, id: Uuid) -> bool {
+    upstream.tenant_id.is_none() && upstream.id == Some(id)
+}
+
 async fn list_routes(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
     let config = state.config.read().await;
-    let routes = config.routes.clone();
+    let routes: Vec<_> = config
+        .routes
+        .iter()
+        .filter(|r| r.tenant_id.is_none())
+        .cloned()
+        .collect();
     Json(ApiResponse::success(routes))
 }
 
@@ -171,7 +205,7 @@ async fn get_route(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     let config = state.config.read().await;
-    match config.routes.iter().find(|r| r.id == Some(id)) {
+    match config.routes.iter().find(|r| is_route(r, id)) {
         Some(route) => Json(ApiResponse::success(route)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -226,6 +260,7 @@ async fn create_route(
         timeout_secs: 30,
         retry_count: 0,
         enabled: true,
+        tenant_id: None,
     };
 
     if persists(&state).await {
@@ -238,6 +273,8 @@ async fn create_route(
     }
 
     let mut config = state.config.write().await;
+    // A reload may already have brought it in, having seen the row first.
+    config.routes.retain(|r| r.id != route.id);
     config.routes.push(route.clone());
 
     (StatusCode::CREATED, Json(ApiResponse::success(route))).into_response()
@@ -256,7 +293,7 @@ async fn update_route(
         .await
         .routes
         .iter()
-        .find(|r| r.id == Some(id))
+        .find(|r| is_route(r, id))
         .cloned()
     else {
         return (
@@ -286,7 +323,7 @@ async fn update_route(
     }
 
     let mut config = state.config.write().await;
-    match config.routes.iter_mut().find(|r| r.id == Some(id)) {
+    match config.routes.iter_mut().find(|r| is_route(r, id)) {
         Some(route) => {
             *route = updated.clone();
             Json(ApiResponse::success(updated)).into_response()
@@ -313,7 +350,7 @@ async fn delete_route(
         .await
         .routes
         .iter()
-        .any(|r| r.id == Some(id))
+        .any(|r| is_route(r, id))
     {
         return (
             StatusCode::NOT_FOUND,
@@ -345,7 +382,12 @@ async fn delete_route(
 
 async fn list_upstreams(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
     let config = state.config.read().await;
-    let upstreams = config.upstreams.clone();
+    let upstreams: Vec<_> = config
+        .upstreams
+        .iter()
+        .filter(|u| u.tenant_id.is_none())
+        .cloned()
+        .collect();
     Json(ApiResponse::success(upstreams))
 }
 
@@ -354,7 +396,7 @@ async fn get_upstream(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     let config = state.config.read().await;
-    match config.upstreams.iter().find(|u| u.id == Some(id)) {
+    match config.upstreams.iter().find(|u| is_upstream(u, id)) {
         Some(upstream) => Json(ApiResponse::success(upstream)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -389,6 +431,25 @@ pub struct BackendRequest {
     pub weight: Option<u32>,
     /// `http` or `https`. Defaults to `http`.
     pub scheme: Option<String>,
+    /// How to verify an `https` backend. Defaults to the public roots and the
+    /// name in `address`.
+    #[serde(default)]
+    pub tls: BackendTls,
+}
+
+impl BackendRequest {
+    fn into_backend(self) -> Backend {
+        Backend {
+            id: Some(Uuid::new_v4()),
+            address: self.address,
+            weight: self.weight.unwrap_or(100),
+            scheme: self.scheme.unwrap_or_else(|| "http".to_string()),
+            enabled: true,
+            http_version: Default::default(),
+            tls: self.tls,
+            public_only: false,
+        }
+    }
 }
 
 async fn create_upstream(
@@ -402,14 +463,7 @@ async fn create_upstream(
     let backends: Vec<Backend> = req
         .backends
         .into_iter()
-        .map(|b| Backend {
-            id: Some(Uuid::new_v4()),
-            address: b.address,
-            weight: b.weight.unwrap_or(100),
-            scheme: b.scheme.unwrap_or_else(|| "http".to_string()),
-            enabled: true,
-            http_version: Default::default(),
-        })
+        .map(BackendRequest::into_backend)
         .collect();
 
     let upstream = Upstream {
@@ -420,6 +474,7 @@ async fn create_upstream(
         backends,
         health_check: HealthCheckConfig::default(),
         enabled: true,
+        tenant_id: None,
     };
 
     if persists(&state).await {
@@ -429,6 +484,8 @@ async fn create_upstream(
     }
 
     let mut config = state.config.write().await;
+    // As for a route: a reload may have been here first.
+    config.upstreams.retain(|u| u.id != upstream.id);
     config.upstreams.push(upstream.clone());
 
     (StatusCode::CREATED, Json(ApiResponse::success(upstream))).into_response()
@@ -445,7 +502,7 @@ async fn update_upstream(
         .await
         .upstreams
         .iter()
-        .find(|u| u.id == Some(id))
+        .find(|u| is_upstream(u, id))
         .cloned()
     else {
         return (
@@ -470,7 +527,7 @@ async fn update_upstream(
     }
 
     let mut config = state.config.write().await;
-    match config.upstreams.iter_mut().find(|u| u.id == Some(id)) {
+    match config.upstreams.iter_mut().find(|u| is_upstream(u, id)) {
         Some(upstream) => {
             *upstream = updated.clone();
             Json(ApiResponse::success(updated)).into_response()
@@ -495,7 +552,7 @@ async fn delete_upstream(
         .await
         .upstreams
         .iter()
-        .any(|u| u.id == Some(id))
+        .any(|u| is_upstream(u, id))
     {
         return (
             StatusCode::NOT_FOUND,
@@ -527,7 +584,11 @@ async fn list_backends(
     Path(upstream_id): Path<Uuid>,
 ) -> impl IntoResponse {
     let config = state.config.read().await;
-    match config.upstreams.iter().find(|u| u.id == Some(upstream_id)) {
+    match config
+        .upstreams
+        .iter()
+        .find(|u| is_upstream(u, upstream_id))
+    {
         Some(upstream) => {
             let backends = upstream.backends.clone();
             Json(ApiResponse::success(backends)).into_response()
@@ -555,7 +616,7 @@ async fn add_backend(
         .await
         .upstreams
         .iter()
-        .find(|u| u.id == Some(upstream_id))
+        .find(|u| is_upstream(u, upstream_id))
         .cloned()
     else {
         return (
@@ -565,14 +626,7 @@ async fn add_backend(
             .into_response();
     };
 
-    let backend = Backend {
-        id: Some(Uuid::new_v4()),
-        address: req.address,
-        weight: req.weight.unwrap_or(100),
-        scheme: req.scheme.unwrap_or_else(|| "http".to_string()),
-        enabled: true,
-        http_version: Default::default(),
-    };
+    let backend = req.into_backend();
     updated.backends.push(backend.clone());
 
     if persists(&state).await {
@@ -587,7 +641,7 @@ async fn add_backend(
     match config
         .upstreams
         .iter_mut()
-        .find(|u| u.id == Some(upstream_id))
+        .find(|u| is_upstream(u, upstream_id))
     {
         Some(upstream) => {
             *upstream = updated;
@@ -613,7 +667,7 @@ async fn remove_backend(
         .await
         .upstreams
         .iter()
-        .find(|u| u.id == Some(upstream_id))
+        .find(|u| is_upstream(u, upstream_id))
         .cloned()
     else {
         return (
@@ -643,7 +697,7 @@ async fn remove_backend(
     match config
         .upstreams
         .iter_mut()
-        .find(|u| u.id == Some(upstream_id))
+        .find(|u| is_upstream(u, upstream_id))
     {
         Some(upstream) => {
             *upstream = updated;
@@ -683,10 +737,11 @@ async fn health_status(State(state): State<Arc<ProxyState>>) -> impl IntoRespons
     for upstream in &config.upstreams {
         for backend in &upstream.backends {
             total += 1;
-            if let Some(id) = backend.id {
-                if state.health_checker.is_healthy(id) {
-                    healthy += 1;
-                }
+            if state
+                .health_checker
+                .is_healthy(upstream.resolved_backend_id(backend))
+            {
+                healthy += 1;
             }
         }
     }

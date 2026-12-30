@@ -1,0 +1,214 @@
+{
+  "functions": {
+    "public.publish": {
+      "exposed_as": "mutation",
+      "roles": [
+        "manager",
+        "lead",
+        "lead_auditor"
+      ]
+    }
+  },
+  "tables": {
+    "public.employee": {
+      "declared_relationships": [],
+      "permissions": {
+        "auditor": {
+          "select": {
+            "columns": [
+              "id",
+              "salary"
+            ],
+            "filter": {}
+          }
+        },
+        "employee": {
+          "delete": {
+            "filter": {
+              "id": "X-Hasura-User-Id"
+            }
+          },
+          "insert": {
+            "check": {
+              "id": "X-Hasura-User-Id"
+            },
+            "columns": [
+              "name",
+              "id"
+            ]
+          },
+          "select": {
+            "columns": [
+              "id",
+              "name",
+              "salary"
+            ],
+            "filter": {
+              "id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            },
+            "limit": 10
+          },
+          "update": {
+            "columns": [
+              "name"
+            ],
+            "filter": {
+              "id": "X-Hasura-User-Id"
+            }
+          }
+        },
+        "lead": {
+          "insert": {
+            "check": {
+              "id": "X-Hasura-User-Id"
+            },
+            "columns": [
+              "name",
+              "id"
+            ]
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "manager_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                }
+              ]
+            },
+            "limit": 50
+          }
+        },
+        "lead_auditor": {
+          "insert": {
+            "check": {
+              "id": "X-Hasura-User-Id"
+            },
+            "columns": [
+              "name",
+              "id"
+            ]
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "salary"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "_not": {
+                    "_or": []
+                  }
+                },
+                {
+                  "id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "manager_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                }
+              ]
+            },
+            "limit": 50
+          }
+        },
+        "manager": {
+          "delete": {
+            "filter": {
+              "id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          },
+          "insert": {
+            "check": {
+              "id": "X-Hasura-User-Id"
+            },
+            "columns": [
+              "id",
+              "name"
+            ]
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "name",
+              "remarks"
+            ],
+            "filter": {
+              "manager_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            },
+            "limit": 50
+          },
+          "update": {
+            "columns": [
+              "name"
+            ],
+            "filter": {
+              "manager_id": "X-Hasura-User-Id"
+            }
+          }
+        }
+      }
+    },
+    "public.note": {
+      "declared_relationships": [],
+      "permissions": {
+        "employee": {
+          "select": {
+            "columns": [
+              "id",
+              "body"
+            ],
+            "filter": {
+              "author_id": "X-Hasura-User-Id"
+            }
+          }
+        },
+        "lead": {
+          "select": {
+            "columns": [
+              "id"
+            ],
+            "filter": {}
+          }
+        },
+        "lead_auditor": {
+          "select": {
+            "columns": [
+              "id"
+            ],
+            "filter": {}
+          }
+        },
+        "manager": {
+          "select": {
+            "columns": "*",
+            "filter": {}
+          }
+        }
+      }
+    }
+  }
+}

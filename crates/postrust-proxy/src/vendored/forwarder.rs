@@ -3,6 +3,7 @@
 //! This module handles forwarding requests to upstream backends.
 
 use crate::config::{Backend, UpstreamHttpVersion};
+use crate::connect::{describe, BackendClients, BoxedIo};
 use crate::vendored::conn::InFlight;
 use crate::vendored::hyper_ext::{empty_body, IncomingBodyExt, ProxyBody};
 use crate::vendored::types::ProxyError;
@@ -10,28 +11,18 @@ use base64::Engine;
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, HOST, UPGRADE};
 use hyper::{Method, Request, Response, StatusCode, Version};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor as HyperTokioExecutor;
 use hyper_util::rt::TokioIo;
 use rand::RngCore;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tracing::debug;
-
-/// HTTP connector type alias.
-type HttpConnector = hyper_util::client::legacy::connect::HttpConnector;
 
 /// Forwarder client for sending requests to upstream backends.
 pub struct ForwarderClient {
-    /// HTTP/1.1 client, used for every backend that has not opted into h2c.
-    http_client: Client<HttpConnector, ProxyBody>,
-    /// Prior-knowledge h2c client, for backends declared as `http_version = "h2c"`.
-    ///
-    /// A separate client because the choice is per-connection and h2c has no
-    /// ALPN to negotiate it -- the pool has to be told up front which protocol
-    /// its connections speak.
-    http2_client: Client<HttpConnector, ProxyBody>,
+    /// How each backend is connected to, and its pooled connections. See
+    /// [`crate::connect`].
+    clients: Arc<BackendClients>,
     /// Request timeout
     timeout: Duration,
 }
@@ -39,27 +30,13 @@ pub struct ForwarderClient {
 impl ForwarderClient {
     /// Create a new forwarder client.
     pub fn new(timeout: Duration) -> Self {
-        let mut http_connector = HttpConnector::new();
-        // Without this, Nagle batches small writes and, paired with delayed ACK
-        // on the far side, adds latency to every small forwarded request.
-        http_connector.set_nodelay(true);
-        let http_client = Client::builder(HyperTokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(32)
-            .build(http_connector);
+        Self::with_clients(timeout, Arc::default())
+    }
 
-        let mut http2_connector = HttpConnector::new();
-        http2_connector.set_nodelay(true);
-        let http2_client = Client::builder(HyperTokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .http2_only(true)
-            .build(http2_connector);
-
-        Self {
-            http_client,
-            http2_client,
-            timeout,
-        }
+    /// A forwarder that shares its connections with whoever else holds
+    /// `clients`.
+    pub(crate) fn with_clients(timeout: Duration, clients: Arc<BackendClients>) -> Self {
+        Self { clients, timeout }
     }
 
     /// Forward a request to a backend.
@@ -72,7 +49,12 @@ impl ForwarderClient {
         let uri = request.uri();
         let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
 
-        let upstream_uri = format!("{}://{}{}", backend.scheme, backend.address, path_and_query);
+        let upstream_uri = format!(
+            "{}://{}{}",
+            backend.scheme.to_ascii_lowercase(),
+            backend.address,
+            path_and_query
+        );
 
         // Update request URI
         *request.uri_mut() = upstream_uri
@@ -83,41 +65,37 @@ impl ForwarderClient {
         // the upstream connection: it is whatever this backend was declared to
         // speak. Getting this wrong is not subtle -- the client rejects the
         // request as UserUnsupportedVersion before a byte goes out.
-        let (client, version) = match backend.http_version {
-            UpstreamHttpVersion::H2c => (&self.http2_client, Version::HTTP_2),
-            UpstreamHttpVersion::Http11 => (&self.http_client, Version::HTTP_11),
+        *request.version_mut() = match backend.http_version {
+            UpstreamHttpVersion::H2c => Version::HTTP_2,
+            UpstreamHttpVersion::Http11 => Version::HTTP_11,
         };
-        *request.version_mut() = version;
+        let client = self
+            .clients
+            .get(backend)
+            .map_err(|e| ProxyError::Connection(e.to_string()))?;
 
         // Send request with timeout
         let response = tokio::time::timeout(self.timeout, client.request(request))
             .await
             .map_err(|_| ProxyError::Timeout)?
-            .map_err(|e| ProxyError::Connection(e.to_string()))?;
+            .map_err(|e| ProxyError::Connection(describe(&e)))?;
 
         Ok(response)
     }
 
     /// Open the raw connection an upgrade tunnels over.
     ///
-    /// Plain TCP only. A backend declared `scheme = "https"` is refused here,
-    /// before a byte is written: dialling it in the clear would send the
-    /// client's `Authorization` header and cookies, and then every frame of
-    /// the tunnel, unencrypted across a link the operator said needed TLS.
+    /// Over TLS, verified, for a backend declared `scheme = "https"`. There is
+    /// no cleartext fallback: this connection is about to carry the client's
+    /// `Authorization` header and cookies, and then every frame of the tunnel.
     pub(crate) async fn dial_for_upgrade(
         &self,
         backend: &Backend,
-    ) -> Result<TcpStream, ProxyError> {
-        if !backend.scheme.eq_ignore_ascii_case("http") {
-            return Err(ProxyError::Connection(format!(
-                "refusing to upgrade to backend {} over cleartext: scheme \"{}\" needs TLS, which the upgrade path does not speak",
-                backend.address, backend.scheme
-            )));
-        }
-        tokio::time::timeout(self.timeout, TcpStream::connect(&backend.address))
+    ) -> Result<TokioIo<BoxedIo>, ProxyError> {
+        tokio::time::timeout(self.timeout, self.clients.dial(backend))
             .await
             .map_err(|_| ProxyError::Timeout)?
-            .map_err(|e| ProxyError::Connection(e.to_string()))
+            .map_err(|e| ProxyError::Connection(describe(&*e)))
     }
 
     /// Forward a protocol-upgrade request (WebSocket) and tunnel the result.
@@ -161,17 +139,7 @@ impl ForwarderClient {
 
         let stream = self.dial_for_upgrade(backend).await?;
 
-        // A tunnel relays whatever chunking the client used. With Nagle on, small
-        // writes coalesce and the upstream sees frames batched together that the
-        // client sent separately -- which changes what the upstream does, not just
-        // when it does it. Autobahn 3.4 is exactly that: the client sends a text
-        // frame and then a bad frame in one-byte chops, and a batched upstream
-        // fails the connection without ever echoing the first.
-        if let Err(e) = stream.set_nodelay(true) {
-            debug!("Could not set TCP_NODELAY on the upstream socket: {}", e);
-        }
-
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(stream)
             .await
             .map_err(|e| ProxyError::Connection(e.to_string()))?;
 
@@ -291,11 +259,7 @@ impl ForwarderClient {
             .map_err(|e| ProxyError::Request(format!("could not build upgrade request: {}", e)))?;
 
         let stream = self.dial_for_upgrade(backend).await?;
-        if let Err(e) = stream.set_nodelay(true) {
-            debug!("Could not set TCP_NODELAY on the upstream socket: {}", e);
-        }
-
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(stream)
             .await
             .map_err(|e| ProxyError::Connection(e.to_string()))?;
         tokio::spawn(async move {
@@ -459,18 +423,25 @@ impl Default for ForwarderClient {
 mod tests {
     use super::*;
 
-    /// An `https` backend is never dialled in the clear for an upgrade, so
+    /// An `https` backend is never spoken to in the clear for an upgrade, so
     /// the client's credentials cannot reach it unencrypted (assessment
     /// finding P1). The backend here is a raw socket that records whatever
-    /// arrives.
+    /// arrives and answers as a cleartext server would.
     #[tokio::test]
     async fn an_upgrade_to_an_https_backend_does_not_send_cleartext() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let accepted = tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_millis(300), listener.accept())
-                .await
-                .is_ok()
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut first = vec![0u8; 4096];
+            let n = stream.read(&mut first).await.unwrap();
+            first.truncate(n);
+            let _ = stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .await;
+            // Whatever follows, up to the proxy giving up.
+            let _ = stream.read_to_end(&mut first).await;
+            first
         });
 
         let backend = Backend {
@@ -480,6 +451,8 @@ mod tests {
             weight: 1,
             enabled: true,
             http_version: UpstreamHttpVersion::Http11,
+            tls: Default::default(),
+            public_only: false,
         };
         let forwarder = ForwarderClient::new(Duration::from_secs(1));
         let request = Request::builder()
@@ -499,10 +472,12 @@ mod tests {
             "{:?}",
             refused.as_ref().err()
         );
-        assert!(
-            !accepted.await.unwrap(),
-            "the https backend was dialled in the clear"
-        );
+        let received = received.await.unwrap();
+        // A TLS handshake record, and nothing of the request in or after it.
+        assert_eq!(received.first(), Some(&0x16), "{received:?}");
+        let text = String::from_utf8_lossy(&received);
+        assert!(!text.contains("SYNTHETIC-MARKER"), "{text}");
+        assert!(!text.contains("GET /ws"), "{text}");
     }
 
     #[tokio::test(start_paused = true)]

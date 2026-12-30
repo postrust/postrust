@@ -6,7 +6,9 @@ use crate::config::{Backend, LoadBalanceStrategy, Upstream};
 use crate::health::HealthChecker;
 use crate::vendored::types::{PathName, ServerName};
 use dashmap::DashMap;
+use parking_lot::RwLock;
 use rand::Rng;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -274,24 +276,36 @@ impl LoadBalance {
 
 /// Backend application manager (adapted from rpxy backend_main.rs).
 pub struct BackendAppManager {
-    /// Upstreams by ID
-    upstreams: DashMap<Uuid, UpstreamEntry>,
+    /// Upstreams by ID. Replaced as a whole when the configuration is, so a
+    /// lookup sees one configuration or the next and never some of each.
+    upstreams: RwLock<HashMap<Uuid, Arc<UpstreamEntry>>>,
     /// Route matcher: (host, path_prefix) -> upstream_id
     routes: DashMap<(ServerName, PathName), Uuid>,
     /// Health checker reference
     health_checker: Option<Arc<HealthChecker>>,
 }
 
-struct UpstreamEntry {
-    upstream: Upstream,
+/// One upstream and the state of balancing across it.
+pub(crate) struct UpstreamEntry {
+    pub(crate) upstream: Upstream,
     load_balance: LoadBalance,
+}
+
+impl UpstreamEntry {
+    fn new(upstream: Upstream) -> Arc<Self> {
+        let load_balance = LoadBalance::from_strategy(&upstream.lb_strategy, &upstream.backends);
+        Arc::new(Self {
+            upstream,
+            load_balance,
+        })
+    }
 }
 
 impl BackendAppManager {
     /// An empty manager, with no health checking.
     pub fn new() -> Self {
         Self {
-            upstreams: DashMap::new(),
+            upstreams: RwLock::new(HashMap::new()),
             routes: DashMap::new(),
             health_checker: None,
         }
@@ -303,17 +317,41 @@ impl BackendAppManager {
         self
     }
 
-    /// Register an upstream.
+    /// Register an upstream, replacing the one with the same id.
     pub fn register_upstream(&self, upstream: Upstream) {
-        let id = upstream.resolved_id();
-        let load_balance = LoadBalance::from_strategy(&upstream.lb_strategy, &upstream.backends);
-        self.upstreams.insert(
-            id,
-            UpstreamEntry {
-                upstream,
-                load_balance,
-            },
-        );
+        self.upstreams
+            .write()
+            .insert(upstream.resolved_id(), UpstreamEntry::new(upstream));
+    }
+
+    /// Replace every upstream with `upstreams`, in one step.
+    ///
+    /// One that has not changed keeps its entry, and with it its place in the
+    /// rotation: a change to one customer's upstream should not send every
+    /// other customer's next request back to their first backend.
+    pub(crate) fn replace_upstreams(&self, upstreams: &[Upstream]) {
+        let current = self.upstreams.read().clone();
+        let next = upstreams
+            .iter()
+            .map(|upstream| {
+                let id = upstream.resolved_id();
+                let entry = match current.get(&id) {
+                    Some(entry) if entry.upstream == *upstream => entry.clone(),
+                    _ => UpstreamEntry::new(upstream.clone()),
+                };
+                (id, entry)
+            })
+            .collect();
+        *self.upstreams.write() = next;
+    }
+
+    /// The registered upstreams, by id.
+    pub(crate) fn entries(&self) -> HashMap<Uuid, Arc<UpstreamEntry>> {
+        self.upstreams.read().clone()
+    }
+
+    pub(crate) fn entry(&self, upstream_id: Uuid) -> Option<Arc<UpstreamEntry>> {
+        self.upstreams.read().get(&upstream_id).cloned()
     }
 
     /// Register a route.
@@ -333,7 +371,16 @@ impl BackendAppManager {
         upstream_id: Uuid,
         ctx: Option<&LoadBalanceContext>,
     ) -> Option<Backend> {
-        let entry = self.upstreams.get(&upstream_id)?;
+        self.select_from(&*self.entry(upstream_id)?, ctx)
+    }
+
+    /// [`select_backend`](Self::select_backend) from an entry already looked
+    /// up, which stays usable whatever the configuration has become since.
+    pub(crate) fn select_from(
+        &self,
+        entry: &UpstreamEntry,
+        ctx: Option<&LoadBalanceContext>,
+    ) -> Option<Backend> {
         let upstream = &entry.upstream;
 
         if !upstream.enabled {
@@ -351,13 +398,13 @@ impl BackendAppManager {
         let healthy: Vec<usize> = enabled
             .iter()
             .copied()
-            .filter(
-                |&idx| match (&self.health_checker, upstream.backends[idx].id) {
-                    (Some(checker), Some(id)) => checker.is_healthy(id),
-                    // No health checker or no ID means assume healthy
-                    _ => true,
-                },
-            )
+            .filter(|&idx| match &self.health_checker {
+                Some(checker) => {
+                    checker.is_healthy(upstream.resolved_backend_id(&upstream.backends[idx]))
+                }
+                // No health checker means assume healthy
+                None => true,
+            })
             .collect();
 
         // When every enabled backend is unhealthy, keep balancing across all
@@ -378,9 +425,18 @@ impl BackendAppManager {
         upstream.backends.get(ptr.ptr).cloned()
     }
 
+    /// Every registered upstream.
+    pub fn upstreams(&self) -> Vec<Upstream> {
+        self.upstreams
+            .read()
+            .values()
+            .map(|e| e.upstream.clone())
+            .collect()
+    }
+
     /// Get upstream by ID.
     pub fn get_upstream(&self, id: Uuid) -> Option<Upstream> {
-        self.upstreams.get(&id).map(|e| e.upstream.clone())
+        self.entry(id).map(|e| e.upstream.clone())
     }
 }
 
@@ -502,6 +558,8 @@ mod tests {
             weight: 1,
             enabled,
             http_version: UpstreamHttpVersion::Http11,
+            tls: Default::default(),
+            public_only: false,
         }
     }
 
@@ -514,7 +572,26 @@ mod tests {
             backends,
             health_check: HealthCheckConfig::default(),
             enabled,
+            tenant_id: None,
         }
+    }
+
+    #[test]
+    fn replacing_the_upstreams_keeps_the_rotation_of_an_unchanged_one() {
+        let manager = BackendAppManager::new();
+        let same = upstream(vec![backend("a:1", true), backend("b:1", true)], true);
+        let mut edited = upstream(vec![backend("c:1", true), backend("d:1", true)], true);
+        let gone = upstream(vec![backend("e:1", true)], true);
+        manager.replace_upstreams(&[same.clone(), edited.clone(), gone.clone()]);
+        let next = |up: &Upstream| manager.select_backend(up.resolved_id(), None);
+        assert_eq!(next(&same).unwrap().address, "a:1");
+        assert_eq!(next(&edited).unwrap().address, "c:1");
+
+        edited.backends[0].weight = 9;
+        manager.replace_upstreams(&[same.clone(), edited.clone()]);
+        assert_eq!(next(&same).unwrap().address, "b:1");
+        assert_eq!(next(&edited).unwrap().address, "c:1");
+        assert!(next(&gone).is_none());
     }
 
     #[test]

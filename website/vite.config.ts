@@ -10,6 +10,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import pkg from "./package.json";
+import { docsPlugin } from "./docs-plugin";
+import { docEntries, docHref } from "./src/data/docs";
 
 type PkgDep = Record<string, string>;
 const { dependencies = {}, devDependencies = {} } = pkg as any as {
@@ -24,7 +26,7 @@ errorOnDuplicatesPkgDeps(devDependencies, dependencies);
  */
 export default defineConfig(({ command, mode }): UserConfig => {
   return {
-    plugins: [qwikCity(), qwikVite(), tsconfigPaths({ root: "." }), tailwindcss()],
+    plugins: [docsPlugin(), qwikCity(), qwikVite(), tsconfigPaths({ root: "." }), tailwindcss()],
     define: {
       __PAGES__: JSON.stringify(pageDates()),
     },
@@ -83,6 +85,8 @@ export default defineConfig(({ command, mode }): UserConfig => {
  * itself. Data counts wherever it is read. Pages show the date as "Last
  * updated", put it in their structured data, and the sitemap reads it.
  *
+ * A docs page rendered from the repository's docs/ is dated by that file.
+ *
  * A shallow clone knows only its last commit, and would date every page to
  * it; then, as with no git at all, every page is left undated rather than
  * claiming a freshness it does not have.
@@ -107,12 +111,15 @@ function pageDates(): Record<string, string | null> {
       if (date && (!latest || date > latest)) latest = date;
     }
     const path = `/${route.slice("src/routes/".length, -"index.tsx".length)}`;
-    pages[path] = latest;
+    // A parameterised route is not an address; what it serves is added below.
+    if (!path.includes("[")) pages[path] = latest;
   }
+  for (const { slug, file } of docEntries)
+    if (file) pages[docHref(slug)] = fileDates[`docs/${file}`] ?? null;
   return pages;
 }
 
-/** The last commit date of every file under src, keyed "src/…". */
+/** The last commit date of every file under src and the docs, keyed "src/…" and "docs/…". */
 function gitFileDates(): Record<string, string> {
   const git = (args: string[]) =>
     execFileSync("git", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -122,7 +129,7 @@ function gitFileDates(): Record<string, string> {
       console.warn("page dates: shallow clone, leaving every page undated");
       return {};
     }
-    log = git(["log", "--format=@%cs", "--name-only", "--", "src"]);
+    log = git(["log", "--format=@%cs", "--name-only", "--", "src", "../docs"]);
   } catch {
     return {};
   }
@@ -135,7 +142,7 @@ function gitFileDates(): Record<string, string> {
     }
     const file = line.replace(/^website\//, "");
     // Newest first, so the first date seen for a file is its latest.
-    if (file.startsWith("src/") && !(file in dates)) dates[file] = date;
+    if (/^(src|docs)\//.test(file) && !(file in dates)) dates[file] = date;
   }
   return dates;
 }
@@ -143,6 +150,7 @@ function gitFileDates(): Record<string, string> {
 /** Every route's index.tsx under `dir`. */
 function routeFiles(dir: string): string[] {
   return readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .map((f) => f.replaceAll("\\", "/"))
     .filter((f) => f === "index.tsx" || f.endsWith("/index.tsx"))
     .map((f) => `${dir}/${f}`);
 }

@@ -178,13 +178,141 @@ export default component$(() => {
             <span class="rounded border border-neutral-200 bg-neutral-100 px-2 py-0.5 text-xs font-semibold text-neutral-800">
               MINOR
             </span>
-            <span class="text-sm text-neutral-500">Security fixes for GraphQL</span>
+            <span class="text-sm text-neutral-500">
+              REST much closer to PostgREST
+            </span>
           </div>
           <h1 class="mb-4 text-4xl font-bold text-neutral-900">
             Postrust {LATEST}
           </h1>
           <p class="mb-4 max-w-2xl text-lg text-neutral-600">
-            A security release, closing the findings of a runtime assessment of
+            Thirteen REST fixes. A <code class="text-base">$</code> and a number
+            in a <code class="text-base">like</code> filter could make an update
+            or a delete reach the wrong rows, so anyone serving REST should
+            upgrade. Embeds are joined, ordered, paged and filtered as in
+            PostgREST, a role that may only insert can do so, and a filter on a
+            write works for every type.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            <strong>Upgrading:</strong> a few requests are refused now, such as
+            an <code class="text-base">order</code> by an alias, and three
+            structs of the Rust API have new fields. That is an exception to our
+            versioning rules, which the{" "}
+            <a
+              href="https://github.com/postrust/postrust/releases/tag/v5.1.0"
+              class="text-primary-600 hover:underline"
+            >
+              5.1.0 notes
+            </a>{" "}
+            explain.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            5.0.0: a{" "}
+            <Link
+              href="/docs/plugins/"
+              class="text-primary-600 hover:underline"
+            >
+              plugin API
+            </Link>
+            , with plugins for event and cron triggers, actions, remote schemas,
+            file storage and an audit log, built from the repository. GraphQL
+            gains <code class="text-base">_stream</code> subscriptions, the
+            allowlist, webhook authentication and Hasura&rsquo;s own JWT
+            settings, and can read Hasura metadata directly.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            CSV values are spelled as PostgreSQL spells them, and the root
+            serves PostgREST&rsquo;s OpenAPI document with{" "}
+            <code class="text-base">PGRST_OPENAPI_ROOT=true</code>. Behind a
+            pooler, <code class="text-base">PGRST_DB_DIRECT_URI</code> keeps
+            schema reloads and subscriptions immediate, and{" "}
+            <code class="text-base">PGRST_OUTBOUND_DENY_PRIVATE</code> refuses
+            requests to private addresses.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            <strong>Upgrading to 5.0.0:</strong> convert Hasura metadata again, check
+            what reads your CSV, and read the{" "}
+            <a
+              href="https://github.com/postrust/postrust/releases/tag/v5.0.0"
+              class="text-primary-600 hover:underline"
+            >
+              upgrade notes
+            </a>{" "}
+            before changing the tag: some GraphQL types and field names change.
+            Released beside it:{" "}
+            <code class="text-base">postrust-proxy</code> 3.0.0, which applies
+            database changes while it runs and speaks TLS to its backends, and{" "}
+            <code class="text-base">postrust-worker</code> 2.0.0.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.3: the fix for a <code class="text-base">$</code> and a number
+            in a filter, for 4.x. Anyone on 4.x serving REST should upgrade.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.2: security fixes, all of them in 5.0.0 as well. A null where a
+            GraphQL filter condition belongs was read as no condition, so a
+            delete or an update whose <code class="text-base">where</code> was a
+            variable nobody set could reach every row the caller may write. A
+            comparison with a <code class="text-base">numeric</code> column is
+            exact, and a number is no longer stored as another. Anyone on 4.x
+            serving GraphQL should upgrade, and so should anyone whose{" "}
+            <code class="text-base">PGRST_JWT_SECRET</code> is a PEM block.
+            Convert Hasura metadata again if it uses{" "}
+            <code class="text-base">backend_only</code> or{" "}
+            <code class="text-base">session_argument</code>; the{" "}
+            <a
+              href="https://github.com/postrust/postrust/releases/tag/v4.0.2"
+              class="text-primary-600 hover:underline"
+            >
+              4.0.2 notes
+            </a>{" "}
+            list the rest.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.1: a filter on a column whose name begins with{" "}
+            <code class="text-base">_</code> was dropped without an error, so{" "}
+            <code class="text-base">DELETE /t?_id=eq.1</code> deleted every row
+            the caller could. Bulk inserts from supabase-js work, and a CSV
+            response quotes column names, arrays and objects that hold a comma.
+            A query parameter that begins with{" "}
+            <code class="text-base">_</code> and is not a filter, such as a
+            cache-busting <code class="text-base">?_=1700000000</code>, is a
+            400.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            4.0.0: closes the findings of a security review of 3.5.0.
+            Under a Hasura permission document, a role could update, or learn
+            about, rows its permissions withhold. Anyone serving GraphQL with a
+            permission document should upgrade. A server whose{" "}
+            <code class="text-base">PGRST_JWT_SECRET</code> is set and empty no
+            longer starts. Roles with permissions can now subscribe.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            Four REST answers move to what PostgREST gives: a{" "}
+            <code class="text-base">+</code> in a query string is a space, a
+            JSON <code class="text-base">null</code> passed to a function is SQL
+            NULL, a <code class="text-base">time</code> of{" "}
+            <code class="text-base">24:00:00</code> is answered as itself, and
+            an infinite date or timestamp as{" "}
+            <code class="text-base">"infinity"</code>. The
+            dependencies move past three serde_json advisories. It is a major
+            release for the Rust API only, where{" "}
+            <code class="text-base">CallParams</code> changes shape: a
+            deployment that runs the server or the image upgrades by changing
+            the tag. Read the upgrade notes in the{" "}
+            <a
+              href="https://github.com/postrust/postrust/blob/main/CHANGELOG.md"
+              class="text-primary-600 hover:underline"
+            >
+              changelog
+            </a>{" "}
+            first. Released beside it:{" "}
+            <code class="text-base">postrust-worker</code> 1.4.1 and{" "}
+            <code class="text-base">postrust-proxy</code> 2.1.0, which now
+            health-checks its backends.
+          </p>
+          <p class="mb-4 max-w-2xl text-lg text-neutral-600">
+            3.5.0: a security release, closing the findings of a runtime assessment of
             3.4.0. Under a Hasura permission document, a caller with no Hasura
             role &mdash; a PostgREST-shaped token, or no token at all &mdash; is
             granted nothing, where it was read as an administrator. A server
@@ -1141,7 +1269,7 @@ export const head: DocumentHead = {
   meta: [
     {
       name: "description",
-      content: `Postrust ${LATEST}: one type-level @shareable per shared Federation entity, and hyper 1.12. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
+      content: `Postrust ${LATEST}: filters on columns that begin with an underscore, quoted names in bulk inserts, and CSV quoting. 4.0.0 brought security fixes for GraphQL permissions, PostgREST's reading of + in query strings, null function arguments, 24:00:00 times and infinite dates, and dependency security updates. 3.1 brought database errors in their own words with PGRST_DB_ERRORS_VERBATIM; 3.0.0 brought asymmetric JWTs and JWKS from your identity provider, routes of your own under row-level security, and OpenTelemetry.`,
     },
   ],
 };

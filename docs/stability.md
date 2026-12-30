@@ -14,6 +14,14 @@ honestly describe both.
 | **Stable, versioned on its own** | `postrust-worker` (from 1.0.0) | Semver, over its configuration and behaviour rather than a Rust API. See below. |
 | **Stable, versioned on its own** | `postrust-proxy` (from 1.0.0) | Semver, over its Rust API, its configuration, and the HTTP API of its SaaS and admin routers. See below. |
 
+The plugin crates -- `postrust-events`, `postrust-actions`,
+`postrust-remote-schema`, `postrust-storage`, `postrust-audit` and
+`postrust-hasura-metadata` -- are on neither line. They are not published, are
+built from this repository, and are versioned on their own at `0.x`: their
+configuration, tables and routes may change in any release. The API they are
+written against, `postrust_server::Plugin`, belongs to `postrust-server` and is
+covered by its semver.
+
 `postrust-proxy` depends on `postrust-core`, not the other way round, and
 `postrust-worker` is built as a `cdylib`, which cannot be a Rust library
 dependency at all.
@@ -72,15 +80,17 @@ change to any of these needs a major version:
 The crates its Rust API exposes count as part of it: its constructors and
 `saas::db` take a sqlx `PgPool`. That is why it is 2.0.0 beside Postrust
 3.0.0 -- the move to sqlx 0.9 changed nothing in the proxy's own code, and is
-a major version of it all the same.
+a major version of it all the same. It is 3.0.0 beside Postrust 5.0.0, for
+fields its public types gained.
 
 It reached 1.0.0 by being audited rather than by being lived with: the
 transport layer is measured by h2spec, Autobahn and the HTTP Garden
 differential fuzzer (`scripts/h2spec/`, `scripts/autobahn/`,
 `scripts/http-garden/`), and 1.0.0 closes what a security review of the data
 plane and the multi-tenant module found. Two limits stay documented rather
-than promised away: there is no configuration reload, so a change needs a
-restart, and a route's `retry_count` is still unread (see docs/proxy.md).
+than promised away: what is in the configuration file is read once, so a change
+to it needs a restart (one in the database does not), and a route's
+`retry_count` is still unread (see docs/proxy.md).
 
 ## What semver covers in the stable line
 
@@ -105,6 +115,14 @@ does not need a major release.
 `postrust_auth::JwtConfig`, which is built with
 `postrust_engine::jwt_config(&AppConfig)` or from `Default::default()`, and
 `postrust_server::AppState`, which is built with `AppState::new`.
+
+5.1.0 is an exception to these rules, and the only one. It refuses a few REST
+requests that 5.0.0 answered, and adds fields to three public structs,
+`CoercibleSelectField`, `ReadPlan` and `Column`, though it is a minor release. It
+was made because the answers it corrects were wrong, some of them for the wrong
+rows, and holding them back for 6.0.0 would have left them so. The
+[changelog](../CHANGELOG.md) lists each break under 5.1.0. It does not change
+the rules for the releases after it.
 
 Not covered:
 

@@ -467,3 +467,143 @@ async fn disabled_upstreams_and_backends_get_no_traffic() {
     assert_eq!(get(addr, "/drained", "").await.status, 503);
     assert_eq!(get(addr, "/public", "").await.status, 200);
 }
+
+/// P2: `[upstreams.health_check]` is acted on. One backend answers its check
+/// with 200 and the other with 503; the second loses its traffic, though
+/// neither has an id, as backends from a file do not.
+#[tokio::test]
+async fn a_backend_failing_its_health_check_loses_its_traffic() {
+    async fn answering(status: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    while let Some(head) = read_head(&mut stream).await {
+                        // Only the check fails: ordinary requests are answered
+                        // by both, so a 200 alone proves nothing.
+                        let line = match head.starts_with("GET /up ") {
+                            true => status,
+                            false => "200 OK",
+                        };
+                        let body = status;
+                        let answer = format!(
+                            "HTTP/1.1 {line}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    let (good, bad) = (answering("200 OK").await, answering("503 Down").await);
+    let config: ProxyConfig = toml::from_str(&format!(
+        r#"
+[[upstreams]]
+name = "pair"
+[upstreams.health_check]
+path = "/up"
+interval_secs = 1
+unhealthy_threshold = 1
+[[upstreams.backends]]
+address = "{good}"
+[[upstreams.backends]]
+address = "{bad}"
+
+[[routes]]
+name = "all"
+upstream = "pair"
+[routes.match]
+path = "/"
+"#
+    ))
+    .unwrap();
+    let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
+    let service = Arc::new(ProxyService::new(
+        Arc::new(RwLock::new(config)),
+        Arc::new(HealthChecker::new()),
+        rate_limiter,
+    ));
+    service.load_config().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn(service.serve_http_listener(listener, cancel.clone()));
+
+    // Before the first check both are assumed healthy.
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        seen.push(get(addr, "/x", "").await.body);
+    }
+    assert!(seen.iter().any(|body| body == "503 down"), "{seen:?}");
+
+    // Afterwards only the one that passes is asked, every time.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut all_good = true;
+        for _ in 0..6 {
+            all_good &= get(addr, "/x", "").await.body == "200 ok";
+        }
+        if all_good {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the failing backend kept its traffic"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    cancel.cancel();
+}
+
+/// P3: what went wrong between the proxy and a backend stays in the log.
+#[tokio::test]
+async fn a_failed_forward_does_not_describe_the_backend() {
+    // A port nothing listens on.
+    let gone = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+    let config = config("", gone);
+    let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
+    let service = Arc::new(ProxyService::new(
+        Arc::new(RwLock::new(config)),
+        Arc::new(HealthChecker::new()),
+        rate_limiter,
+    ));
+    service.load_config().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn(service.serve_http_listener(listener, cancel.clone()));
+
+    let websocket = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for headers in ["", websocket] {
+        // Read raw: the proxy's own answers are chunked.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET /public HTTP/1.1\r\nHost: test\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !answer.ends_with(b"\r\n0\r\n\r\n") {
+                answer.push(stream.read_u8().await.expect("a whole answer"));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no whole answer within 8s"));
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+        assert!(answer.contains("could not be reached"), "{answer}");
+        for detail in [gone.port().to_string().as_str(), "127.0.0.1", "os error"] {
+            assert!(!answer.contains(detail), "{answer}");
+        }
+    }
+    cancel.cancel();
+}

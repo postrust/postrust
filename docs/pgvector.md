@@ -42,7 +42,9 @@ curl "localhost:3000/documents?select=id,title,embedding"
 
 ### Vector Similarity Search
 
-Use the `order` parameter with vector distance operators:
+A distance is an expression over two vectors, which neither `order` nor a
+filter can say, so a similarity search goes through a function. Call it like
+this, once it exists:
 
 ```bash
 # Find 10 most similar documents to a query vector
@@ -113,16 +115,37 @@ query {
 
 ### Similarity Search via RPC
 
+GraphQL exposes a function whose rows are those of a table, so
+`search_similar` above, which returns a `TABLE (…)` of its own, is on the REST
+side only. For GraphQL, return `SETOF documents`:
+
+```sql
+CREATE FUNCTION nearest_documents(
+  query_embedding vector(1536),
+  match_count int DEFAULT 10
+)
+RETURNS SETOF documents
+LANGUAGE sql STABLE
+AS $$
+  SELECT * FROM documents
+  ORDER BY embedding <=> query_embedding
+  LIMIT match_count;
+$$;
+```
+
 ```graphql
-query SearchSimilar($embedding: [Float!]!, $limit: Int) {
-  searchSimilar(queryEmbedding: $embedding, matchCount: $limit) {
+query Nearest($embedding: vector!, $limit: Int) {
+  nearest_documents(args: { query_embedding: $embedding, match_count: $limit }) {
     id
     title
     content
-    similarity
   }
 }
 ```
+
+`$embedding` may be a JSON array of numbers or pgvector's own text form,
+`"[0.1,0.2,…]"`. The field takes `where`, `order_by` and `limit` like a table;
+they apply to the rows the function returned.
 
 ## Building a RAG Pipeline
 
@@ -313,4 +336,4 @@ curl -X POST "localhost:3000/rpc/recommend_products" \
 
 - See [Custom Routes](./custom-routes.md) for building complete AI pipelines
 - See [API Reference](./api-reference.md) for full REST API documentation
-- See [GraphQL API](./api-reference.md#graphql-api) for queries and mutations
+- See [GraphQL API](./graphql.md) for queries and mutations

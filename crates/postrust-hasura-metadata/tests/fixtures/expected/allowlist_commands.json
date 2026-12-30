@@ -1,0 +1,25 @@
+{
+  "allowlist": [
+    {
+      "name": "app/notes",
+      "query": "query { note { id } }"
+    },
+    {
+      "name": "app/one",
+      "query": "query ($id: Int!) { note_by_pk(id: $id) { id } }"
+    },
+    {
+      "name": "staff/all",
+      "query": "query { note { id body } }",
+      "roles": [
+        "editor"
+      ]
+    }
+  ],
+  "tables": {
+    "public.note": {
+      "declared_relationships": [],
+      "permissions": {}
+    }
+  }
+}

@@ -10,6 +10,7 @@ export const Footer = component$(() => {
       { href: "/pricing/", label: "Pricing" },
       { href: "/compare/", label: "Compare" },
       { href: "/enterprise/", label: "Enterprise" },
+      { href: "https://postrust.com/", label: "Postrust Cloud" },
     ],
     resources: [
       { href: "/docs/", label: "Documentation" },

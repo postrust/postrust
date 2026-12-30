@@ -1,4 +1,5 @@
-//! Keys from `PGRST_JWT_JWKS_URL`, fetched with reqwest.
+//! Keys from `PGRST_JWT_JWKS_URL`, or a Hasura JWT secret's `jwk_url`, fetched
+//! with reqwest.
 //!
 //! What to fetch, when, and what to make of the answer is decided in
 //! [`postrust_auth::jwks`], for every host alike. This is the native half:
@@ -20,26 +21,30 @@ use postrust_auth::jwks::{Fetch, FetchError, FetchResponse, FETCH_TIMEOUT, MAX_J
 use postrust_auth::{JwtConfig, JwtKeyError};
 use postrust_core::AppConfig;
 
-use crate::{AppState, Host};
+use crate::{outbound, AppState, Host};
 
 /// An HTTP client for fetching a JWKS.
 pub(crate) struct ReqwestFetch {
-    client: reqwest::Client,
+    client: outbound::Client,
     timeout: Duration,
     max_bytes: usize,
 }
 
 impl ReqwestFetch {
-    pub(crate) fn new() -> Result<Self, reqwest::Error> {
-        Self::with_limits(FETCH_TIMEOUT, MAX_JWKS_BYTES)
+    /// `deny_private` is `outbound_deny_private` of the configuration.
+    pub(crate) fn new(deny_private: bool) -> Result<Self, reqwest::Error> {
+        let fetch = Self::with_limits(FETCH_TIMEOUT, MAX_JWKS_BYTES)?;
+        fetch.client.deny_private(deny_private);
+        Ok(fetch)
     }
 
     fn with_limits(timeout: Duration, max_bytes: usize) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        let client = outbound::Client::new(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .user_agent(concat!("postrust/", env!("CARGO_PKG_VERSION")))
+        })?;
         Ok(Self {
             client,
             timeout,
@@ -74,16 +79,17 @@ impl Fetch for ReqwestFetch {
                 self.max_bytes
             ))
         };
-        let mut response = self
-            .client
-            .get(url)
-            .header(
-                reqwest::header::ACCEPT,
-                "application/jwk-set+json, application/json",
-            )
-            .send()
-            .await
-            .map_err(|e| FetchError::new(describe(&e, self.timeout)))?;
+        let request = self.client.requests().get(url).header(
+            reqwest::header::ACCEPT,
+            "application/jwk-set+json, application/json",
+        );
+        let mut response = self.client.send(request).await.map_err(|e| {
+            FetchError::new(match e {
+                e if e.is_refused() => e.describe(),
+                outbound::Error::Request(e) => describe(&e, self.timeout),
+                e => e.to_string(),
+            })
+        })?;
         let header = |name: reqwest::header::HeaderName| {
             response
                 .headers()
@@ -118,21 +124,55 @@ impl Fetch for ReqwestFetch {
     }
 }
 
-/// `jwt` with keys from `PGRST_JWT_JWKS_URL` attached, when it is set.
-pub(crate) fn attach(jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, JwtKeyError> {
-    if config.jwt_jwks_url.is_none() {
+/// `jwt` with the keys at every URL it names attached: `PGRST_JWT_JWKS_URL`,
+/// or the `jwk_url` of each Hasura JWT secret.
+pub(crate) fn attach(mut jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, JwtKeyError> {
+    for other in &mut jwt.alternatives {
+        *other = attach_one(std::mem::take(other), config)?;
+    }
+    attach_one(jwt, config)
+}
+
+fn attach_one(jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, JwtKeyError> {
+    let hasura = jwt.hasura_claims.is_some();
+    if jwt.jwks_url.is_none() && (hasura || config.jwt_jwks_url.is_none()) {
         return Ok(jwt);
     }
-    let fetch = ReqwestFetch::new().map_err(|e| {
+    let fetch = ReqwestFetch::new(config.outbound_deny_private).map_err(|e| {
         JwtKeyError::JwksUrl(format!("no HTTP client: {}", describe(&e, FETCH_TIMEOUT)))
     })?;
-    let Some(builder) = postrust_engine::jwks_builder(config, jwt.keys.as_ref(), fetch) else {
+    // A name is looked up at each fetch. An address will not become another.
+    let url = jwt.jwks_url.as_ref().or(config.jwt_jwks_url.as_ref());
+    if let Some(url) = url.and_then(|url| reqwest::Url::parse(url).ok()) {
+        fetch
+            .client
+            .check(&url)
+            .map_err(|e| JwtKeyError::JwksUrl(e.to_string()))?;
+    }
+    let builder = match &jwt.jwks_url {
+        Some(url) if hasura => Some(
+            postrust_auth::Jwks::builder(url.as_str(), fetch)
+                .refresh(Duration::from_secs(config.jwt_jwks_refresh))
+                .setting(match config.hasura_jwt_secrets {
+                    Some(_) => "HASURA_GRAPHQL_JWT_SECRETS",
+                    None => "HASURA_GRAPHQL_JWT_SECRET",
+                }),
+        ),
+        _ => postrust_engine::jwks_builder(config, jwt.keys.as_ref(), fetch),
+    };
+    let Some(builder) = builder else {
         return Ok(jwt);
     };
     let jwks = builder
         .build()
         .map_err(|e| JwtKeyError::JwksUrl(e.to_string()))?;
     Ok(jwt.with_jwks(jwks))
+}
+
+/// The key sets a configuration fetches: one at most for the `PGRST_JWT_*`
+/// settings, and up to one for each Hasura JWT secret.
+pub(crate) fn fetched(jwt: &JwtConfig) -> impl Iterator<Item = &postrust_auth::Jwks> {
+    jwt.all().filter_map(|config| config.jwks.as_ref())
 }
 
 /// Fetch the keys before the server answers anything, and keep them fresh
@@ -146,20 +186,29 @@ pub(crate) fn attach(jwt: JwtConfig, config: &AppConfig) -> Result<JwtConfig, Jw
 /// lasts as long as the sandbox, and the request that finds it due for a
 /// refresh fetches it.
 pub(crate) async fn start(state: &Arc<AppState>, host: Host) {
-    let Some(jwks) = state.jwt_config.jwks.clone() else {
-        return;
-    };
-    if jwks.refresh().await.is_ok() {
-        let status = jwks.status();
-        tracing::info!(
-            "PGRST_JWT_JWKS_URL: {} key(s) from {}, refreshed every {} s",
-            status.keys,
-            jwks.url(),
-            status.refresh_interval.as_secs()
-        );
+    let sets: Vec<postrust_auth::Jwks> = fetched(&state.jwt_config).cloned().collect();
+    // At once, so that one provider not answering costs start-up one timeout
+    // and not one for each.
+    let mut fetches = tokio::task::JoinSet::new();
+    for jwks in sets.clone() {
+        fetches.spawn(async move {
+            if jwks.refresh().await.is_ok() {
+                let status = jwks.status();
+                tracing::info!(
+                    "{}: {} key(s) from {}, refreshed every {} s",
+                    jwks.setting(),
+                    status.keys,
+                    jwks.url(),
+                    status.refresh_interval.as_secs()
+                );
+            }
+        });
     }
+    while fetches.join_next().await.is_some() {}
     if host.background_tasks {
-        tokio::spawn(async move { jwks.refresh_forever(tokio::time::sleep).await });
+        for jwks in sets {
+            tokio::spawn(async move { jwks.refresh_forever(tokio::time::sleep).await });
+        }
     }
 }
 
@@ -192,7 +241,7 @@ mod tests {
                 ),
         )
         .await;
-        let fetch = ReqwestFetch::new().unwrap();
+        let fetch = ReqwestFetch::new(false).unwrap();
 
         let ok = fetch.get(&format!("{base}/jwks")).await.unwrap();
         assert_eq!(ok.status, 200);
@@ -226,7 +275,7 @@ mod tests {
             assert!(e.to_string().contains("larger than 1024"), "{path}: {e}");
         }
         // The real cap, on the server's own client.
-        let real = ReqwestFetch::new().unwrap();
+        let real = ReqwestFetch::new(false).unwrap();
         assert_eq!(real.max_bytes, MAX_JWKS_BYTES);
     }
 
@@ -259,5 +308,27 @@ mod tests {
         let jwks = jwt.jwks.expect("attached");
         assert!(!jwks.is_loaded());
         assert_eq!(jwks.status().refresh_interval.as_secs(), 300);
+    }
+
+    #[tokio::test]
+    async fn keys_at_a_private_address_are_refused_where_that_is_asked_for() {
+        let base = serve(Router::new().route("/jwks", get(|| async { "{\"keys\":[]}" }))).await;
+        let by_name = base.replace("127.0.0.1", "localhost");
+        assert_ne!(base, by_name);
+        let url = format!("{by_name}/jwks");
+        assert!(ReqwestFetch::new(false).unwrap().get(&url).await.is_ok());
+        let refused = ReqwestFetch::new(true).unwrap().get(&url).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("not a public one"), "{refused}");
+        assert!(!refused.contains("127.0.0.1"), "{refused}");
+
+        // An address stops the start.
+        let mut config = AppConfig::default();
+        config.outbound_deny_private = true;
+        config.jwt_jwks_url = Some(format!("{base}/jwks"));
+        let refused = attach(JwtConfig::default(), &config).unwrap_err();
+        assert!(refused.to_string().contains("not a public one"));
+        config.jwt_jwks_url = Some("https://idp.example/jwks".into());
+        assert!(attach(JwtConfig::default(), &config).is_ok());
     }
 }

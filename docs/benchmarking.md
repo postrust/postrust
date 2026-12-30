@@ -224,11 +224,10 @@ So each scenario is fetched from every target first, and:
   so it fails the run.
 - **REST column sets must match.** A difference at the same row count is
   reported and does not fail, since it can be a legitimate spelling difference.
-- **Bytes are deliberately not compared.** The two render `numeric` differently
-  -- `0.1000` against `0.10`, because `arbitrary_precision` preserves what
-  PostgreSQL sent -- which is a real difference that does not make the work
-  unequal. GraphQL field names are not compared either: PostGraphile genuinely
-  calls `id` `rowId`.
+- **Bytes are deliberately not compared.** The two can write one value in two
+  ways -- the fraction of a `timestamptz` is `.120` against `.12` -- which is a
+  real difference that does not make the work unequal. GraphQL field names are
+  not compared either: PostGraphile genuinely calls `id` `rowId`.
 
 ## Why the REST gap is as large as it is
 

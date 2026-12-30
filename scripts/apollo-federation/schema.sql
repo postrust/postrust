@@ -162,3 +162,11 @@ INSERT INTO public.inventory_deprecated_products (
     'apollo-federation-v1',
     '@apollo/federation-v1'
 );
+
+-- The server logs in as a role with no privileges of its own and answers as
+-- web_anon, which may read the fixture and nothing else. The suite only reads.
+CREATE ROLE web_anon NOLOGIN;
+CREATE ROLE authenticator LOGIN NOINHERIT PASSWORD 'authenticator';
+GRANT web_anon TO authenticator;
+GRANT USAGE ON SCHEMA public TO web_anon;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO web_anon;

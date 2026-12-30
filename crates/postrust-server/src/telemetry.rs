@@ -34,6 +34,7 @@
 //! 5xx is marked on the span as `otel.status_code = "ERROR"` for a trace
 //! backend to find.
 
+use crate::observe::Observers;
 use axum::extract::MatchedPath;
 use http::{HeaderValue, Request, Response};
 use pin_project_lite::pin_project;
@@ -146,6 +147,10 @@ where
             crate::otel::join_trace(&span, &trace);
         }
 
+        if let Some(observers) = request.extensions_mut().get_mut::<Observers>() {
+            observers.request_id = request_id.to_str().ok().map(str::to_string);
+            observers.trace_id = Some(trace.trace_id);
+        }
         request.extensions_mut().insert(trace);
 
         let inner = {

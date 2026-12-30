@@ -3,11 +3,13 @@
 //! This module provides functionality to discover and cache database schema
 //! metadata including tables, columns, relationships, and functions.
 
+mod privileges;
 mod queries;
 mod relationship;
 mod routine;
 mod table;
 
+pub use privileges::{ColumnGrant, Privileges, RolePrivileges, TableGrant};
 pub use relationship::{
     Cardinality, Junction, MediaHandler, MediaHandlerMap, Relationship, RelationshipsMap,
 };
@@ -55,6 +57,14 @@ pub struct SchemaCache {
     /// written on the wire and how one written by a client is read back.
     #[serde(with = "pairs")]
     pub representations: std::collections::HashMap<(String, String), String>,
+    /// What each role the connection can become may do with each table and
+    /// column. Shared, because the cache is cloned per request and this does
+    /// not change between loads.
+    ///
+    /// A snapshot written before this existed reads as granting nothing, so
+    /// what depends on it is withheld until the cache is loaded again.
+    #[serde(with = "privileges::shared", default)]
+    pub privileges: Arc<Privileges>,
 }
 
 /// A map written as a list of `[key, value]` pairs, for keys a JSON object
@@ -82,6 +92,36 @@ mod pairs {
         Ok(Vec::<(K, V)>::deserialize(deserializer)?
             .into_iter()
             .collect())
+    }
+}
+
+/// The parts of a name as PostgreSQL writes it, `api."Order"`, without the
+/// quotes it puts around one that needs them.
+fn unquoted(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.next_if_eq(&'"').is_some() => part.push('"'),
+            '"' => quoted = !quoted,
+            '.' if !quoted => parts.push(std::mem::take(&mut part)),
+            _ => part.push(c),
+        }
+    }
+    parts.push(part);
+    parts
+}
+
+/// The row type a function returns, by the name a table of it would have.
+fn row_type(routine: &Routine) -> Option<QualifiedIdentifier> {
+    match unquoted(routine.return_type.type_name()?).as_slice() {
+        [schema, name] => Some(QualifiedIdentifier::new(schema, name)),
+        // Not a type, and no table of that name either.
+        [name] if name == "record" => None,
+        [name] => Some(QualifiedIdentifier::new(&routine.schema, name)),
+        _ => None,
     }
 }
 
@@ -136,6 +176,14 @@ impl SchemaCache {
         let failed = |e: crate::db::DbError| Error::SchemaCacheLoadFailed(e.to_string());
         let mut tx = db.begin().await.map_err(failed)?;
 
+        // One snapshot for every query below. Read committed gives each
+        // statement its own, so a table created or dropped meanwhile was in
+        // one answer and not in the next: a table without its columns, or a
+        // relationship to a table that is not there.
+        tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &[])
+            .await
+            .map_err(failed)?;
+
         // Get PostgreSQL version
         let pg_version = queries::get_pg_version(&mut tx).await?;
         info!("PostgreSQL version: {}", pg_version);
@@ -182,6 +230,16 @@ impl SchemaCache {
         // Load routines
         let routines = queries::load_routines(&mut tx, schemas).await?;
         info!("Loaded {} routines", routines.len());
+
+        // The rows of a table are shaped by the table, so its columns need not
+        // be kept once more for every function that returns them.
+        let mut routines = routines;
+        for routine in routines.values_mut().flatten() {
+            let is_table = row_type(routine).is_some_and(|table| tables.contains_key(&table));
+            if routine.returns_composite && is_table {
+                routine.output_columns.clear();
+            }
+        }
 
         // Load timezone names
         let timezones = queries::load_timezones(&mut tx).await?;
@@ -232,6 +290,11 @@ impl SchemaCache {
         let representations = queries::load_representations(&mut tx).await?;
         info!("Loaded {} data representations", representations.len());
 
+        // Over the schemas relationships were read from, not the exposed ones
+        // alone: a junction may live in one that is hidden, and following the
+        // relationship reads it.
+        let privileges = queries::load_privileges(&mut tx, &relationship_schemas).await?;
+
         tx.commit().await.map_err(failed)?;
 
         Ok(Self {
@@ -242,6 +305,7 @@ impl SchemaCache {
             pg_version,
             media_handlers,
             representations,
+            privileges: Arc::new(privileges),
         })
     }
 
@@ -337,9 +401,8 @@ impl SchemaCache {
     /// the call: its result can be selected from, filtered, ordered, paged and
     /// embedded on, all of which need a table to resolve columns against.
     ///
-    /// `format_type` may or may not qualify the name, depending on the search
-    /// path it was rendered against, so both spellings are tried -- and an
-    /// unqualified one is looked for in the function's own schema.
+    /// A row type is named with its schema. One without is looked for in the
+    /// function's own.
     pub fn routine_returned_table(&self, qi: &QualifiedIdentifier) -> Option<&Table> {
         self.returned_table(self.get_routines(qi)?.first()?)
     }
@@ -356,12 +419,7 @@ impl SchemaCache {
         if !routine.returns_composite {
             return None;
         }
-        let type_name = routine.return_type.type_name()?;
-        let candidate = match type_name.split_once('.') {
-            Some((schema, name)) => QualifiedIdentifier::new(schema, name),
-            None => QualifiedIdentifier::new(&routine.schema, type_name),
-        };
-        self.get_table(&candidate)
+        self.get_table(&row_type(routine)?)
     }
 
     /// The function that renders a value of `pg_type` as `target`, if the
@@ -1406,6 +1464,7 @@ mod key_and_hint_tests {
             pg_version: 160000,
             media_handlers: Default::default(),
             representations: Default::default(),
+            privileges: Default::default(),
         }
     }
 

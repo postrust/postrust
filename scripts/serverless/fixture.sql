@@ -1,7 +1,8 @@
 -- Row-level security as a deployment sets it up: the function logs in as a
 -- role with no privileges of its own, which becomes the role a token names.
 -- NOINHERIT, as PostgREST recommends: it holds none of those roles'
--- privileges until a request switches to one.
+-- privileges until a request switches to one. The password is for a throwaway
+-- database on a private Docker network; use your own anywhere else.
 CREATE ROLE authenticator LOGIN NOINHERIT PASSWORD 'authenticator';
 CREATE ROLE web_anon NOLOGIN;
 CREATE ROLE web_user NOLOGIN;

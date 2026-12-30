@@ -4,7 +4,10 @@ use crate::error::{ProxyError, ProxyResult};
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
+// Only the Unix permission checks warn.
+#[cfg(unix)]
+use tracing::warn;
 
 /// Certificate and key pair.
 ///

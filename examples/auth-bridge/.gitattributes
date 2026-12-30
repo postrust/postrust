@@ -1,0 +1,5 @@
+# These are run or read inside Linux containers.
+*.sh text eol=lf
+*.sql text eol=lf
+*.json text eol=lf
+*.conf text eol=lf

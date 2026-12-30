@@ -1,0 +1,38 @@
+[package]
+name = "postrust-remote-schema"
+# Versioned on its own and unpublished while the configuration settles.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Remote schemas for Postrust: another GraphQL server's fields served beside the tables'"
+homepage.workspace = true
+publish = false
+
+[dependencies]
+postrust-server = { workspace = true, features = ["graphql"] }
+# What an administrator is called.
+postrust-auth.workspace = true
+# The query as it was written has variables in it, and async-graphql re-exports
+# only the value type that cannot. The same major version it uses itself.
+async-graphql-value = "7"
+tokio = { workspace = true, features = ["time"] }
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+thiserror.workspace = true
+# What `Plugin::init` returns.
+anyhow.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+postrust-core.workspace = true
+pretty_assertions.workspace = true
+axum.workspace = true
+tower.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["full"] }

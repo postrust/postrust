@@ -266,6 +266,11 @@ async fn a_failed_refresh_keeps_the_last_good_set() {
     }
     let status = jwks.status();
     assert!(status.loaded);
+    // The last of them was an empty set, and the status says that is what it
+    // was rather than blaming PGRST_JWT_SECRET (S3).
+    let error = status.last_error.as_deref().unwrap();
+    assert!(error.contains("the JWK Set is empty"), "{error}");
+    assert!(!error.contains("JWT secret"), "{error}");
     assert_eq!((status.failures, status.consecutive_failures), (4, 4));
     assert!(status.next_refresh_in <= MAX_RETRY);
 }

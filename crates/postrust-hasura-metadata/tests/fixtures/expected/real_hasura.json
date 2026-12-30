@@ -1,0 +1,1826 @@
+{
+  "allowlist": [
+    {
+      "name": "public_queries/Titles",
+      "query": "query Titles { project(order_by: {id: asc}) { id title } }"
+    },
+    {
+      "name": "public_queries/ByPk",
+      "query": "query ByPk($id: Int!) { project_by_pk(id: $id) { title } }"
+    },
+    {
+      "name": "user_queries/Mine",
+      "query": "query Mine { task(order_by: {id: asc}) { id title } }",
+      "roles": [
+        "user"
+      ]
+    }
+  ],
+  "functions": {
+    "crm.find_notes": {},
+    "public.account_relation": {
+      "session_argument": "claims"
+    },
+    "public.archive_project": {
+      "roles": [
+        "user",
+        "user_viewer"
+      ]
+    },
+    "public.claimed_tasks": {
+      "session_argument": "claims"
+    },
+    "public.latest_project": {},
+    "public.my_tasks": {},
+    "public.search_projects": {},
+    "public.touch_projects": {
+      "exposed_as": "query"
+    }
+  },
+  "introspection_disabled_for": [
+    "quiet"
+  ],
+  "tables": {
+    "crm.note": {
+      "columns": {
+        "odd name": "oddName"
+      },
+      "declared_relationships": [
+        {
+          "name": "project",
+          "to_one": true,
+          "using": "project_id"
+        }
+      ],
+      "permissions": {
+        "typed": {
+          "select": {
+            "columns": [
+              "id",
+              "body"
+            ],
+            "filter": {
+              "id": {
+                "_in": "X-Hasura-Notes"
+              }
+            }
+          }
+        },
+        "user": {
+          "insert": {
+            "check": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            },
+            "columns": [
+              "body",
+              "project_id"
+            ]
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "body",
+              "project_id",
+              "size"
+            ],
+            "filter": {
+              "project": {
+                "tenant_id": {
+                  "_eq": "X-Hasura-Tenant-Id"
+                }
+              }
+            }
+          }
+        },
+        "user_viewer": {
+          "insert": {
+            "check": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            },
+            "columns": [
+              "body",
+              "project_id"
+            ]
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "body",
+              "project_id",
+              "size"
+            ],
+            "filter": {
+              "project": {
+                "tenant_id": {
+                  "_eq": "X-Hasura-Tenant-Id"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "public.account": {
+      "columns": {
+        "email": "emailAddress",
+        "tenant_id": "tenantId"
+      },
+      "comments": {
+        "columns": {
+          "email": "Where to write to"
+        },
+        "computed_fields": {
+          "account_label": "Worked out",
+          "account_open_tasks": "",
+          "account_relation": ""
+        },
+        "roots": {
+          "insert_one": "One more person"
+        }
+      },
+      "computed_fields": {
+        "account_label": "label",
+        "account_open_tasks": "openTasks",
+        "account_relation": "relation"
+      },
+      "declared_relationships": [
+        {
+          "name": "manager",
+          "to_one": true,
+          "using": "manager_id"
+        },
+        {
+          "name": "tenant",
+          "to_one": true,
+          "using": "tenant_id"
+        },
+        {
+          "name": "memberships",
+          "to_one": false,
+          "using": "membership.account_id"
+        },
+        {
+          "name": "projects",
+          "to_one": false,
+          "using": "project.owner_id"
+        },
+        {
+          "name": "reports",
+          "to_one": false,
+          "using": "account.manager_id"
+        },
+        {
+          "name": "tasks",
+          "to_one": false,
+          "using": "task.assignee_id"
+        }
+      ],
+      "name": "Person",
+      "permissions": {
+        "boss": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "name",
+              "level"
+            ],
+            "filter": {
+              "manager_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            },
+            "limit": 5
+          }
+        },
+        "chief": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "manager_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                }
+              ]
+            },
+            "limit": 5
+          }
+        },
+        "emp_boss": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "manager_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                }
+              ]
+            },
+            "limit": 5
+          }
+        },
+        "employee": {
+          "select": {
+            "columns": [
+              "id",
+              "name",
+              "salary"
+            ],
+            "computed_fields": [
+              "label"
+            ],
+            "filter": {
+              "id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "odd": {
+          "select": {
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {
+              "projects": {
+                "tasks": {
+                  "done": {
+                    "_eq": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "related": {
+          "select": {
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {},
+            "query_root_fields": [],
+            "subscription_root_fields": []
+          }
+        },
+        "tenant_admin": {
+          "delete": {
+            "filter": {
+              "level": {
+                "_lt": 9
+              },
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          },
+          "insert": {
+            "check": {
+              "_or": [
+                {
+                  "manager_id": {
+                    "_is_null": true
+                  }
+                },
+                {
+                  "manager": {
+                    "tenant_id": {
+                      "_eq": "X-Hasura-Tenant-Id"
+                    }
+                  }
+                }
+              ]
+            },
+            "columns": [
+              "name",
+              "email",
+              "level",
+              "salary",
+              "manager_id"
+            ],
+            "set": {
+              "tenant_id": "X-Hasura-Tenant-Id"
+            }
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": "*",
+            "computed_fields": [
+              "label"
+            ],
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          },
+          "update": {
+            "check": {
+              "level": {
+                "_lt": 10
+              }
+            },
+            "columns": [
+              "name",
+              "email",
+              "level",
+              "salary"
+            ],
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        },
+        "user": {
+          "select": {
+            "columns": [
+              "id",
+              "name",
+              "email",
+              "tenant_id"
+            ],
+            "computed_fields": [
+              "label",
+              "relation"
+            ],
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        },
+        "user_viewer": {
+          "select": {
+            "columns": [
+              "id",
+              "name",
+              "email",
+              "tenant_id"
+            ],
+            "computed_fields": [
+              "label",
+              "relation"
+            ],
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        }
+      },
+      "roots": {
+        "delete": "removePeople",
+        "delete_by_pk": "removePerson",
+        "insert": "addPeople",
+        "insert_one": "addPerson",
+        "select": "people",
+        "select_aggregate": "peopleAggregate",
+        "select_by_pk": "person",
+        "update": "updatePeople",
+        "update_by_pk": "updatePerson"
+      }
+    },
+    "public.membership": {
+      "declared_relationships": [
+        {
+          "name": "account",
+          "to_one": true,
+          "using": "account_id"
+        },
+        {
+          "name": "project",
+          "to_one": true,
+          "using": "project_id"
+        }
+      ],
+      "name": "Member",
+      "permissions": {
+        "boss": {
+          "insert": {
+            "check": {},
+            "columns": "*"
+          }
+        },
+        "chief": {
+          "insert": {
+            "check": {},
+            "columns": "*"
+          }
+        },
+        "emp_boss": {
+          "insert": {
+            "check": {},
+            "columns": "*"
+          }
+        },
+        "tenant_admin": {
+          "select": {
+            "columns": "*",
+            "filter": {
+              "account": {
+                "tenant_id": {
+                  "_eq": "X-Hasura-Tenant-Id"
+                }
+              }
+            }
+          }
+        },
+        "user": {
+          "insert": {
+            "check": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            },
+            "columns": "*"
+          },
+          "select": {
+            "columns": "*",
+            "filter": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            }
+          }
+        },
+        "user_viewer": {
+          "insert": {
+            "check": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            },
+            "columns": "*"
+          },
+          "select": {
+            "columns": "*",
+            "filter": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            }
+          }
+        }
+      },
+      "roots": {
+        "select": "memberships"
+      }
+    },
+    "public.project": {
+      "declared_relationships": [
+        {
+          "name": "owner",
+          "to_one": true,
+          "using": "owner_id"
+        },
+        {
+          "after_parent": false,
+          "columns": {
+            "id": "project_id"
+          },
+          "name": "summary",
+          "table": "public.project_summary",
+          "to_one": true
+        },
+        {
+          "name": "tenant",
+          "to_one": true,
+          "using": "tenant_id"
+        },
+        {
+          "name": "members",
+          "to_one": false,
+          "using": "membership.project_id"
+        },
+        {
+          "name": "notes",
+          "to_one": false,
+          "using": "note.project_id"
+        },
+        {
+          "name": "tasks",
+          "to_one": false,
+          "using": "task.project_id"
+        }
+      ],
+      "permissions": {
+        "anonymous": {
+          "select": {
+            "columns": [
+              "id",
+              "title"
+            ],
+            "filter": {
+              "archived": {
+                "_eq": false
+              }
+            }
+          }
+        },
+        "auditor": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "title",
+              "budget",
+              "tenant_id"
+            ],
+            "filter": {
+              "_exists": {
+                "_table": {
+                  "name": "account",
+                  "schema": "public"
+                },
+                "_where": {
+                  "id": {
+                    "_eq": "X-Hasura-User-Id"
+                  },
+                  "level": {
+                    "_gte": 5
+                  }
+                }
+              }
+            }
+          }
+        },
+        "blind": {
+          "insert": {
+            "check": {},
+            "columns": "*"
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title"
+            ],
+            "filter": {}
+          }
+        },
+        "chief": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "title",
+              "budget",
+              "tenant_id"
+            ],
+            "filter": {
+              "_exists": {
+                "_table": {
+                  "name": "account",
+                  "schema": "public"
+                },
+                "_where": {
+                  "id": {
+                    "_eq": "X-Hasura-User-Id"
+                  },
+                  "level": {
+                    "_gte": 5
+                  }
+                }
+              }
+            }
+          }
+        },
+        "counter": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "budget"
+            ],
+            "filter": {},
+            "limit": 3,
+            "query_root_fields": [
+              "select_aggregate"
+            ],
+            "subscription_root_fields": []
+          }
+        },
+        "keyless": {
+          "delete": {
+            "filter": {}
+          },
+          "select": {
+            "columns": [
+              "title",
+              "tenant_id"
+            ],
+            "filter": {}
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title"
+            ],
+            "filter": {}
+          }
+        },
+        "nullish": {
+          "insert": {
+            "check": {
+              "budget": {
+                "_lte": 100
+              }
+            },
+            "columns": "*"
+          },
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "budget"
+            ],
+            "filter": {
+              "_not": {
+                "budget": {
+                  "_gt": 900
+                }
+              }
+            }
+          },
+          "update": {
+            "check": {
+              "_not": {
+                "budget": {
+                  "_gt": 100
+                }
+              }
+            },
+            "columns": [
+              "budget",
+              "title"
+            ],
+            "filter": {}
+          }
+        },
+        "odd": {
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "creator_id",
+              "owner_id",
+              "meta",
+              "tags"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "owner_id": {
+                    "_ceq": "creator_id"
+                  }
+                },
+                {
+                  "meta": {
+                    "_contains": {
+                      "kind": "b"
+                    }
+                  }
+                },
+                {
+                  "title": {
+                    "_ilike": "%2"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "related": {
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "owner_id"
+            ],
+            "filter": {}
+          }
+        },
+        "rooted": {
+          "insert": {
+            "check": {},
+            "columns": "*",
+            "set": {
+              "views": 5
+            }
+          },
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "budget",
+              "views",
+              "tenant_id",
+              "owner_id"
+            ],
+            "filter": {
+              "_exists": {
+                "_table": {
+                  "name": "account",
+                  "schema": "public"
+                },
+                "_where": {
+                  "_and": [
+                    {
+                      "id": {
+                        "_ceq": [
+                          "$",
+                          "owner_id"
+                        ]
+                      }
+                    },
+                    {
+                      "level": {
+                        "_gte": 5
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "budget"
+            ],
+            "filter": {},
+            "set": {
+              "views": 6
+            }
+          }
+        },
+        "stamped": {
+          "insert": {
+            "check": {},
+            "columns": "*",
+            "set": {
+              "tenant_id": "X-Hasura-Tenant-Id"
+            }
+          },
+          "select": {
+            "columns": "*",
+            "filter": {}
+          },
+          "update": {
+            "check": null,
+            "columns": "*",
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            },
+            "set": {
+              "creator_id": "X-Hasura-User-Id",
+              "meta": {
+                "by": "server"
+              },
+              "views": 6
+            }
+          }
+        },
+        "tenant_admin": {
+          "delete": {
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          },
+          "insert": {
+            "check": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            },
+            "columns": "*"
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": "*",
+            "filter": {
+              "tenant": {
+                "id": {
+                  "_eq": "X-Hasura-Tenant-Id"
+                }
+              }
+            }
+          },
+          "update": {
+            "check": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            },
+            "columns": "*",
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        },
+        "typed": {
+          "select": {
+            "columns": [
+              "id"
+            ],
+            "filter": {
+              "_and": [
+                {
+                  "archived": {
+                    "_eq": "X-Hasura-Archived"
+                  }
+                },
+                {
+                  "budget": {
+                    "_lte": "X-Hasura-Budget"
+                  }
+                },
+                {
+                  "created_at": {
+                    "_gte": "X-Hasura-Since"
+                  }
+                },
+                {
+                  "title": {
+                    "_ilike": "X-Hasura-Title"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "upserter": {
+          "insert": {
+            "check": {},
+            "columns": "*"
+          },
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "budget",
+              "owner_id",
+              "tenant_id"
+            ],
+            "filter": {}
+          },
+          "update": {
+            "check": {
+              "budget": {
+                "_lt": 500
+              }
+            },
+            "columns": [
+              "budget"
+            ],
+            "filter": {
+              "owner_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "user": {
+          "delete": {
+            "filter": {
+              "_and": [
+                {
+                  "owner_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "archived": {
+                    "_eq": true
+                  }
+                }
+              ]
+            }
+          },
+          "insert": {
+            "check": {
+              "owner_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            },
+            "columns": [
+              "title",
+              "budget",
+              "owner_id",
+              "meta",
+              "tags",
+              "status"
+            ],
+            "set": {
+              "tenant_id": "X-Hasura-Tenant-Id"
+            }
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "tenant_id",
+              "owner_id",
+              "title",
+              "status",
+              "budget",
+              "views",
+              "archived",
+              "tags",
+              "meta",
+              "created_at"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "owner_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "members": {
+                    "account_id": {
+                      "_eq": "X-Hasura-User-Id"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "update": {
+            "check": {
+              "budget": {
+                "_lte": 1000
+              }
+            },
+            "columns": [
+              "title",
+              "budget",
+              "status",
+              "views",
+              "meta",
+              "tags"
+            ],
+            "filter": {
+              "owner_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "user_viewer": {
+          "delete": {
+            "filter": {
+              "_and": [
+                {
+                  "owner_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "archived": {
+                    "_eq": true
+                  }
+                }
+              ]
+            }
+          },
+          "insert": {
+            "check": {
+              "owner_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            },
+            "columns": [
+              "title",
+              "budget",
+              "owner_id",
+              "meta",
+              "tags",
+              "status"
+            ],
+            "set": {
+              "tenant_id": "X-Hasura-Tenant-Id"
+            }
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "owner_id",
+              "status",
+              "title"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "id": {
+                    "_in": "X-Hasura-Project-Ids"
+                  }
+                },
+                {
+                  "_or": [
+                    {
+                      "owner_id": {
+                        "_eq": "X-Hasura-User-Id"
+                      }
+                    },
+                    {
+                      "members": {
+                        "account_id": {
+                          "_eq": "X-Hasura-User-Id"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "limit": 2
+          },
+          "update": {
+            "check": {
+              "budget": {
+                "_lte": 1000
+              }
+            },
+            "columns": [
+              "title",
+              "budget",
+              "status",
+              "views",
+              "meta",
+              "tags"
+            ],
+            "filter": {
+              "owner_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "viewer": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "title",
+              "status",
+              "owner_id"
+            ],
+            "filter": {
+              "id": {
+                "_in": "X-Hasura-Project-Ids"
+              }
+            },
+            "limit": 2
+          }
+        }
+      }
+    },
+    "public.project_status": {
+      "declared_relationships": [],
+      "enum": true,
+      "permissions": {
+        "user": {
+          "select": {
+            "columns": [
+              "value",
+              "comment"
+            ],
+            "filter": {}
+          }
+        },
+        "user_viewer": {
+          "select": {
+            "columns": [
+              "value",
+              "comment"
+            ],
+            "filter": {}
+          }
+        }
+      }
+    },
+    "public.project_summary": {
+      "declared_relationships": [
+        {
+          "after_parent": false,
+          "columns": {
+            "project_id": "id"
+          },
+          "name": "project",
+          "table": "public.project",
+          "to_one": true
+        }
+      ],
+      "permissions": {
+        "user": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "project_id",
+              "title",
+              "task_count",
+              "total_points"
+            ],
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        },
+        "user_viewer": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "project_id",
+              "title",
+              "task_count",
+              "total_points"
+            ],
+            "filter": {
+              "tenant_id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        }
+      }
+    },
+    "public.task": {
+      "declared_relationships": [
+        {
+          "name": "assignee",
+          "to_one": true,
+          "using": "assignee_id"
+        },
+        {
+          "name": "project",
+          "to_one": true,
+          "using": "project_id"
+        }
+      ],
+      "permissions": {
+        "auditor": {
+          "select": {
+            "columns": [
+              "id",
+              "points",
+              "project_id"
+            ],
+            "filter": {
+              "_not": {
+                "done": {
+                  "_eq": true
+                }
+              }
+            }
+          }
+        },
+        "blind": {
+          "delete": {
+            "filter": {}
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title"
+            ],
+            "filter": {}
+          }
+        },
+        "boss": {
+          "delete": {
+            "filter": {}
+          },
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "points"
+            ],
+            "filter": {
+              "assignee": {
+                "manager_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            },
+            "limit": 3
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title"
+            ],
+            "filter": {
+              "assignee_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "chief": {
+          "select": {
+            "columns": [
+              "id",
+              "points"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "_not": {
+                    "done": {
+                      "_eq": true
+                    }
+                  }
+                },
+                {
+                  "assignee_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "assignee": {
+                    "manager_id": {
+                      "_eq": "X-Hasura-User-Id"
+                    }
+                  }
+                }
+              ]
+            },
+            "limit": 3
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title"
+            ],
+            "filter": {
+              "assignee_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "counter": {
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "project_id"
+            ],
+            "filter": {},
+            "query_root_fields": [
+              "select_by_pk"
+            ],
+            "subscription_root_fields": [
+              "select"
+            ]
+          }
+        },
+        "dropbox": {
+          "insert": {
+            "check": {},
+            "columns": [
+              "project_id",
+              "title"
+            ],
+            "set": {
+              "points": 7
+            }
+          }
+        },
+        "emp_boss": {
+          "select": {
+            "columns": [
+              "id",
+              "points",
+              "title"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "assignee_id": {
+                    "_eq": "X-Hasura-User-Id"
+                  }
+                },
+                {
+                  "assignee": {
+                    "manager_id": {
+                      "_eq": "X-Hasura-User-Id"
+                    }
+                  }
+                }
+              ]
+            },
+            "limit": 3
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title"
+            ],
+            "filter": {
+              "assignee_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "employee": {
+          "delete": {
+            "filter": {
+              "assignee_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          },
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "points"
+            ],
+            "filter": {
+              "assignee_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            },
+            "limit": 1
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title"
+            ],
+            "filter": {
+              "assignee_id": {
+                "_eq": "X-Hasura-User-Id"
+              }
+            }
+          }
+        },
+        "odd": {
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "points",
+              "due"
+            ],
+            "filter": {
+              "_and": [
+                {
+                  "points": {
+                    "$gt": 1
+                  }
+                },
+                {
+                  "due": {
+                    "_is_null": false
+                  }
+                },
+                {
+                  "title": {
+                    "_nin": [
+                      "Wire"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "tenant_admin": {
+          "insert": {
+            "check": {
+              "project": {
+                "tenant_id": {
+                  "_eq": "X-Hasura-Tenant-Id"
+                }
+              }
+            },
+            "columns": "*"
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": "*",
+            "filter": {
+              "project": {
+                "tenant_id": {
+                  "_eq": "X-Hasura-Tenant-Id"
+                }
+              }
+            }
+          }
+        },
+        "typed": {
+          "select": {
+            "columns": [
+              "id"
+            ],
+            "filter": {
+              "title": {
+                "_in": [
+                  "Plan",
+                  "X-Hasura-Title"
+                ]
+              }
+            }
+          }
+        },
+        "user": {
+          "delete": {
+            "filter": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            }
+          },
+          "insert": {
+            "check": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            },
+            "columns": [
+              "project_id",
+              "title",
+              "points",
+              "assignee_id",
+              "due"
+            ],
+            "set": {
+              "done": "false"
+            }
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": "*",
+            "filter": {
+              "project": {
+                "_or": [
+                  {
+                    "owner_id": {
+                      "_eq": "X-Hasura-User-Id"
+                    }
+                  },
+                  {
+                    "members": {
+                      "account_id": {
+                        "_eq": "X-Hasura-User-Id"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title",
+              "points",
+              "assignee_id"
+            ],
+            "filter": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            }
+          }
+        },
+        "user_viewer": {
+          "delete": {
+            "filter": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            }
+          },
+          "insert": {
+            "check": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            },
+            "columns": [
+              "project_id",
+              "title",
+              "points",
+              "assignee_id",
+              "due"
+            ],
+            "set": {
+              "done": "false"
+            }
+          },
+          "select": {
+            "allow_aggregations": true,
+            "columns": [
+              "id",
+              "project_id",
+              "title"
+            ],
+            "filter": {
+              "_or": [
+                {
+                  "project_id": {
+                    "_in": "X-Hasura-Project-Ids"
+                  }
+                },
+                {
+                  "project": {
+                    "_or": [
+                      {
+                        "owner_id": {
+                          "_eq": "X-Hasura-User-Id"
+                        }
+                      },
+                      {
+                        "members": {
+                          "account_id": {
+                            "_eq": "X-Hasura-User-Id"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            "limit": 2
+          },
+          "update": {
+            "check": null,
+            "columns": [
+              "title",
+              "points",
+              "assignee_id"
+            ],
+            "filter": {
+              "project": {
+                "owner_id": {
+                  "_eq": "X-Hasura-User-Id"
+                }
+              }
+            }
+          }
+        },
+        "viewer": {
+          "select": {
+            "columns": [
+              "id",
+              "title",
+              "project_id"
+            ],
+            "filter": {
+              "project_id": {
+                "_in": "X-Hasura-Project-Ids"
+              }
+            },
+            "limit": 2
+          }
+        }
+      }
+    },
+    "public.tenant": {
+      "declared_relationships": [
+        {
+          "name": "people",
+          "to_one": false,
+          "using": "account.tenant_id"
+        },
+        {
+          "name": "projects",
+          "to_one": false,
+          "using": "project.tenant_id"
+        }
+      ],
+      "permissions": {
+        "backend": {
+          "delete": {
+            "backend_only": true,
+            "filter": {
+              "id": {
+                "_gt": 2
+              }
+            }
+          },
+          "insert": {
+            "backend_only": true,
+            "check": {},
+            "columns": "*"
+          },
+          "select": {
+            "columns": "*",
+            "filter": {}
+          },
+          "update": {
+            "backend_only": true,
+            "check": null,
+            "columns": [
+              "plan"
+            ],
+            "filter": {}
+          }
+        },
+        "backend_quiet": {
+          "delete": {
+            "backend_only": true,
+            "filter": {
+              "id": {
+                "_gt": 2
+              }
+            }
+          },
+          "insert": {
+            "backend_only": true,
+            "check": {},
+            "columns": "*"
+          },
+          "select": {
+            "columns": "*",
+            "filter": {}
+          },
+          "update": {
+            "backend_only": true,
+            "check": null,
+            "columns": [
+              "plan"
+            ],
+            "filter": {}
+          }
+        },
+        "boss": {
+          "select": {
+            "columns": [
+              "id",
+              "plan"
+            ],
+            "filter": {}
+          }
+        },
+        "chief": {
+          "select": {
+            "columns": [
+              "id",
+              "name",
+              "plan"
+            ],
+            "filter": {}
+          }
+        },
+        "emp_boss": {
+          "select": {
+            "columns": [
+              "id",
+              "name",
+              "plan"
+            ],
+            "filter": {}
+          }
+        },
+        "employee": {
+          "select": {
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {}
+          }
+        },
+        "quiet": {
+          "select": {
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {}
+          }
+        },
+        "tenant_admin": {
+          "select": {
+            "allow_aggregations": true,
+            "columns": "*",
+            "filter": {
+              "id": "X-Hasura-Tenant-Id"
+            }
+          },
+          "update": {
+            "check": {},
+            "columns": [
+              "name"
+            ],
+            "filter": {
+              "id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        },
+        "typed": {
+          "select": {
+            "columns": [
+              "id"
+            ],
+            "filter": {
+              "name": {
+                "_nin": "X-Hasura-Names"
+              }
+            }
+          }
+        },
+        "user": {
+          "select": {
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {
+              "id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        },
+        "user_viewer": {
+          "select": {
+            "columns": [
+              "id",
+              "name"
+            ],
+            "filter": {
+              "id": {
+                "_eq": "X-Hasura-Tenant-Id"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

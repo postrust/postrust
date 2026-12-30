@@ -1,0 +1,11 @@
+table:
+  name: author
+  schema: public
+configuration:
+  column_config:
+    id:
+      custom_name: authorId
+  custom_column_names:
+    id: authorId
+  custom_name: Authors
+  custom_root_fields: {}

@@ -1,0 +1,38 @@
+[package]
+name = "postrust-audit"
+# Versioned on its own and unpublished while the table settles.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "An audit log for Postrust: who asked the API for which write, in a table"
+homepage.workspace = true
+publish = false
+
+[dependencies]
+postrust-server.workspace = true
+# Identifier quoting for the generated DDL.
+postrust-sql.workspace = true
+axum.workspace = true
+http.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# What `Plugin::init` returns.
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+postrust-server = { workspace = true, features = ["graphql"] }
+postrust-core.workspace = true
+pretty_assertions.workspace = true
+jsonwebtoken.workspace = true
+tower.workspace = true
+url.workspace = true
+tokio = { workspace = true, features = ["full"] }

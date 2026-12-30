@@ -7,8 +7,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-ROUTER=${ROUTER:-http://localhost:4000/}
-SECRET=an-example-secret-of-at-least-32-characters
+ROUTER=${ROUTER:-http://127.0.0.1:4000/}
+# A new one per run unless you set one. Exported, because compose.yaml reads it.
+export PGRST_JWT_SECRET=${PGRST_JWT_SECRET:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}
+SECRET=$PGRST_JWT_SECRET
 compose() { docker compose -f compose.yaml "$@"; }
 
 cleanup() { [ "${KEEP:-}" = 1 ] || compose down --volumes --remove-orphans >/dev/null 2>&1; }

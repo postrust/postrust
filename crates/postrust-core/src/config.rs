@@ -32,6 +32,16 @@ pub struct AppConfig {
     #[serde(default = "default_db_uri")]
     pub db_uri: String,
 
+    /// A second URI for the same database (`PGRST_DB_DIRECT_URI`), for what
+    /// needs a connection of its own for as long as it runs: `LISTEN`.
+    ///
+    /// For a server whose `db_uri` goes through a pooler in transaction mode,
+    /// such as PgBouncer. There a connection is only borrowed for the length
+    /// of a transaction, so a `LISTEN` is accepted and nothing is ever heard.
+    /// Requests keep using `db_uri`. Unset, listeners use it too.
+    #[serde(default)]
+    pub db_direct_uri: Option<String>,
+
     /// Schemas to expose via the API
     #[serde(default = "default_db_schemas")]
     pub db_schemas: Vec<String>,
@@ -137,8 +147,21 @@ pub struct AppConfig {
     #[serde(default)]
     pub jwt_secret_is_base64: bool,
 
-    /// JWT audience claim to validate
+    /// JWT audience claim to validate: one audience, or a JSON array of them,
+    /// any of which will do. Read it with
+    /// [`jwt_audiences`](AppConfig::jwt_audiences).
     pub jwt_aud: Option<String>,
+
+    /// How many seconds a token's `exp`, `nbf` and `iat` may each be off by
+    /// (`PGRST_JWT_ALLOWED_SKEW`). Unset, `exp` is exact and the other two may
+    /// be 30 seconds ahead.
+    pub jwt_allowed_skew: Option<u64>,
+
+    /// The values a token's `typ` header may have (`PGRST_JWT_TYP`, separated
+    /// by commas). Empty, the default, does not look at it; otherwise a token
+    /// without one is refused too.
+    #[serde(default)]
+    pub jwt_token_types: Vec<String>,
 
     /// The issuer a token's `iss` claim must name (`PGRST_JWT_ISS`). Unset,
     /// `iss` is not checked.
@@ -175,6 +198,20 @@ pub struct AppConfig {
     // ========================================================================
     // Hasura Authentication
     // ========================================================================
+    /// Hasura's JWT configuration, the JSON of `HASURA_GRAPHQL_JWT_SECRET`,
+    /// for a deployment that has one. Used where the `PGRST_JWT_*` settings
+    /// are absent; one that is present must say the same, or the server does
+    /// not start. Parsed when the server is built, by
+    /// `postrust_auth::hasura_jwt`. See docs/authentication.md.
+    #[serde(default)]
+    pub hasura_jwt_secret: Option<String>,
+
+    /// A JSON list of the same (`HASURA_GRAPHQL_JWT_SECRETS`), of which a
+    /// token is verified by the one it belongs to. Used over
+    /// `hasura_jwt_secret`, as in Hasura.
+    #[serde(default)]
+    pub hasura_jwt_secrets: Option<String>,
+
     /// The shared secret that authenticates an administrator, and the switch
     /// that makes `x-hasura-*` headers mean anything at all.
     ///
@@ -191,6 +228,16 @@ pub struct AppConfig {
     /// refused rather than answered as a stranger.
     pub hasura_unauthorized_role: Option<String>,
 
+    /// An address that is asked who each GraphQL caller is, in place of
+    /// verifying a token. Hasura's `HASURA_GRAPHQL_AUTH_HOOK`. It needs
+    /// `hasura_admin_secret`, and REST is not affected by it.
+    pub hasura_auth_hook: Option<String>,
+
+    /// `GET` (the default) or `POST`: how the hook is sent the caller's
+    /// headers. Hasura's `HASURA_GRAPHQL_AUTH_HOOK_MODE`. Kept as written;
+    /// the server refuses to start on anything else.
+    pub hasura_auth_hook_mode: Option<String>,
+
     // ========================================================================
     // OpenAPI Settings
     // ========================================================================
@@ -202,6 +249,19 @@ pub struct AppConfig {
     /// OpenAPI mode: disabled, follow-privileges, ignore-privileges
     #[serde(default = "default_openapi_mode")]
     pub openapi_mode: OpenApiMode,
+
+    /// Whether the root of the REST API serves the document PostgREST has
+    /// there. Off by default, in compatibility mode too: it tells whoever asks,
+    /// the anonymous role included, what the schema holds. Off, the root answers
+    /// with a few words about the server.
+    #[serde(default)]
+    pub openapi_root: bool,
+
+    /// Whether the document at the root says that the API takes a JWT:
+    /// PostgREST's `openapi-security-active`. A generated client or a Swagger
+    /// UI then has somewhere to put one.
+    #[serde(default)]
+    pub openapi_security_active: bool,
 
     // ========================================================================
     // Logging Settings
@@ -224,9 +284,10 @@ pub struct AppConfig {
     /// Record the SQL of a request's main query on its `db.query` span, as
     /// OpenTelemetry's `db.query.text`.
     ///
-    /// Off by default. The statement is parameterized, so the values a client
-    /// sent are not in it -- but the table, column and function names are,
-    /// and whatever collects traces may be read by more people than the
+    /// Off by default. The statement is parameterized, so most values a client
+    /// sent are not in it -- but the table, column and function names are, and
+    /// so are `like` patterns, JSON keys and the values of filters on some
+    /// types, and whatever collects traces may be read by more people than the
     /// schema is meant for. Formatting it costs nothing while it is off.
     #[serde(default)]
     pub otel_db_statement: bool,
@@ -303,12 +364,26 @@ pub struct AppConfig {
     /// [`unwrap_rpc_results`](Self::unwrap_rpc_results) rather than this field.
     #[serde(default)]
     pub rpc_unwrap: bool,
+
+    // ========================================================================
+    // Outbound Requests
+    // ========================================================================
+    /// Refuse to make an HTTP request to an address that is not public
+    /// (`PGRST_OUTBOUND_DENY_PRIVATE`): loopback, private, link-local -- where
+    /// a cloud's metadata service is -- and the other reserved ranges.
+    ///
+    /// For a server whose webhooks are configured by somebody its network does
+    /// not trust. Off by default, since an internal service is a normal thing
+    /// to call. See docs/configuration.md for which requests it covers.
+    #[serde(default)]
+    pub outbound_deny_private: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             db_uri: default_db_uri(),
+            db_direct_uri: None,
             db_schemas: default_db_schemas(),
             db_anon_role: None,
             db_pool_size: default_pool_size(),
@@ -330,6 +405,10 @@ impl Default for AppConfig {
             jwt_secret: None,
             jwt_secret_is_base64: false,
             jwt_aud: None,
+            jwt_allowed_skew: None,
+            jwt_token_types: Vec::new(),
+            hasura_jwt_secret: None,
+            hasura_jwt_secrets: None,
             jwt_iss: None,
             jwt_role_claim_key: default_jwt_role_claim(),
             jwt_cache_enabled: true,
@@ -338,8 +417,12 @@ impl Default for AppConfig {
             jwt_jwks_refresh: default_jwt_jwks_refresh(),
             hasura_admin_secret: None,
             hasura_unauthorized_role: None,
+            hasura_auth_hook: None,
+            hasura_auth_hook_mode: None,
             openapi_server_proxy_uri: None,
             openapi_mode: OpenApiMode::FollowPrivileges,
+            openapi_root: false,
+            openapi_security_active: false,
             log_level: default_log_level(),
             log_format: LogFormat::Text,
             otel_db_statement: false,
@@ -351,6 +434,7 @@ impl Default for AppConfig {
             db_errors_verbatim: Vec::new(),
             db_error_status: BTreeMap::new(),
             rpc_unwrap: false,
+            outbound_deny_private: false,
         }
     }
 }
@@ -369,6 +453,19 @@ fn parse_bool(value: &str) -> Option<bool> {
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// `aud` as the JSON array it looks like, or `None` for one audience's name.
+/// Empty for an array that is not one of audiences.
+fn audience_list(aud: &str) -> Option<Vec<String>> {
+    if !aud.trim_start().starts_with('[') {
+        return None;
+    }
+    let list: Vec<String> = serde_json::from_str(aud).unwrap_or_default();
+    Some(match list.iter().any(String::is_empty) {
+        true => Vec::new(),
+        false => list,
+    })
 }
 
 /// Report a variable set to a value that cannot be used, and return the
@@ -513,6 +610,20 @@ fn upper_env_name(mut name: String) -> String {
 }
 
 impl AppConfig {
+    /// The audiences a token may be for, from [`jwt_aud`](Self::jwt_aud).
+    /// Empty when none is configured, and any will do.
+    pub fn jwt_audiences(&self) -> Vec<String> {
+        let Some(aud) = &self.jwt_aud else {
+            return Vec::new();
+        };
+        match audience_list(aud) {
+            Some(list) if !list.is_empty() => list,
+            // Not a list, or a broken one, which is refused when read from the
+            // environment. Taken as a name, no token is for it.
+            _ => vec![aud.clone()],
+        }
+    }
+
     /// Load configuration from environment variables.
     ///
     /// # Panics
@@ -565,6 +676,11 @@ impl AppConfig {
         }
         if let Ok(uri) = get("DATABASE_URL") {
             config.db_uri = uri;
+        }
+        if let Ok(uri) = get("PGRST_DB_DIRECT_URI") {
+            if !uri.trim().is_empty() {
+                config.db_direct_uri = Some(uri.trim().to_string());
+            }
         }
         if let Ok(schemas) = get("PGRST_DB_SCHEMAS") {
             config.db_schemas = schemas.split(',').map(|s| s.trim().to_string()).collect();
@@ -642,7 +758,57 @@ impl AppConfig {
             config.jwt_secret = Some(secret);
         }
         if let Ok(aud) = get("PGRST_JWT_AUD") {
+            if audience_list(&aud).is_some_and(|list| list.is_empty()) {
+                return Err(invalid(
+                    "PGRST_JWT_AUD",
+                    &aud,
+                    "an audience, or a JSON array of one or more, as in [\"a\", \"b\"]",
+                ));
+            }
             config.jwt_aud = Some(aud);
+        }
+        // Not PostgREST settings. Neither falls back to its default when it
+        // cannot be read: each decides which tokens are accepted, and the
+        // operator who set it is not getting what they asked for.
+        if let Ok(skew) = get("PGRST_JWT_ALLOWED_SKEW") {
+            if !skew.trim().is_empty() {
+                config.jwt_allowed_skew = Some(skew.trim().parse().map_err(|_| {
+                    invalid(
+                        "PGRST_JWT_ALLOWED_SKEW",
+                        &skew,
+                        "a non-negative integer number of seconds",
+                    )
+                })?);
+            }
+        }
+        if let Ok(types) = get("PGRST_JWT_TYP") {
+            if !types.trim().is_empty() {
+                config.jwt_token_types = types
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|typ| !typ.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if config.jwt_token_types.is_empty() {
+                    return Err(invalid(
+                        "PGRST_JWT_TYP",
+                        &types,
+                        "one or more token types separated by commas",
+                    ));
+                }
+            }
+        }
+        // Read as text and parsed when the server is built. Nothing about
+        // either is logged here: they hold a key.
+        if let Ok(secret) = get("HASURA_GRAPHQL_JWT_SECRET") {
+            if !secret.trim().is_empty() {
+                config.hasura_jwt_secret = Some(secret);
+            }
+        }
+        if let Ok(secrets) = get("HASURA_GRAPHQL_JWT_SECRETS") {
+            if !secrets.trim().is_empty() {
+                config.hasura_jwt_secrets = Some(secrets);
+            }
         }
         // Not a PostgREST setting. Empty is read as unset rather than as an
         // issuer nobody can name, which would refuse every token.
@@ -713,6 +879,23 @@ impl AppConfig {
             if let Ok(role) = get(var) {
                 if !role.is_empty() {
                     config.hasura_unauthorized_role = Some(role);
+                }
+            }
+        }
+        for var in ["HASURA_GRAPHQL_AUTH_HOOK", "PGRST_HASURA_AUTH_HOOK"] {
+            if let Ok(hook) = get(var) {
+                if !hook.is_empty() {
+                    config.hasura_auth_hook = Some(hook);
+                }
+            }
+        }
+        for var in [
+            "HASURA_GRAPHQL_AUTH_HOOK_MODE",
+            "PGRST_HASURA_AUTH_HOOK_MODE",
+        ] {
+            if let Ok(mode) = get(var) {
+                if !mode.is_empty() {
+                    config.hasura_auth_hook_mode = Some(mode);
                 }
             }
         }
@@ -794,6 +977,22 @@ impl AppConfig {
                 ),
             }
         }
+        if let Ok(v) = get("PGRST_OPENAPI_ROOT") {
+            config.openapi_root = env_bool("PGRST_OPENAPI_ROOT", &v)?;
+        }
+        if let (true, Some(uri)) = (config.openapi_root, &config.openapi_server_proxy_uri) {
+            // Kept all the same: the admin UI's document can use a path.
+            let absolute = uri.parse::<http::Uri>();
+            if !absolute.is_ok_and(|uri| uri.scheme().is_some()) {
+                tracing::warn!(
+                    "PGRST_OPENAPI_SERVER_PROXY_URI={uri:?} is not an absolute URL: the OpenAPI \
+                     document at the root names the address listened on instead"
+                );
+            }
+        }
+        if let Ok(v) = get("PGRST_OPENAPI_SECURITY_ACTIVE") {
+            config.openapi_security_active = env_bool("PGRST_OPENAPI_SECURITY_ACTIVE", &v)?;
+        }
 
         // `PGRST_ROLE_SETTINGS` is JSON rather than a per-role variable,
         // because a PostgreSQL role name may hold characters an environment
@@ -847,6 +1046,9 @@ impl AppConfig {
             }
         }
 
+        if let Ok(v) = get("PGRST_OUTBOUND_DENY_PRIVATE") {
+            config.outbound_deny_private = env_bool("PGRST_OUTBOUND_DENY_PRIVATE", &v)?;
+        }
         if let Ok(v) = get("PGRST_DB_ERRORS_VERBATIM") {
             config.db_errors_verbatim = parse_sqlstate_patterns(&v)
                 .ok_or_else(|| invalid("PGRST_DB_ERRORS_VERBATIM", &v, EXPECTED_SQLSTATES))?;
@@ -1531,6 +1733,38 @@ mod tests {
     }
 
     #[test]
+    fn the_direct_uri_is_read_and_an_empty_one_is_unset() {
+        let read = |vars: &[(&str, &str)]| {
+            AppConfig::try_from_vars(vars.iter().copied())
+                .unwrap()
+                .db_direct_uri
+        };
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[("PGRST_DB_DIRECT_URI", "  ")]), None);
+        assert_eq!(
+            read(&[("PGRST_DB_DIRECT_URI", " postgres://db/app ")]).as_deref(),
+            Some("postgres://db/app")
+        );
+        // Neither of the main ones stands in for it.
+        assert_eq!(read(&[("DATABASE_URL", "postgres://db/app")]), None);
+    }
+
+    /// A value nobody can read must not be taken for "allow".
+    #[test]
+    fn private_addresses_are_allowed_unless_refused() {
+        let read = |vars: &[(&str, &str)]| {
+            AppConfig::try_from_vars(vars.iter().copied()).map(|c| c.outbound_deny_private)
+        };
+        assert!(!read(&[]).unwrap());
+        assert!(!read(&[("PGRST_OUTBOUND_DENY_PRIVATE", "false")]).unwrap());
+        assert!(read(&[("PGRST_OUTBOUND_DENY_PRIVATE", "true")]).unwrap());
+        for bad in ["deny", ""] {
+            let error = read(&[("PGRST_OUTBOUND_DENY_PRIVATE", bad)]).unwrap_err();
+            assert_eq!(error.variable, "PGRST_OUTBOUND_DENY_PRIVATE");
+        }
+    }
+
+    #[test]
     fn test_default_schema() {
         let mut config = AppConfig::default();
         assert_eq!(config.default_schema(), "public");
@@ -1714,6 +1948,57 @@ mod tests {
     }
 
     #[test]
+    fn several_audiences_are_a_json_array_and_a_name_is_itself() {
+        let read = |aud: &str| {
+            AppConfig::try_from_vars([("PGRST_JWT_AUD", aud)]).map(|c| c.jwt_audiences())
+        };
+        assert_eq!(read(r#"["a", "b"]"#).unwrap(), ["a", "b"]);
+        assert_eq!(read("a, b").unwrap(), ["a, b"]);
+        assert_eq!(read("https://a.example").unwrap(), ["https://a.example"]);
+        assert!(AppConfig::default().jwt_audiences().is_empty());
+        for broken in ["[]", "[", r#"["a", 1]"#, r#"[""]"#, "[a]"] {
+            assert_eq!(read(broken).unwrap_err().variable, "PGRST_JWT_AUD");
+            // One that did not come from the environment admits no audience,
+            // rather than any.
+            let config = AppConfig {
+                jwt_aud: Some(broken.into()),
+                ..AppConfig::default()
+            };
+            assert_eq!(config.jwt_audiences(), [broken]);
+        }
+    }
+
+    #[test]
+    fn the_skew_and_token_types_are_read_or_refused() {
+        let read = |name: &str, value: &str| AppConfig::try_from_vars([(name, value)]);
+        let skew = |value: &str| read("PGRST_JWT_ALLOWED_SKEW", value);
+        assert_eq!(skew("0").unwrap().jwt_allowed_skew, Some(0));
+        assert_eq!(skew(" 60 ").unwrap().jwt_allowed_skew, Some(60));
+        assert_eq!(skew("").unwrap().jwt_allowed_skew, None);
+        for bad in ["-1", "1.5", "1m"] {
+            assert!(skew(bad).is_err(), "{bad}");
+        }
+        let types = |value: &str| read("PGRST_JWT_TYP", value);
+        assert_eq!(
+            types("at+jwt, JWT").unwrap().jwt_token_types,
+            ["at+jwt", "JWT"]
+        );
+        assert!(types(" ").unwrap().jwt_token_types.is_empty());
+        assert!(types(",").is_err());
+    }
+
+    #[test]
+    fn hasuras_jwt_secrets_are_kept_as_written_and_an_empty_one_is_unset() {
+        let config = AppConfig::try_from_vars([
+            ("HASURA_GRAPHQL_JWT_SECRET", "{}"),
+            ("HASURA_GRAPHQL_JWT_SECRETS", " "),
+        ])
+        .unwrap();
+        assert_eq!(config.hasura_jwt_secret.as_deref(), Some("{}"));
+        assert_eq!(config.hasura_jwt_secrets, None);
+    }
+
+    #[test]
     fn the_jwks_url_and_its_refresh_interval_are_read() {
         let read = |vars: &[(&str, &str)]| AppConfig::try_from_vars(vars.to_vec()).unwrap();
         let config = read(&[
@@ -1871,6 +2156,8 @@ mod tests {
             ("PGRST_ADMIN_SERVER_PORT", "3001"),
             ("PGRST_OPENAPI_SERVER_PROXY_URI", "https://api.example.com"),
             ("PGRST_OPENAPI_MODE", "ignore-privileges"),
+            ("PGRST_OPENAPI_ROOT", "true"),
+            ("PGRST_OPENAPI_SECURITY_ACTIVE", "true"),
         ]);
 
         assert!(!config.db_prepared_statements);
@@ -1889,6 +2176,8 @@ mod tests {
             Some("https://api.example.com")
         );
         assert_eq!(config.openapi_mode, OpenApiMode::IgnorePrivileges);
+        assert!(config.openapi_root);
+        assert!(config.openapi_security_active);
     }
 
     #[test]

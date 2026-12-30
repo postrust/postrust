@@ -10,6 +10,7 @@
 //! about what it saves. The token is already in memory for the length of the
 //! request either way.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -17,7 +18,9 @@ use std::sync::Mutex;
 // `SystemTime::now()` panic, the JavaScript host's clock.
 use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::{extract_bearer_token, validate_token, AuthResult, JwtConfig, JwtError};
+use crate::jwt::validate;
+use crate::request::{anonymous, select, Selected};
+use crate::{header_alone, AuthFailure, AuthResult, JwtConfig, JwtError};
 
 /// How many validated tokens to hold before making room.
 ///
@@ -150,26 +153,51 @@ impl JwtCache {
         auth_header: Option<&str>,
         config: &JwtConfig,
     ) -> (Result<AuthResult, JwtError>, CacheOutcome) {
-        let Some(header) = auth_header else {
-            return (crate::authenticate(None, config), CacheOutcome::Bypassed);
-        };
-        let token = match extract_bearer_token(header) {
-            Ok(token) => token,
+        let (result, outcome) =
+            self.authenticate_request_with_outcome(&header_alone(&auth_header), config);
+        (result.map_err(JwtError::from), outcome)
+    }
+
+    /// [`crate::authenticate_request`], consulting the cache, and saying
+    /// whether it answered.
+    pub fn authenticate_request_with_outcome(
+        &self,
+        headers: &[(&str, &[u8])],
+        config: &JwtConfig,
+    ) -> (Result<AuthResult, AuthFailure>, CacheOutcome) {
+        let selected = match select(headers, config) {
+            Ok(Some(selected)) => selected,
+            Ok(None) => return (anonymous(config), CacheOutcome::Bypassed),
             Err(e) => return (Err(e), CacheOutcome::Bypassed),
+        };
+        // One of several configurations verified it, and the answer is that
+        // one's: another reads the same token's claims elsewhere, or would
+        // refuse it. So which it was is part of the key.
+        let key = match config.alternatives.is_empty() {
+            true => Cow::Borrowed(selected.token),
+            false => Cow::Owned(format!("{} {}", selected.index, selected.token)),
         };
 
         // Read before the token is verified, and checked again when the entry
         // is written: a set replaced in between was not the one it was
         // verified against.
-        let generation = config.keys.as_ref().map_or(0, crate::JwtKeys::generation);
+        // Of every configuration, since the cache holds tokens of each:
+        // generations are numbered across key sets, so replacing any set
+        // makes this larger.
+        let generation = config
+            .all()
+            .filter_map(|config| config.keys.as_ref())
+            .map(crate::JwtKeys::generation)
+            .max()
+            .unwrap_or(0);
 
-        if let Some(hit) = self.get_under(token, generation) {
+        if let Some(hit) = self.get_under(&key, generation) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return (Ok(hit), CacheOutcome::Hit);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         (
-            self.verify_and_store(token, config, generation),
+            self.verify_and_store(&key, &selected, generation),
             CacheOutcome::Miss,
         )
     }
@@ -178,15 +206,16 @@ impl JwtCache {
     /// it may be, unless the keys have moved on from `generation` meanwhile.
     fn verify_and_store(
         &self,
-        token: &str,
-        config: &JwtConfig,
+        key: &str,
+        selected: &Selected<'_>,
         generation: u64,
-    ) -> Result<AuthResult, JwtError> {
-        let result = validate_token(token, config)?;
+    ) -> Result<AuthResult, AuthFailure> {
+        let result = validate(selected.token, selected.config)?;
 
         // Never hold an entry past the token's own expiry: doing so would keep
         // answering with a token the issuer has already ended. `exp` bounds the
-        // lifetime, it does not extend it.
+        // lifetime, it does not extend it. A token past it and still within
+        // `JwtConfig::allowed_skew` is verified each time.
         let ttl = match remaining_lifetime(&result) {
             // No `exp` at all. Such a token does not expire, so the configured
             // maximum is the only bound there is.
@@ -200,7 +229,7 @@ impl JwtCache {
             Expiry::Unreadable => return Ok(result),
         };
 
-        self.insert_under(token.to_string(), result.clone(), ttl, generation);
+        self.insert_under(key.to_string(), result.clone(), ttl, generation);
         Ok(result)
     }
 

@@ -10,15 +10,12 @@
 //!     postrust-proxy path/to/config.toml
 //!     POSTRUST_PROXY_CONFIG=path/to/config.toml postrust-proxy
 //!
-//! `DATABASE_URL` is optional. The health checker holds a `PgPool` but only
-//! touches it from its background task, which this binary does not start, so a
-//! lazily-connected pool to a database that does not exist is fine for
-//! file-configured runs. `HealthChecker::is_healthy` treats an unknown backend
-//! as healthy, so backends are used as configured.
+//! `DATABASE_URL` is optional.
 //!
-//! When `DATABASE_URL` *is* set and `server.database_config` is left at its
-//! default of true, the routes and upstreams in the database are loaded and
-//! added to whatever the file declared. The trigger is the variable rather
+//! When it *is* set and `server.database_config` is left at its default of
+//! true, the routes and upstreams in the database, tenants' included, are
+//! added to whatever the file declared, and reloaded when they change (see
+//! [`postrust_proxy::reload`]). The trigger is the variable rather
 //! than the flag alone: `database_config` defaults to true, so keying off it
 //! by itself would make every file-configured proxy -- the conformance
 //! harnesses included -- try to reach a database that is not there.
@@ -26,9 +23,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use postrust_proxy::config::{load_from_database, load_from_file, ProxyConfig};
+use postrust_proxy::config::{load_from_file, ProxyConfig};
 use postrust_proxy::health::HealthChecker;
 use postrust_proxy::ratelimit::RateLimiter;
+use postrust_proxy::reload::DatabaseReloader;
 use postrust_proxy::vendored::ProxyService;
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::RwLock;
@@ -72,17 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "acme")]
     let cancel_for_acme = cancel.clone();
 
-    let mut config = config;
-    if config.server.database_config && database_url.is_some() {
-        let (routes, upstreams) = load_from_database(&pool).await?;
-        tracing::info!(
-            routes = routes.len(),
-            upstreams = upstreams.len(),
-            "loaded configuration from the database"
-        );
-        merge_from_database(&mut config, routes, upstreams)?;
-    }
-    let config = config;
+    config.validate()?;
 
     // Whether to serve HTTPS at all, decided before anything is built for it.
     //
@@ -144,11 +132,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
     let health_checker = Arc::new(HealthChecker::new());
     let service = Arc::new(ProxyService::new(
-        Arc::new(RwLock::new(config)),
+        Arc::new(RwLock::new(config.clone())),
         health_checker,
         rate_limiter,
     ));
-    service.load_config().await;
+    let from_database = config.server.database_config && database_url.is_some();
+    if from_database {
+        let reloader = Arc::new(DatabaseReloader::new(pool.clone(), service.clone(), config));
+        reloader.load().await?;
+        tokio::spawn(reloader.run(cancel.clone()));
+    } else {
+        service.load_config().await;
+    }
 
     {
         let cancel = cancel.clone();
@@ -344,39 +339,6 @@ fn spawn_certificate_refresh(
             }
         }
     });
-}
-
-/// Add database-held routes and upstreams to a file-bootstrapped config.
-///
-/// Names have to stay unique across both sources. `Upstream::resolved_id`
-/// derives a UUID from the name when there is no id, and the routing tables are
-/// keyed by it -- so two upstreams sharing a name would collide there, and one
-/// would silently take the other's traffic. Refusing to start is the right
-/// answer to a configuration that cannot be represented.
-fn merge_from_database(
-    config: &mut ProxyConfig,
-    routes: Vec<postrust_proxy::config::Route>,
-    upstreams: Vec<postrust_proxy::config::Upstream>,
-) -> Result<(), String> {
-    for upstream in &upstreams {
-        if config.upstreams.iter().any(|u| u.name == upstream.name) {
-            return Err(format!(
-                "upstream {:?} is declared in both the config file and the database",
-                upstream.name
-            ));
-        }
-    }
-    for route in &routes {
-        if config.routes.iter().any(|r| r.name == route.name) {
-            return Err(format!(
-                "route {:?} is declared in both the config file and the database",
-                route.name
-            ));
-        }
-    }
-    config.upstreams.extend(upstreams);
-    config.routes.extend(routes);
-    Ok(())
 }
 
 #[cfg(test)]

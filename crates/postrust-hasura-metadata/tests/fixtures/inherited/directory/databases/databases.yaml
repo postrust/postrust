@@ -1,0 +1,19 @@
+- name: default
+  kind: postgres
+  tables:
+    - table:
+        name: article
+        schema: public
+      select_permissions:
+        - role: user
+          permission:
+            columns: [id, title]
+            filter:
+              author_id:
+                _eq: X-Hasura-User-Id
+        - role: editor
+          permission:
+            columns: [id, title]
+            filter:
+              editor_id:
+                _eq: X-Hasura-User-Id

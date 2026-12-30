@@ -110,11 +110,28 @@ pub enum SecretOutcome {
 /// itself rather than one of its attributes, and is reported separately. The
 /// backend-only flag is a request about which fields exist, not a fact about
 /// the caller.
+///
+/// `_` is read as `-`: a session variable is kept under the one spelling, so
+/// `admin_secret` would otherwise arrive as the name this refuses.
 fn reserved(name: &str) -> bool {
     matches!(
-        name,
+        name.replace('_', "-").as_str(),
         "admin-secret" | "access-key" | "role" | "use-backend-only-permissions"
     )
+}
+
+#[cfg(test)]
+mod reserved_tests {
+    #[test]
+    fn a_reserved_name_spelled_with_underscores_is_still_reserved() {
+        let session = super::session_from_headers(&[
+            ("X-Hasura-Admin_Secret", "guess"),
+            ("x-hasura-use_backend_only_permissions", "true"),
+            ("x-hasura-org_id", "7"),
+        ]);
+        assert_eq!(session.len(), 1, "{session:?}");
+        assert_eq!(session["org_id"], "7");
+    }
 }
 
 /// Reduce `x-hasura-*` headers to session variables.
@@ -253,7 +270,7 @@ pub fn unreadable_boolean_header<'a>(headers: &[(&'a str, &'a str)]) -> Option<S
 pub const ROLE_NOT_ALLOWED: &str = "Your requested role is not in allowed roles";
 
 /// Where Hasura puts its claims in a token unless it is told otherwise.
-const NAMESPACE: &str = "https://hasura.io/jwt/claims";
+pub const NAMESPACE: &str = "https://hasura.io/jwt/claims";
 
 /// One claim, from under the namespace if it is there and from the top level
 /// otherwise. Hasura mints the namespaced spelling and accepts both, so both
@@ -313,6 +330,16 @@ pub fn allowed_roles(claims: &HashMap<String, serde_json::Value>) -> Vec<String>
     }
 }
 
+/// What is wrong with a token's `x-hasura-allowed-roles`, in Hasura's words,
+/// where it has the claim and it is not a list of role names -- a string that
+/// holds one as JSON, which Hasura does not read either, included.
+///
+/// Such a claim allows nothing ([`allowed_roles`]). This is for telling a
+/// caller refused over it what to fix.
+pub fn malformed_allowed_roles(claims: &HashMap<String, serde_json::Value>) -> Option<String> {
+    crate::hasura_jwt::allowed_roles(claim(claims, "x-hasura-allowed-roles")?).err()
+}
+
 /// Who a verified token's bearer speaks as.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenRole {
@@ -359,9 +386,14 @@ pub fn role_for_token(
 ///
 /// Hasura puts them under the namespace by default and allows them at the top
 /// level; both spellings are read, and the prefix is dropped so a policy names
-/// `hasura.user_id` rather than `hasura.x-hasura-user-id`. `x-hasura-role` is
-/// left out: the role is what the token was authenticated as, and re-reading
-/// it here would let a claim override that decision.
+/// `hasura.user_id` rather than `hasura.x-hasura-user-id`. Where both say the
+/// same name, the namespace wins, as it does for the role: an identity
+/// provider often lets a user write top-level claims and guards the namespace.
+///
+/// What is left out is what describes the authentication rather than the
+/// caller: `x-hasura-role`, since the role is what the token was authenticated
+/// as and re-reading it would let a claim override that decision; the lists
+/// that role was settled from; and the names no header may set either.
 pub fn session_from_claims(claims: &HashMap<String, serde_json::Value>) -> HashMap<String, String> {
     let mut session = HashMap::new();
 
@@ -370,7 +402,7 @@ pub fn session_from_claims(claims: &HashMap<String, serde_json::Value>) -> HashM
         let Some(name) = lowered.strip_prefix("x-hasura-") else {
             return;
         };
-        if name == "role" || name.is_empty() {
+        if name.is_empty() || reserved(name) || matches!(name, "default-role" | "allowed-roles") {
             return;
         }
         // A claim may be a string, a number or a list of ids; the setting is
@@ -380,9 +412,10 @@ pub fn session_from_claims(claims: &HashMap<String, serde_json::Value>) -> HashM
             serde_json::Value::String(text) => text.clone(),
             other => other.to_string(),
         };
-        session.insert(name.replace('-', "_"), rendered);
+        session.entry(name.replace('-', "_")).or_insert(rendered);
     };
 
+    // The namespace first, and the first value stays.
     if let Some(serde_json::Value::Object(namespaced)) = claims.get(NAMESPACE) {
         for (key, value) in namespaced {
             take(key, value);
@@ -703,6 +736,41 @@ mod tests {
             session.get("org_ids").map(String::as_str),
             Some("[\"1\",\"2\"]")
         );
+    }
+
+    /// A2: a top-level claim, which an identity provider may let a user write,
+    /// does not replace the one in the namespace.
+    #[test]
+    fn a_session_variable_in_the_namespace_wins_over_the_top_level() {
+        let token = claims(serde_json::json!({
+            "X-Hasura-User-Id": "2",
+            "x-hasura-user-id": "2",
+            "x-hasura-org-id": "9",
+            "https://hasura.io/jwt/claims": {"X-Hasura-User-Id": "3"},
+        }));
+        let session = session_from_claims(&token);
+        assert_eq!(session.get("user_id").map(String::as_str), Some("3"));
+        // Said only at the top level, and still read.
+        assert_eq!(session.get("org_id").map(String::as_str), Some("9"));
+    }
+
+    #[test]
+    fn claims_about_the_authentication_are_not_session_variables() {
+        let names = [
+            "x-hasura-role",
+            "x-hasura-default-role",
+            "x-hasura-allowed-roles",
+            "x-hasura-admin-secret",
+            "x-hasura-access-key",
+            "x-hasura-use-backend-only-permissions",
+        ];
+        let map: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| (name.to_string(), serde_json::json!("x")))
+            .collect();
+        let namespaced = claims(serde_json::json!({ "https://hasura.io/jwt/claims": map }));
+        assert!(session_from_claims(&namespaced).is_empty());
+        assert!(session_from_claims(&claims(map.into())).is_empty());
     }
 
     #[test]

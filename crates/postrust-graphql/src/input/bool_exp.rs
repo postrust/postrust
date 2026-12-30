@@ -58,6 +58,18 @@ const TEXT: &[&str] = &[
 /// Containment and key tests, for `json` and `jsonb` columns only.
 const JSON: &[&str] = &["_contains", "_contained_in"];
 
+/// Comparisons an array column takes, each against another array.
+const ARRAY: &[&str] = &[
+    "_contained_in",
+    "_contains",
+    "_eq",
+    "_gt",
+    "_gte",
+    "_lt",
+    "_lte",
+    "_neq",
+];
+
 /// Tree comparisons, for `ltree` columns.
 ///
 /// A label path is compared by where it sits in the tree rather than by
@@ -309,17 +321,49 @@ fn comparison_input(scalar: &str) -> InputObject {
     input
 }
 
-/// The scalar a column is compared against.
+/// The name of the comparison input for an array of a scalar.
+pub fn array_comparison_type_name(scalar: &str) -> String {
+    format!("{}_array_comparison_exp", scalar)
+}
+
+/// Build the comparison input for an array column of one scalar type.
 ///
-/// An array column is compared against its element type: `_contains` on a
-/// `text[]` takes text, not a list of lists. Everything else compares as
-/// itself, including the types that carry their own PostgreSQL name -- a
-/// `geometry` column takes a `geometry`, and a client that declares
-/// `$area: geometry!` is naming the type this produces.
-fn scalar_for(graphql_type: &GraphQLType) -> String {
+/// An array is compared with an array: `tags: {_contains: ["red"]}` keeps the
+/// rows whose tags include it, `_eq` the rows whose tags are exactly those, in
+/// that order, and `_in` takes a list of arrays. The fields and their types
+/// are Hasura's `String_array_comparison_exp`.
+///
+/// An array column used to be given its element's comparisons, which could
+/// say none of this: `_contains` was not there, and `_eq` took one element
+/// where PostgreSQL compares with an array.
+fn array_comparison_input(scalar: &str) -> InputObject {
+    let mut input = InputObject::new(array_comparison_type_name(scalar)).description(format!(
+        "Comparisons against an array of {}. All fields are combined with AND.",
+        scalar
+    ));
+    let array = || TypeRef::List(Box::new(TypeRef::named_nn(scalar)));
+    for op in ARRAY {
+        input = input.field(InputValue::new(*op, array()));
+    }
+    for op in LIST_VALUED {
+        input = input.field(InputValue::new(
+            *op,
+            TypeRef::List(Box::new(TypeRef::NonNull(Box::new(array())))),
+        ));
+    }
+    input.field(InputValue::new("_is_null", TypeRef::named("Boolean")))
+}
+
+/// The scalar a column is compared against, and whether as an array of it.
+///
+/// An array column is compared against an array of its element type.
+/// Everything else compares as itself, including the types that carry their
+/// own PostgreSQL name -- a `geometry` column takes a `geometry`, and a client
+/// that declares `$area: geometry!` is naming the type this produces.
+fn scalar_for(graphql_type: &GraphQLType) -> (String, bool) {
     match graphql_type {
-        GraphQLType::List(inner) => scalar_for(inner),
-        other => other.to_string(),
+        GraphQLType::List(inner) => (scalar_for(inner).0, true),
+        other => (other.to_string(), false),
     }
 }
 
@@ -344,6 +388,8 @@ pub fn build_inputs(
     relationship_fields: &HashMap<String, Vec<RelationshipField>>,
 ) -> (Vec<InputObject>, HashSet<String>) {
     let mut scalars: HashSet<String> = HashSet::new();
+    // The scalars some column is an array of.
+    let mut arrays: HashSet<String> = HashSet::new();
     let mut inputs = Vec::new();
 
     for (type_name, object) in object_types {
@@ -371,11 +417,17 @@ pub fn build_inputs(
             if !taken.insert(field.name.clone()) {
                 continue;
             }
-            let scalar = scalar_for(&field.graphql_type);
+            let (scalar, array) = scalar_for(&field.graphql_type);
             input = input.field(InputValue::new(
                 &field.name,
-                TypeRef::named(comparison_type_name(&scalar)),
+                TypeRef::named(match array {
+                    true => array_comparison_type_name(&scalar),
+                    false => comparison_type_name(&scalar),
+                }),
             ));
+            if array {
+                arrays.insert(scalar.clone());
+            }
             scalars.insert(scalar);
         }
 
@@ -412,9 +464,14 @@ pub fn build_inputs(
         // {articles_aggregate: {count: {predicate: {_gt: 2}}}}` keeps the
         // authors with more than two articles, which no filter on one article
         // can express. Only a relationship to many -- there is nothing to
-        // aggregate over one row.
+        // aggregate over one row. And only where the role may aggregate the
+        // related rows: `_eq: 4` answered yes or no is a count, one question
+        // at a time.
         for relationship in relationship_fields.get(type_name).into_iter().flatten() {
-            if !relationship.is_list || uncallable_from_a_filter(relationship) {
+            if !relationship.is_list
+                || !relationship.aggregates
+                || uncallable_from_a_filter(relationship)
+            {
                 continue;
             }
             let name = format!("{}_aggregate", relationship.name);
@@ -469,6 +526,7 @@ pub fn build_inputs(
     }
 
     let mut comparisons: Vec<InputObject> = scalars.iter().map(|s| comparison_input(s)).collect();
+    comparisons.extend(arrays.iter().map(|s| array_comparison_input(s)));
 
     // The comparisons that take more than one value need an input of their
     // own. Registered only where a column of that shape exists, so a schema
@@ -563,14 +621,18 @@ mod tests {
     }
 
     #[test]
-    fn an_array_column_is_compared_against_its_element_type() {
+    fn an_array_column_is_compared_against_an_array_of_its_element_type() {
         let list = GraphQLType::List(Box::new(GraphQLType::String));
-        assert_eq!(scalar_for(&list), "String");
+        assert_eq!(scalar_for(&list), ("String".to_string(), true));
+        assert_eq!(
+            array_comparison_type_name("String"),
+            "String_array_comparison_exp"
+        );
     }
 
     #[test]
     fn a_type_with_its_own_name_compares_as_itself() {
         let custom = GraphQLType::Custom("geography".to_string());
-        assert_eq!(scalar_for(&custom), "geography");
+        assert_eq!(scalar_for(&custom), ("geography".to_string(), false));
     }
 }

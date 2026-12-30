@@ -1,0 +1,747 @@
+{
+ "resource_version": 37,
+ "metadata": {
+  "version": 3,
+  "sources": [
+   {
+    "name": "default",
+    "kind": "postgres",
+    "tables": [
+     {
+      "table": {
+       "name": "customers",
+       "schema": "public"
+      },
+      "remote_relationships": [
+       {
+        "definition": {
+         "to_remote_schema": {
+          "lhs_fields": [
+           "id",
+           "org"
+          ],
+          "remote_field": {
+           "search": {
+            "arguments": {
+             "org": "fixed",
+             "where": {
+              "org": "$org"
+             }
+            }
+           }
+          },
+          "remote_schema": "users"
+         }
+        },
+        "name": "similar"
+       }
+      ],
+      "select_permissions": [
+       {
+        "role": "user",
+        "permission": {
+         "columns": "*",
+         "filter": {}
+        }
+       }
+      ]
+     },
+     {
+      "table": {
+       "name": "orders",
+       "schema": "public"
+      },
+      "object_relationships": [
+       {
+        "name": "customer",
+        "using": {
+         "foreign_key_constraint_on": "customer_id"
+        }
+       }
+      ],
+      "remote_relationships": [
+       {
+        "definition": {
+         "hasura_fields": [
+          "customer_id"
+         ],
+         "remote_field": {
+          "user": {
+           "arguments": {
+            "id": "$customer_id"
+           }
+          }
+         },
+         "remote_schema": "users"
+        },
+        "name": "buyer"
+       },
+       {
+        "definition": {
+         "to_remote_schema": {
+          "lhs_fields": [
+           "id"
+          ],
+          "remote_field": {
+           "shipment": {
+            "arguments": {
+             "id": "$id"
+            }
+           }
+          },
+          "remote_schema": "ships"
+         }
+        },
+        "name": "shipment"
+       }
+      ],
+      "select_permissions": [
+       {
+        "role": "auditor",
+        "permission": {
+         "columns": [
+          "id"
+         ],
+         "filter": {}
+        }
+       },
+       {
+        "role": "user",
+        "permission": {
+         "columns": "*",
+         "filter": {},
+         "allow_aggregations": true
+        }
+       }
+      ],
+      "event_triggers": [
+       {
+        "name": "order_all",
+        "definition": {
+         "delete": {
+          "columns": "*"
+         },
+         "enable_manual": true,
+         "insert": {
+          "columns": "*"
+         },
+         "update": {
+          "columns": [
+           "total",
+           "note"
+          ],
+          "payload": "*"
+         }
+        },
+        "retry_conf": {
+         "interval_sec": 3,
+         "num_retries": 2,
+         "timeout_sec": 7
+        },
+        "webhook_from_env": "HOOK_URL",
+        "headers": [
+         {
+          "name": "x-static",
+          "value": "v"
+         },
+         {
+          "name": "x-env",
+          "value_from_env": "ENV_TOKEN"
+         }
+        ]
+       },
+       {
+        "name": "order_ins_part",
+        "definition": {
+         "enable_manual": false,
+         "insert": {
+          "columns": [
+           "id"
+          ]
+         }
+        },
+        "retry_conf": {
+         "interval_sec": 10,
+         "num_retries": 0,
+         "timeout_sec": 60
+        },
+        "webhook": "{{STUB_URL}}/hook/ip"
+       },
+       {
+        "name": "order_new",
+        "definition": {
+         "enable_manual": false,
+         "insert": {
+          "columns": "*"
+         }
+        },
+        "retry_conf": {
+         "interval_sec": 10,
+         "num_retries": 0,
+         "timeout_sec": 60
+        },
+        "webhook": "{{STUB_URL}}/hook/new"
+       },
+       {
+        "name": "order_part",
+        "definition": {
+         "enable_manual": false,
+         "update": {
+          "columns": [
+           "total"
+          ],
+          "payload": [
+           "id",
+           "total"
+          ]
+         }
+        },
+        "retry_conf": {
+         "interval_sec": 10,
+         "num_retries": 0,
+         "timeout_sec": 60
+        },
+        "webhook": "{{STUB_URL}}/hook/part"
+       },
+       {
+        "name": "order_shape",
+        "definition": {
+         "delete": {
+          "columns": "*"
+         },
+         "enable_manual": false
+        },
+        "retry_conf": {
+         "interval_sec": 10,
+         "num_retries": 0,
+         "timeout_sec": 60
+        },
+        "webhook": "{{STUB_URL}}/hook/shape",
+        "request_transform": {
+         "body": {
+          "action": "transform",
+          "template": "{\"id\": {{$body.event.data.old.id}}}"
+         },
+         "template_engine": "Kriti",
+         "version": 2
+        }
+       }
+      ]
+     }
+    ],
+    "configuration": {
+     "connection_info": {
+      "database_url": {
+       "from_env": "PG_DATABASE_URL"
+      },
+      "isolation_level": "read-committed",
+      "pool_settings": {
+       "connection_lifetime": 600,
+       "max_connections": 5
+      },
+      "use_prepared_statements": false
+     }
+    }
+   }
+  ],
+  "remote_schemas": [
+   {
+    "name": "ships",
+    "definition": {
+     "url_from_env": "SHIPS_URL",
+     "headers": [
+      {
+       "name": "x-static",
+       "value": "static-value"
+      },
+      {
+       "name": "x-env",
+       "value_from_env": "ENV_TOKEN"
+      },
+      {
+       "name": "x-tpl",
+       "value": "pre {{ENV_TOKEN}}"
+      }
+     ],
+     "forward_client_headers": true
+    },
+    "permissions": [
+     {
+      "role": "user",
+      "definition": {
+       "schema": "type Query { shipment(id: Int!): Shipment\n  shipments: [Shipment!]!\n}\n\ntype Shipment { carrier: String\n  customer_id: ID\n  id: Int!\n  order_id: Int\n}"
+      },
+      "comment": "pc"
+     }
+    ],
+    "remote_relationships": [
+     {
+      "relationships": [
+       {
+        "definition": {
+         "to_source": {
+          "field_mapping": {
+           "order_id": "id"
+          },
+          "relationship_type": "object",
+          "source": "default",
+          "table": {
+           "name": "orders",
+           "schema": "public"
+          }
+         }
+        },
+        "name": "order"
+       },
+       {
+        "definition": {
+         "to_remote_schema": {
+          "lhs_fields": [
+           "customer_id"
+          ],
+          "remote_field": {
+           "user": {
+            "arguments": {
+             "id": "$customer_id"
+            }
+           }
+          },
+          "remote_schema": "users"
+         }
+        },
+        "name": "receiver"
+       }
+      ],
+      "type_name": "Shipment"
+     }
+    ]
+   },
+   {
+    "name": "users",
+    "definition": {
+     "url": "{{STUB_URL}}/graphql/users",
+     "timeout_seconds": 25,
+     "customization": {
+      "root_fields_namespace": "people",
+      "type_names": {
+       "mapping": {},
+       "prefix": "U_",
+       "suffix": "_t"
+      }
+     }
+    },
+    "comment": "people",
+    "permissions": [
+     {
+      "role": "user",
+      "definition": {
+       "schema": "schema  { query: Query mutation: Mutation }\n\ntype Mutation { rename(id: ID!, name: String! @preset(value: \"x-hasura-user-id\",static: true)): User\n}\n\ntype Query { user(id: ID! @preset(value: \"x-hasura-user-id\")): User\n  users(limit: Int, status: Status): [User!]!\n  whoami(role: String @preset(value: \"x-hasura-role\"), tag: String @preset(value: \"fixed\"), level: Int @preset(value: 3)): String\n}\n\ntype User { boss_id: ID\n  id: ID!\n  name: String\n  status: Status\n}\n\nenum Status {ACTIVE \n  INACTIVE \n}"
+      }
+     }
+    ],
+    "remote_relationships": [
+     {
+      "relationships": [
+       {
+        "definition": {
+         "to_source": {
+          "field_mapping": {
+           "num": "customer_id"
+          },
+          "relationship_type": "array",
+          "source": "default",
+          "table": {
+           "name": "orders",
+           "schema": "public"
+          }
+         }
+        },
+        "name": "orders"
+       }
+      ],
+      "type_name": "User"
+     }
+    ]
+   }
+  ],
+  "actions": [
+   {
+    "name": "fails",
+    "definition": {
+     "handler": "{{STUB_URL}}/action/fail",
+     "output_type": "Stats",
+     "ignored_client_headers": [
+      "Content-Length",
+      "Content-MD5",
+      "User-Agent",
+      "Host",
+      "Origin",
+      "Referer",
+      "Accept",
+      "Accept-Encoding",
+      "Accept-Language",
+      "Accept-Datetime",
+      "Cache-Control",
+      "Connection",
+      "DNT",
+      "Content-Type"
+     ],
+     "type": "query"
+    },
+    "permissions": [
+     {
+      "role": "user"
+     }
+    ]
+   },
+   {
+    "name": "later",
+    "definition": {
+     "handler": "{{STUB_URL}}/action/later",
+     "output_type": "Placed",
+     "forward_client_headers": true,
+     "ignored_client_headers": [
+      "Content-Length",
+      "Content-MD5",
+      "User-Agent",
+      "Host",
+      "Origin",
+      "Referer",
+      "Accept",
+      "Accept-Encoding",
+      "Accept-Language",
+      "Accept-Datetime",
+      "Cache-Control",
+      "Connection",
+      "DNT",
+      "Content-Type"
+     ],
+     "arguments": [
+      {
+       "name": "n",
+       "type": "Int!"
+      }
+     ],
+     "type": "mutation",
+     "kind": "asynchronous"
+    },
+    "permissions": [
+     {
+      "role": "user"
+     }
+    ]
+   },
+   {
+    "name": "place",
+    "definition": {
+     "handler": "{{STUB_URL}}/action/place?q=1",
+     "output_type": "Placed!",
+     "forward_client_headers": true,
+     "ignored_client_headers": [
+      "x-secret",
+      "user-agent"
+     ],
+     "headers": [
+      {
+       "name": "x-static",
+       "value": "s {{ENV_TOKEN}}"
+      },
+      {
+       "name": "x-env",
+       "value_from_env": "ENV_TOKEN"
+      }
+     ],
+     "arguments": [
+      {
+       "name": "items",
+       "type": "[ItemInput!]!",
+       "description": "what"
+      },
+      {
+       "name": "speed",
+       "type": "Speed"
+      },
+      {
+       "name": "tip",
+       "type": "Money"
+      }
+     ],
+     "type": "mutation",
+     "kind": "synchronous",
+     "timeout": 12
+    },
+    "comment": "Place it",
+    "permissions": [
+     {
+      "role": "user",
+      "comment": "why"
+     }
+    ]
+   },
+   {
+    "name": "shaped",
+    "definition": {
+     "handler": "{{STUB_URL}}/action/shaped",
+     "output_type": "Placed",
+     "ignored_client_headers": [
+      "Content-Length",
+      "Content-MD5",
+      "User-Agent",
+      "Host",
+      "Origin",
+      "Referer",
+      "Accept",
+      "Accept-Encoding",
+      "Accept-Language",
+      "Accept-Datetime",
+      "Cache-Control",
+      "Connection",
+      "DNT",
+      "Content-Type"
+     ],
+     "arguments": [
+      {
+       "name": "n",
+       "type": "Int!"
+      }
+     ],
+     "request_transform": {
+      "body": {
+       "action": "transform",
+       "template": "{\"n\": {{$body.input.n}}}"
+      },
+      "method": "PUT",
+      "query_params": {
+       "as": "{{$session_variables['x-hasura-role']}}"
+      },
+      "request_headers": {
+       "add_headers": {
+        "x-added": "1"
+       },
+       "remove_headers": [
+        "x-gone"
+       ]
+      },
+      "template_engine": "Kriti",
+      "url": "{{$base_url}}/{{$body.input.n}}",
+      "version": 2
+     },
+     "response_transform": {
+      "body": {
+       "action": "transform",
+       "template": "{\"id\": {{$body.id}}, \"customer_id\": 2}"
+      },
+      "template_engine": "Kriti",
+      "version": 2
+     },
+     "type": "mutation",
+     "kind": "synchronous"
+    },
+    "permissions": [
+     {
+      "role": "user"
+     }
+    ]
+   },
+   {
+    "name": "stats",
+    "definition": {
+     "handler": "{{STUB_URL}}/action/stats",
+     "output_type": "Stats!",
+     "ignored_client_headers": [
+      "Content-Length",
+      "Content-MD5",
+      "User-Agent",
+      "Host",
+      "Origin",
+      "Referer",
+      "Accept",
+      "Accept-Encoding",
+      "Accept-Language",
+      "Accept-Datetime",
+      "Cache-Control",
+      "Connection",
+      "DNT",
+      "Content-Type"
+     ],
+     "arguments": [
+      {
+       "name": "day",
+       "type": "date"
+      }
+     ],
+     "type": "query"
+    },
+    "permissions": [
+     {
+      "role": "user"
+     },
+     {
+      "role": "auditor"
+     }
+    ]
+   }
+  ],
+  "custom_types": {
+   "input_objects": [
+    {
+     "name": "ItemInput",
+     "fields": [
+      {
+       "name": "sku",
+       "type": "String!",
+       "description": "code"
+      },
+      {
+       "name": "count",
+       "type": "Int"
+      },
+      {
+       "name": "speed",
+       "type": "Speed"
+      },
+      {
+       "name": "at",
+       "type": "timestamptz"
+      }
+     ],
+     "description": "an item"
+    }
+   ],
+   "objects": [
+    {
+     "name": "Placed",
+     "fields": [
+      {
+       "name": "id",
+       "type": "ID!",
+       "description": "its id"
+      },
+      {
+       "name": "customer_id",
+       "type": "Int!"
+      },
+      {
+       "name": "speed",
+       "type": "Speed"
+      },
+      {
+       "name": "total",
+       "type": "Money"
+      }
+     ],
+     "description": "an order",
+     "relationships": [
+      {
+       "field_mapping": {
+        "customer_id": "id"
+       },
+       "name": "customer",
+       "remote_table": {
+        "name": "customers",
+        "schema": "public"
+       },
+       "source": "default",
+       "type": "object"
+      },
+      {
+       "field_mapping": {
+        "customer_id": "customer_id"
+       },
+       "name": "orders",
+       "remote_table": {
+        "name": "orders",
+        "schema": "public"
+       },
+       "source": "default",
+       "type": "array"
+      }
+     ]
+    },
+    {
+     "name": "Stats",
+     "fields": [
+      {
+       "name": "count",
+       "type": "Int!"
+      },
+      {
+       "name": "label",
+       "type": "String"
+      }
+     ]
+    }
+   ],
+   "scalars": [
+    {
+     "name": "Money",
+     "description": "an amount"
+    }
+   ],
+   "enums": [
+    {
+     "name": "Speed",
+     "values": [
+      {
+       "description": "f",
+       "is_deprecated": null,
+       "value": "FAST"
+      },
+      {
+       "description": null,
+       "is_deprecated": true,
+       "value": "SLOW"
+      }
+     ],
+     "description": "how fast"
+    }
+   ]
+  },
+  "cron_triggers": [
+   {
+    "name": "plain_cron",
+    "webhook": "{{STUB_URL}}/hook/plain",
+    "schedule": "0 0 1 1 *",
+    "include_in_metadata": true
+   },
+   {
+    "name": "tick",
+    "webhook": "{{STUB_URL}}/hook/tick",
+    "schedule": "* * * * *",
+    "include_in_metadata": true,
+    "payload": {
+     "a": [
+      1,
+      null
+     ]
+    },
+    "retry_conf": {
+     "num_retries": 3,
+     "retry_interval_seconds": 4,
+     "timeout_seconds": 8,
+     "tolerance_seconds": 900
+    },
+    "headers": [
+     {
+      "name": "x-static",
+      "value": "v"
+     },
+     {
+      "name": "x-env",
+      "value_from_env": "ENV_TOKEN"
+     }
+    ],
+    "comment": "every minute"
+   }
+  ],
+  "inherited_roles": [
+   {
+    "role_name": "both",
+    "role_set": [
+     "auditor",
+     "user"
+    ]
+   }
+  ]
+ }
+}
