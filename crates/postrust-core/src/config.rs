@@ -12,6 +12,10 @@ const EXPECTED_DB_ERROR_STATUS: &str = "a comma-separated list of PATTERN:STATUS
      is a SQLSTATE (P0002) or a prefix ending in * (23*) and STATUS is an HTTP status from \
      400 to 599, such as P0002:404,23*:422";
 
+const EXPECTED_ROLE_MAP: &str = "a JSON object from a token's role to a database role, both \
+     non-empty strings and the database role not \"none\", such as \
+     {\"authenticated\":\"acme_authenticated\"}";
+
 /// An environment variable contains a value that cannot be used safely.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("invalid value for {variable}: {value:?}; expected {expected}")]
@@ -170,6 +174,17 @@ pub struct AppConfig {
     /// JWT claim that contains the role
     #[serde(default = "default_jwt_role_claim")]
     pub jwt_role_claim_key: String,
+
+    /// The database role each role a token names stands for
+    /// (`PGRST_JWT_ROLE_MAP`). Unset, a token's role is a database role by
+    /// that name. Set, a token naming a role that is not a key here is
+    /// refused.
+    ///
+    /// Only what a token names is looked up. [`db_anon_role`](Self::db_anon_role)
+    /// and the keys of [`role_settings`](Self::role_settings) are database
+    /// roles already.
+    #[serde(default, deserialize_with = "deserialize_role_map")]
+    pub jwt_role_map: Option<BTreeMap<String, String>>,
 
     /// Cache validated tokens, so a repeated token is not verified again.
     #[serde(default = "default_true")]
@@ -411,6 +426,7 @@ impl Default for AppConfig {
             hasura_jwt_secrets: None,
             jwt_iss: None,
             jwt_role_claim_key: default_jwt_role_claim(),
+            jwt_role_map: None,
             jwt_cache_enabled: true,
             jwt_cache_max_lifetime: default_jwt_cache_max(),
             jwt_jwks_url: None,
@@ -530,6 +546,32 @@ fn parse_db_error_status(value: &str) -> Option<BTreeMap<String, u16>> {
             Some((parse_sqlstate_pattern(pattern)?, status))
         })
         .collect()
+}
+
+/// Parse `PGRST_JWT_ROLE_MAP`.
+fn parse_role_map(value: &str) -> Option<BTreeMap<String, String>> {
+    serde_json::from_str(value).ok().filter(role_map_is_usable)
+}
+
+/// Whether every entry names two roles. `none` is not one: PostgreSQL reads
+/// it as "no role", which is the connection's own.
+fn role_map_is_usable(map: &BTreeMap<String, String>) -> bool {
+    map.iter()
+        .all(|(from, to)| !from.is_empty() && !matches!(to.as_str(), "" | "none"))
+}
+
+/// `jwt_role_map` as configuration spells it, checked as `PGRST_JWT_ROLE_MAP`
+/// is.
+fn deserialize_role_map<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    let map = Option::<BTreeMap<String, String>>::deserialize(deserializer)?;
+    if map.as_ref().is_some_and(|map| !role_map_is_usable(map)) {
+        return Err(serde::de::Error::custom(format!(
+            "invalid jwt_role_map: expected {EXPECTED_ROLE_MAP}"
+        )));
+    }
+    Ok(map)
 }
 
 /// `db_error_status` as configuration spells it: an object from SQLSTATE or
@@ -827,6 +869,16 @@ impl AppConfig {
         if let Ok(key) = get("PGRST_JWT_ROLE_CLAIM_KEY") {
             if !key.trim().is_empty() {
                 config.jwt_role_claim_key = key;
+            }
+        }
+        // Refused rather than ignored where it cannot be read: without it a
+        // token's role goes to the database as it is.
+        if let Ok(v) = get("PGRST_JWT_ROLE_MAP") {
+            if !v.trim().is_empty() {
+                config.jwt_role_map = Some(
+                    parse_role_map(&v)
+                        .ok_or_else(|| invalid("PGRST_JWT_ROLE_MAP", &v, EXPECTED_ROLE_MAP))?,
+                );
             }
         }
         if let Ok(v) = get("PGRST_JWT_CACHE_ENABLED") {
@@ -2364,6 +2416,56 @@ mod tests {
             "\"follow-privileges\""
         );
         assert_eq!(serde_json::to_string(&LogLevel::Warn).unwrap(), "\"warn\"");
+    }
+
+    #[test]
+    fn a_role_map_is_read_or_refused() {
+        let parse =
+            |v: &str| AppConfig::try_from_vars([("PGRST_JWT_ROLE_MAP", v)]).map(|c| c.jwt_role_map);
+        let map = |pairs: &[(&str, &str)]| {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(from, to)| (from.to_string(), to.to_string()))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        };
+
+        assert_eq!(AppConfig::default().jwt_role_map, None);
+        assert_eq!(parse("  ").unwrap(), None);
+        assert_eq!(
+            parse(r#"{"user": "acme_user", "editor": "acme_editor"}"#).unwrap(),
+            map(&[("user", "acme_user"), ("editor", "acme_editor")])
+        );
+        // A map of nothing is still a map: no token may name a role.
+        assert_eq!(parse("{}").unwrap(), map(&[]));
+
+        for bad in [
+            "user:acme_user",
+            r#"["user"]"#,
+            r#"{"user": 1}"#,
+            r#"{"user": null}"#,
+            r#"{"user": ""}"#,
+            r#"{"": "acme_user"}"#,
+            r#"{"user": "none"}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_role_map_in_a_file_is_checked_as_the_variable_is() {
+        let read = |map: serde_json::Value| {
+            let mut config = serde_json::to_value(AppConfig::default()).unwrap();
+            config["jwt_role_map"] = map;
+            serde_json::from_value::<AppConfig>(config).map(|c| c.jwt_role_map)
+        };
+        assert_eq!(read(serde_json::Value::Null).unwrap(), None);
+        assert_eq!(
+            read(serde_json::json!({"user": "acme_user"})).unwrap(),
+            Some([("user".to_string(), "acme_user".to_string())].into())
+        );
+        assert!(read(serde_json::json!({"user": "none"})).is_err());
     }
 
     #[test]

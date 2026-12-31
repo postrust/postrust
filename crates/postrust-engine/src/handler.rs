@@ -734,7 +734,9 @@ fn auth_failure(failure: postrust_auth::AuthFailure) -> postrust_core::Error {
     match failure {
         AuthFailure::Jwt(error) => jwt_error(error),
         AuthFailure::HasuraClaims(error) => postrust_core::Error::JwtClaim(error.message),
-        AuthFailure::TokenType => postrust_core::Error::JwtClaim(failure.to_string()),
+        AuthFailure::TokenType | AuthFailure::UnmappedRole => {
+            postrust_core::Error::JwtClaim(failure.to_string())
+        }
         other => postrust_core::Error::InvalidJwt(other.to_string()),
     }
 }

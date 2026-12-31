@@ -303,6 +303,50 @@ else it would find nothing in any token, and every caller would quietly be the
 anonymous role. A path that parses and finds nothing in a token is a token
 naming no role, as below.
 
+### Database roles by another name
+
+A token's role is taken as the name of a database role. `PGRST_JWT_ROLE_MAP`
+says which database role each stands for instead:
+
+```bash
+PGRST_JWT_ROLE_MAP='{"authenticated": "acme_authenticated", "anon": "acme_anon"}'
+PGRST_DB_ANON_ROLE=acme_anon
+```
+
+It is for several projects on one PostgreSQL server. Roles belong to the whole
+server and not to a database, so two projects cannot both have an
+`authenticated`, while their tokens may well both say it.
+
+- **A role that is not in the map is refused**, on REST with 401 `PGRST303` and
+  "JWT role is not accepted". That includes the name of a database role the map
+  leads to: a token says `authenticated`, not `acme_authenticated`. `{}` refuses
+  every token that names a role.
+- **Only what a token names is looked up.** `PGRST_DB_ANON_ROLE` and the keys of
+  `PGRST_ROLE_SETTINGS` are database roles. A token that names no role is still
+  the anonymous one.
+- **SQL sees the database role**: `current_user`, and `role` in
+  `request.jwt.claims`, are `acme_authenticated`. Grants and policies name that.
+- **Hasura roles are not looked up.** They are names in the permission document,
+  and not database roles.
+- **A map that cannot be read stops the server from starting.** So does one that
+  leads to `none`, which PostgreSQL reads as the login's own role.
+
+**The map is not what keeps projects apart; PostgreSQL is.** Give each project a
+login that can become its own roles and no others, and close its database to the
+rest:
+
+```sql
+CREATE ROLE acme_login LOGIN NOINHERIT PASSWORD '...';
+GRANT acme_anon, acme_authenticated TO acme_login;
+REVOKE CONNECT ON DATABASE acme FROM PUBLIC;
+GRANT CONNECT ON DATABASE acme TO acme_login;
+```
+
+A map that names another project's role is then a 403 on every request it applies
+to, and not a way in.
+
+(Not a PostgREST setting.)
+
 ### Hasura's JWT secret
 
 A deployment that has a `HASURA_GRAPHQL_JWT_SECRET` can keep it. It is one JSON

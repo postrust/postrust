@@ -139,6 +139,7 @@ curl http://localhost:3000/users \
 | `PGRST_JWT_ALLOWED_SKEW` | *New in 5.0.* Seconds `exp`, `nbf` and `iat` may each be off by. Unset: `exp` is exact, the other two may be 30 s ahead | (none) |
 | `PGRST_JWT_TYP` | *New in 5.0.* The `typ` headers to accept, separated by commas. Unset, `typ` is not checked | (none) |
 | `PGRST_JWT_ROLE_CLAIM_KEY` | Which claim names the database role: its name, or a path such as `.app.roles[0]`. See [Authentication](./authentication.md#the-role-claim) | `role` |
+| `PGRST_JWT_ROLE_MAP` | *New in 6.1.* The database role each role in a token stands for, as a JSON object: `{"authenticated": "acme_authenticated"}`. A token naming a role that is not in it is refused. Unset, the name in the token is the database role. See [Authentication](./authentication.md#database-roles-by-another-name) | (none) |
 | `HASURA_GRAPHQL_JWT_SECRET` | *New in 5.0.* Hasura's JWT configuration, as JSON, in place of the `PGRST_JWT_*` settings it has counterparts for. One set beside it must agree, or the server does not start. See [Authentication](./authentication.md#hasuras-jwt-secret) | (none) |
 | `HASURA_GRAPHQL_JWT_SECRETS` | *New in 5.0.* A JSON list of those, one for each issuer. Used over `HASURA_GRAPHQL_JWT_SECRET` | (none) |
 | `PGRST_JWT_CACHE_ENABLED` | Cache validated tokens, so a repeated token is not verified again | `true` |

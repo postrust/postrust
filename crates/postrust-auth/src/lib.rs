@@ -34,7 +34,7 @@ pub use request::{
 };
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Authentication result containing role and claims.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +119,12 @@ pub struct JwtConfig {
     /// Claim key containing the role; see [`check_role_claim_key`] for its
     /// forms. A path that does not parse refuses every token.
     pub role_claim_key: String,
+    /// The database role each role a token names stands for
+    /// (`PGRST_JWT_ROLE_MAP`). `None` takes a token's role as the database's.
+    /// `Some` refuses a token whose role is not a key
+    /// ([`AuthFailure::UnmappedRole`]). [`anon_role`](Self::anon_role) is a
+    /// database role already, and is not looked up.
+    pub role_map: Option<BTreeMap<String, String>>,
     /// Default role for anonymous requests
     pub anon_role: Option<String>,
     /// Where `keys` are fetched from and kept current, when
@@ -149,6 +155,7 @@ impl Default for JwtConfig {
             hasura_claims: None,
             issuer: None,
             role_claim_key: "role".to_string(),
+            role_map: None,
             anon_role: None,
             jwks: None,
             jwks_url: None,

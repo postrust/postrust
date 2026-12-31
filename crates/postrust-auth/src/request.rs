@@ -60,6 +60,11 @@ pub enum AuthFailure {
     #[error("JWT type is not accepted")]
     TokenType,
 
+    /// The token verified, and the role it names is not in
+    /// [`JwtConfig::role_map`].
+    #[error("JWT role is not accepted")]
+    UnmappedRole,
+
     /// More than one token was offered and nothing says which is meant, or
     /// more than one configuration could be the one a token is for.
     #[error("Multiple JWTs found")]
@@ -70,7 +75,9 @@ impl From<AuthFailure> for JwtError {
     fn from(failure: AuthFailure) -> Self {
         match failure {
             AuthFailure::Jwt(error) => error,
-            AuthFailure::HasuraClaims(_) => JwtError::Claim(ClaimFault::Unparsable),
+            AuthFailure::HasuraClaims(_) | AuthFailure::UnmappedRole => {
+                JwtError::Claim(ClaimFault::Unparsable)
+            }
             AuthFailure::TokenType | AuthFailure::Ambiguous => JwtError::InvalidHeaderFormat,
         }
     }

@@ -3,6 +3,24 @@
 Notable changes, newest first. This file starts at 1.0.0-alpha.1; earlier
 releases are described by their tags and the pull requests behind them.
 
+## Unreleased
+
+### Upgrading
+
+Nothing to do. The new setting is off until it is set.
+
+### Added
+
+- **`PGRST_JWT_ROLE_MAP`: a token's roles, by another name in the database.** A
+  JSON object, `{"authenticated": "acme_authenticated"}`. Several projects can
+  then share one PostgreSQL server, where role names are shared, and their
+  tokens can still all say `authenticated`. A token naming a role that is not in
+  the map is refused. It holds for REST and GraphQL, and on Lambda and Workers.
+  See [authentication.md](docs/authentication.md#database-roles-by-another-name).
+- **`postrust-auth`: `JwtConfig::role_map` and `AuthFailure::UnmappedRole`**, and
+  in `postrust-core` `AppConfig::jwt_role_map`. All three types are
+  `#[non_exhaustive]`.
+
 ## 6.0.0
 
 Eleven pull requests by @thisismydesign, all about REST. A write whose body is

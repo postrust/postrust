@@ -65,7 +65,7 @@ pub(crate) fn validate(token: &str, config: &JwtConfig) -> Result<AuthResult, Au
 
     // The role decides what the request may do, so a token naming none, on a
     // server with no anonymous role, is a request with no identity at all.
-    let role = role_of(&claims, config).ok_or(JwtError::NoIdentity)?;
+    let role = role_of(&claims, config)?;
 
     Ok(AuthResult { role, claims })
 }
@@ -150,7 +150,16 @@ fn verify(
 /// one: nobody can say what the token was meant to be. A host refuses to start
 /// on one ([`crate::check_role_claim_key`]); this is for one that did not
 /// check.
-fn role_of(claims: &HashMap<String, serde_json::Value>, config: &JwtConfig) -> Option<String> {
+///
+/// With a [`JwtConfig::role_map`], what a token names is looked up in it, and
+/// a name that is not there is refused. Falling back to the anonymous role
+/// would hide a mistake in the map, and passing the name on would let a token
+/// ask for a role the map leaves out. The anonymous role is the operator's
+/// own word for a database role, so it is not looked up.
+fn role_of(
+    claims: &HashMap<String, serde_json::Value>,
+    config: &JwtConfig,
+) -> Result<String, AuthFailure> {
     let key = match RoleClaim::parse(&config.role_claim_key) {
         Ok(key) => key,
         Err(reason) => {
@@ -159,14 +168,28 @@ fn role_of(claims: &HashMap<String, serde_json::Value>, config: &JwtConfig) -> O
                  refused: {reason}",
                 config.role_claim_key
             );
-            return None;
+            return Err(JwtError::NoIdentity.into());
         }
     };
-    key.find(claims)
+    let is_a_role = |role: &&str| !matches!(*role, "" | "none");
+    let named = key
+        .find(claims)
         .and_then(serde_json::Value::as_str)
-        .filter(|role| !matches!(*role, "" | "none"))
-        .map(str::to_string)
-        .or_else(|| config.anon_role.clone())
+        .filter(is_a_role);
+    match (named, &config.role_map) {
+        // Checked again here, for a map that was not read by `AppConfig`.
+        (Some(named), Some(map)) => map
+            .get(named)
+            .map(String::as_str)
+            .filter(is_a_role)
+            .map(str::to_string)
+            .ok_or(AuthFailure::UnmappedRole),
+        (Some(named), None) => Ok(named.to_string()),
+        (None, _) => config
+            .anon_role
+            .clone()
+            .ok_or_else(|| JwtError::NoIdentity.into()),
+    }
 }
 
 /// The registered claims, checked in the order the contract checks them.
@@ -307,6 +330,11 @@ mod tests {
             serde_json::Value::Object(map) => map.into_iter().collect(),
             _ => panic!("claims must be an object"),
         }
+    }
+
+    /// The role alone, for the tests that do not ask why there is none.
+    fn role_of(claims: &HashMap<String, serde_json::Value>, config: &JwtConfig) -> Option<String> {
+        super::role_of(claims, config).ok()
     }
 
     fn role_with(key: &str, json: serde_json::Value) -> Option<String> {
@@ -685,5 +713,66 @@ mod tests {
         assert_eq!(role_of(&token, &anon(".role[")), None);
         assert_eq!(role_of(&token, &anon(".other")), Some("web_anon".into()));
         assert_eq!(role_of(&token, &anon(".role")), Some("r".into()));
+    }
+
+    #[test]
+    fn a_role_map_answers_for_what_a_token_names_and_nothing_else() {
+        let mapped = |anon: Option<&str>| JwtConfig {
+            role_map: Some(
+                [
+                    ("user", "acme_user"),
+                    ("anon", "acme_guest"),
+                    // As a map built in code could be.
+                    ("nobody", "none"),
+                    ("blank", ""),
+                ]
+                .map(|(from, to)| (from.to_string(), to.to_string()))
+                .into(),
+            ),
+            anon_role: anon.map(str::to_string),
+            ..config()
+        };
+        let role = |json: serde_json::Value, anon: Option<&str>| {
+            super::role_of(&claims(json), &mapped(anon))
+        };
+        let anon = Some("acme_anon");
+
+        assert_eq!(
+            role(serde_json::json!({"role": "user"}), anon).unwrap(),
+            "acme_user"
+        );
+        assert_eq!(
+            role(serde_json::json!({"role": "anon"}), anon).unwrap(),
+            "acme_guest"
+        );
+        // Not in the map; a database role the map leads to; another case; and
+        // entries that lead to no role. None is the anonymous role.
+        for named in [
+            "editor",
+            "acme_user",
+            "acme_anon",
+            "User",
+            "nobody",
+            "blank",
+        ] {
+            let refused = role(serde_json::json!({ "role": named }), anon);
+            assert!(
+                matches!(refused, Err(AuthFailure::UnmappedRole)),
+                "{named}: {refused:?}"
+            );
+        }
+        // A token that names no role is what it always was, and the anonymous
+        // role is not looked up.
+        for json in [
+            serde_json::json!({}),
+            serde_json::json!({"role": "none"}),
+            serde_json::json!({"role": 42}),
+        ] {
+            assert_eq!(role(json.clone(), anon).unwrap(), "acme_anon");
+            assert!(matches!(
+                role(json, None),
+                Err(AuthFailure::Jwt(JwtError::NoIdentity))
+            ));
+        }
     }
 }

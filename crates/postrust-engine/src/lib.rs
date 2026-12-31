@@ -66,6 +66,7 @@ pub fn jwt_config(config: &AppConfig) -> Result<JwtConfig, JwtKeyError> {
     for jwt in &mut hasura {
         agrees(config, keys.as_ref(), jwt, variable)?;
         jwt.role_claim_key = config.jwt_role_claim_key.clone();
+        jwt.role_map = config.jwt_role_map.clone();
         jwt.anon_role = config.db_anon_role.clone();
         jwt.token_types = config.jwt_token_types.clone();
     }
@@ -140,6 +141,7 @@ pub fn jwt_config_with_keys(config: &AppConfig, keys: Option<JwtKeys>) -> JwtCon
     jwt.allowed_skew = config.jwt_allowed_skew;
     jwt.token_types = config.jwt_token_types.clone();
     jwt.role_claim_key = config.jwt_role_claim_key.clone();
+    jwt.role_map = config.jwt_role_map.clone();
     jwt.anon_role = config.db_anon_role.clone();
     jwt.jwks_url = config.jwt_jwks_url.clone();
     jwt
