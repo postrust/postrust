@@ -342,6 +342,11 @@ pub fn table_channel_name(schema: &str, table: &str) -> String {
 }
 
 /// Generate SQL to create a notification trigger for a table.
+///
+/// The notification is only a signal that the table changed: subscribers
+/// answer with a fresh live query, so the payload deliberately carries no row
+/// data. Sending `row_to_json` here would make PostgreSQL reject writes whose
+/// row exceeds the 8000-byte `NOTIFY` payload limit.
 pub fn create_notify_trigger_sql(schema: &str, table: &str) -> String {
     let channel = table_channel_name(schema, table);
     let trigger_name = format!("postrust_notify_{}_{}", schema, table);
@@ -352,34 +357,12 @@ pub fn create_notify_trigger_sql(schema: &str, table: &str) -> String {
 -- Create notification function
 CREATE OR REPLACE FUNCTION {schema}.{function_name}()
 RETURNS TRIGGER AS $$
-DECLARE
-    payload jsonb;
 BEGIN
-    IF TG_OP = 'DELETE' THEN
-        payload := jsonb_build_object(
-            'operation', 'DELETE',
-            'table', TG_TABLE_NAME,
-            'schema', TG_TABLE_SCHEMA,
-            'old', row_to_json(OLD)
-        );
-    ELSIF TG_OP = 'UPDATE' THEN
-        payload := jsonb_build_object(
-            'operation', 'UPDATE',
-            'table', TG_TABLE_NAME,
-            'schema', TG_TABLE_SCHEMA,
-            'old', row_to_json(OLD),
-            'new', row_to_json(NEW)
-        );
-    ELSIF TG_OP = 'INSERT' THEN
-        payload := jsonb_build_object(
-            'operation', 'INSERT',
-            'table', TG_TABLE_NAME,
-            'schema', TG_TABLE_SCHEMA,
-            'new', row_to_json(NEW)
-        );
-    END IF;
-
-    PERFORM pg_notify('{channel}', payload::text);
+    PERFORM pg_notify('{channel}', jsonb_build_object(
+        'operation', TG_OP,
+        'table', TG_TABLE_NAME,
+        'schema', TG_TABLE_SCHEMA
+    )::text);
 
     RETURN COALESCE(NEW, OLD);
 END;
@@ -438,6 +421,12 @@ mod tests {
         assert!(sql.contains("CREATE TRIGGER"));
         assert!(sql.contains("pg_notify"));
         assert!(sql.contains("postrust_public_users"));
+        assert!(sql.contains("'operation', TG_OP"));
+        assert!(sql.contains("'table', TG_TABLE_NAME"));
+        assert!(sql.contains("'schema', TG_TABLE_SCHEMA"));
+        assert!(!sql.contains("row_to_json"));
+        assert!(!sql.contains("'old'"));
+        assert!(!sql.contains("'new'"));
     }
 
     #[test]

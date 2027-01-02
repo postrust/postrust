@@ -143,12 +143,8 @@ async fn test_notify_broker_receives_insert() {
     assert_eq!(payload.operation, "INSERT");
     assert_eq!(payload.table, test_table);
     assert_eq!(payload.schema, TEST_SCHEMA);
-    assert!(payload.new.is_some());
+    assert!(payload.new.is_none());
     assert!(payload.old.is_none());
-
-    let new_data = payload.new.unwrap();
-    assert_eq!(new_data["name"], "test_user");
-    assert_eq!(new_data["value"], 42);
 
     // Cleanup
     broker.stop().await;
@@ -229,14 +225,10 @@ async fn test_notify_broker_receives_update() {
         TableChangePayload::from_payload(&notification.payload).expect("Failed to parse payload");
 
     assert_eq!(payload.operation, "UPDATE");
-    assert!(payload.old.is_some());
-    assert!(payload.new.is_some());
-
-    let old_data = payload.old.unwrap();
-    let new_data = payload.new.unwrap();
-
-    assert_eq!(old_data["value"], 10);
-    assert_eq!(new_data["value"], 100);
+    assert_eq!(payload.table, test_table);
+    assert_eq!(payload.schema, TEST_SCHEMA);
+    assert!(payload.old.is_none());
+    assert!(payload.new.is_none());
 
     broker.stop().await;
     cleanup_test_table(&pool, &test_table)
@@ -315,13 +307,10 @@ async fn test_notify_broker_receives_delete() {
         TableChangePayload::from_payload(&notification.payload).expect("Failed to parse payload");
 
     assert_eq!(payload.operation, "DELETE");
-    assert!(payload.old.is_some());
+    assert_eq!(payload.table, test_table);
+    assert_eq!(payload.schema, TEST_SCHEMA);
+    assert!(payload.old.is_none());
     assert!(payload.new.is_none());
-
-    // Verify data() returns old for DELETE
-    let data = payload.data().expect("Should have data for DELETE");
-    assert_eq!(data["name"], "delete_test");
-    assert_eq!(data["value"], 999);
 
     broker.stop().await;
     cleanup_test_table(&pool, &test_table)
@@ -390,7 +379,7 @@ async fn test_notify_broker_multiple_subscribers() {
 
     let payload = TableChangePayload::from_payload(&notification1.payload).unwrap();
     assert_eq!(payload.operation, "INSERT");
-    assert_eq!(payload.new.unwrap()["name"], "multi_sub_test");
+    assert_eq!(payload.table, test_table);
 
     broker.stop().await;
     cleanup_test_table(&pool, &test_table)
@@ -447,7 +436,7 @@ async fn test_notify_broker_dynamic_channel() {
 
     let payload = TableChangePayload::from_payload(&notification.payload).unwrap();
     assert_eq!(payload.operation, "INSERT");
-    assert_eq!(payload.new.unwrap()["name"], "dynamic_test");
+    assert_eq!(payload.table, test_table);
 
     broker.stop().await;
     cleanup_test_table(&pool, &test_table)
@@ -484,6 +473,17 @@ async fn test_trigger_sql_is_valid() {
     pool.execute(AssertSqlSafe(trigger_sql))
         .await
         .expect("Failed to create trigger - SQL is invalid");
+
+    // Verify a wide row does not fail `pg_notify` (payload is signal-only, no row data).
+    let wide = "x".repeat(9000);
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {}.trigger_test (data) VALUES ($1)",
+        TEST_SCHEMA
+    )))
+    .bind(&wide)
+    .execute(&pool)
+    .await
+    .expect("wide row insert should not exceed pg_notify payload limit");
 
     // Verify trigger exists
     let row: (i64,) = sqlx::query_as(
