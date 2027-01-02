@@ -130,40 +130,19 @@ wide only costs a re-read that sends nothing.
 ## PostgreSQL setup
 
 The server listens on `postrust_<schema>_<table>` and expects a JSON payload
-with `operation`, `table`, `schema` and the row under `old` or `new`. This is
-the trigger that produces it:
+with `operation`, `table`, and `schema`. The payload is only a signal that the
+table changed — the answer is read from the table afterwards — so it carries no
+row data. This is the trigger that produces it:
 
 ```sql
 CREATE OR REPLACE FUNCTION public.postrust_notify_public_orders_fn()
 RETURNS TRIGGER AS $$
-DECLARE
-    payload jsonb;
 BEGIN
-    IF TG_OP = 'DELETE' THEN
-        payload := jsonb_build_object(
-            'operation', 'DELETE',
-            'table', TG_TABLE_NAME,
-            'schema', TG_TABLE_SCHEMA,
-            'old', row_to_json(OLD)
-        );
-    ELSIF TG_OP = 'UPDATE' THEN
-        payload := jsonb_build_object(
-            'operation', 'UPDATE',
-            'table', TG_TABLE_NAME,
-            'schema', TG_TABLE_SCHEMA,
-            'old', row_to_json(OLD),
-            'new', row_to_json(NEW)
-        );
-    ELSIF TG_OP = 'INSERT' THEN
-        payload := jsonb_build_object(
-            'operation', 'INSERT',
-            'table', TG_TABLE_NAME,
-            'schema', TG_TABLE_SCHEMA,
-            'new', row_to_json(NEW)
-        );
-    END IF;
-
-    PERFORM pg_notify('postrust_public_orders', payload::text);
+    PERFORM pg_notify('postrust_public_orders', jsonb_build_object(
+        'operation', TG_OP,
+        'table', TG_TABLE_NAME,
+        'schema', TG_TABLE_SCHEMA
+    )::text);
 
     RETURN COALESCE(NEW, OLD);
 END;
@@ -182,18 +161,10 @@ generates exactly this, if you would rather not write it per table.
 ### Two limits worth knowing
 
 `pg_notify` refuses a payload over 8000 bytes — it raises `payload string too
-long`, which fails the transaction that wrote the row. A wide row, or one with
-a large `jsonb` column, will not fit. Nothing here reads the payload — it is
-the *signal* that matters, and the answer is read from the table afterwards —
-so a trigger that publishes only the key is enough, and safer:
-
-```sql
-PERFORM pg_notify('postrust_public_orders', jsonb_build_object(
-    'operation', TG_OP,
-    'table', TG_TABLE_NAME,
-    'schema', TG_TABLE_SCHEMA
-)::text);
-```
+long`, which fails the transaction that wrote the row. Because the generated
+trigger sends no row data, wide rows and large `jsonb` columns do not affect
+writes. If you write a custom trigger, keep its payload minimal for the same
+reason.
 
 A notification is delivered when the transaction commits, and is not delivered
 at all if it rolls back. That is the behaviour you want, and it means a
